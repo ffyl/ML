@@ -1,0 +1,9 @@
+# Initial correctness configuration; not intended for 10B training.
+d_model = 128
+layers = 4
+n_heads = 4
+d_ff = 512
+vocab_size = 4096
+seq_len = 128
+batch_size = 2
+linear_type = "octonion"

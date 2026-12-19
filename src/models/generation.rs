@@ -1,0 +1,348 @@
+use std::{
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use burn::prelude::*;
+use burn::{
+    module::{ModuleVisitor, Param},
+    tensor::{Bool, Int},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokenizers::{Tokenizer, pre_tokenizers::byte_level::ByteLevel};
+
+use crate::data::wiki::DatasetManifest;
+
+use super::transformer::{OctonionTransformer, OctonionTransformerConfig};
+
+type GenerationResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+#[derive(Debug, Serialize)]
+pub struct GreedyGeneration {
+    pub token_ids: Vec<u32>,
+    pub text: String,
+    pub stopped_on_eos: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InferenceRunConfig {
+    pub source_sha256: String,
+    pub train_artifact_sha256: String,
+    pub validation_artifact_sha256: String,
+    #[serde(default)]
+    pub manifest_sha256: Option<String>,
+    #[serde(default)]
+    pub tokenizer_sha256: Option<String>,
+    pub vocab_size: usize,
+    pub d_model: usize,
+    pub heads: usize,
+    pub d_ff: usize,
+    pub layers: usize,
+    pub sequence_length: usize,
+    pub max_updates: usize,
+    pub pad_token_id: u32,
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+pub struct InferenceCheckpoint {
+    pub model: OctonionTransformer,
+    pub run: InferenceRunConfig,
+    pub checkpoint_dir: PathBuf,
+    pub checkpoint_step: usize,
+    pub checkpoint_identity: String,
+    pub model_sha256: String,
+    pub model_parameter_tensor_count: usize,
+}
+
+#[derive(Default)]
+struct ParameterFiniteVisitor {
+    all_finite: Option<Tensor<1, Bool>>,
+    parameters: usize,
+}
+
+impl ModuleVisitor for ParameterFiniteVisitor {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        let finite = param.val().is_finite().all();
+        self.all_finite = Some(match self.all_finite.take() {
+            Some(all_finite) => all_finite.bool_and(finite),
+            None => finite,
+        });
+        self.parameters += 1;
+    }
+}
+
+fn validate_finite_parameters(model: &OctonionTransformer) -> GenerationResult<usize> {
+    let mut visitor = ParameterFiniteVisitor::default();
+    model.visit(&mut visitor);
+    if visitor.parameters == 0 {
+        return Err("loaded checkpoint has no floating-point parameters".into());
+    }
+    let finite = visitor
+        .all_finite
+        .ok_or("loaded checkpoint parameter check produced no result")?
+        .int()
+        .try_into_data()?
+        .try_to_vec::<i32>()?
+        .first()
+        .copied()
+        .ok_or("loaded checkpoint parameter check returned no scalar")?;
+    if finite == 0 {
+        return Err("loaded checkpoint contains non-finite model parameters".into());
+    }
+    Ok(visitor.parameters)
+}
+
+impl InferenceCheckpoint {
+    pub fn validate_dataset(
+        &self,
+        manifest: &DatasetManifest,
+        manifest_sha256: &str,
+    ) -> GenerationResult<()> {
+        if self.run.source_sha256 != manifest.source_sha256
+            || self.run.train_artifact_sha256 != manifest.train.artifact_sha256
+            || self.run.validation_artifact_sha256 != manifest.validation.artifact_sha256
+            || self.run.vocab_size != manifest.vocabulary_size
+            || self.run.pad_token_id != manifest.special_tokens.pad
+        {
+            return Err("checkpoint run identity does not match the processed dataset".into());
+        }
+        if self
+            .run
+            .manifest_sha256
+            .as_ref()
+            .is_some_and(|sha| sha != manifest_sha256)
+            || self
+                .run
+                .tokenizer_sha256
+                .as_ref()
+                .is_some_and(|sha| sha != &manifest.tokenizer_sha256)
+        {
+            return Err("checkpoint manifest/tokenizer checksum does not match".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckpointGenerationComparison {
+    pub checkpoint_identity: String,
+    pub model_sha256: String,
+    pub samples: Vec<ComparedGeneration>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ComparedGeneration {
+    pub prompt: String,
+    pub generated_text: String,
+    pub generated_token_ids: Vec<u32>,
+    pub stopped_on_eos: bool,
+}
+
+pub fn load_inference_checkpoint(
+    checkpoint_dir: impl AsRef<Path>,
+    device: &Device,
+) -> GenerationResult<InferenceCheckpoint> {
+    let checkpoint_dir = checkpoint_dir.as_ref().canonicalize()?;
+    let model_path = checkpoint_dir.join("model.bpk");
+    if !model_path.is_file() {
+        return Err(format!("model checkpoint is missing: {}", model_path.display()).into());
+    }
+    let run_path = checkpoint_dir
+        .parent()
+        .ok_or("checkpoint directory has no run directory")?
+        .join("run.json");
+    let run: InferenceRunConfig = serde_json::from_slice(&fs::read(&run_path)?)?;
+    let checkpoint_name = checkpoint_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("checkpoint directory name is not valid UTF-8")?;
+    let checkpoint_step = checkpoint_name
+        .strip_prefix("checkpoint-")
+        .ok_or("checkpoint directory must be named checkpoint-NNNNNN")?
+        .parse::<usize>()?;
+    if checkpoint_step > run.max_updates {
+        return Err("checkpoint step exceeds the configured training update target".into());
+    }
+    let model_config = OctonionTransformerConfig {
+        vocab_size: run.vocab_size,
+        d_model: run.d_model,
+        n_heads: run.heads,
+        seq_len: run.sequence_length,
+        d_ff: run.d_ff,
+        n_layers: run.layers,
+        pad_token_id: run.pad_token_id as usize,
+    };
+    model_config.validate()?;
+    let model = OctonionTransformer::new(model_config, device)?
+        .try_load_file(&model_path)?
+        .valid();
+    let model_parameter_tensor_count = validate_finite_parameters(&model)?;
+    let model_digest = Sha256::digest(fs::read(&model_path)?);
+    let model_sha256 = model_digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let checkpoint_identity = run.run_id.as_ref().map_or_else(
+        || format!("{}#step-{checkpoint_step:06}", checkpoint_dir.display()),
+        |run_id| format!("{run_id}#step-{checkpoint_step:06}"),
+    );
+
+    Ok(InferenceCheckpoint {
+        model,
+        run,
+        checkpoint_dir,
+        checkpoint_step,
+        checkpoint_identity,
+        model_sha256,
+        model_parameter_tensor_count,
+    })
+}
+
+pub fn decode_human_readable(tokenizer: &Tokenizer, token_ids: &[u32]) -> GenerationResult<String> {
+    let mut decoding_tokenizer = tokenizer.clone();
+    if decoding_tokenizer.get_decoder().is_none() {
+        let decoder = ByteLevel::new(false, true, true);
+        decoding_tokenizer.with_decoder(Some(decoder));
+    }
+    Ok(decoding_tokenizer.decode(token_ids, true)?)
+}
+
+pub fn greedy_generate(
+    model: &OctonionTransformer,
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    max_new_tokens: usize,
+    max_sequence_len: usize,
+    pad_token_id: u32,
+    bos_token_id: u32,
+    eos_token_id: u32,
+    device: &Device,
+) -> GenerationResult<GreedyGeneration> {
+    let vocabulary_size = tokenizer.get_vocab_size(true);
+    if vocabulary_size == 0
+        || pad_token_id as usize >= vocabulary_size
+        || bos_token_id as usize >= vocabulary_size
+        || eos_token_id as usize >= vocabulary_size
+    {
+        return Err("tokenizer special-token IDs are outside its vocabulary".into());
+    }
+
+    let encoding = tokenizer.encode(prompt, false)?;
+    let mut context = Vec::with_capacity(
+        encoding
+            .len()
+            .saturating_add(max_new_tokens)
+            .saturating_add(1),
+    );
+    context.push(bos_token_id);
+    context.extend_from_slice(encoding.get_ids());
+    if context.len() > max_sequence_len {
+        return Err("encoded prompt exceeds the model's configured sequence length".into());
+    }
+    if max_new_tokens > max_sequence_len.saturating_sub(context.len()) {
+        return Err("requested generation exceeds the model's configured sequence length".into());
+    }
+
+    let mut pad_mask = vec![false; vocabulary_size];
+    pad_mask[pad_token_id as usize] = true;
+    let pad_mask =
+        Tensor::<3, Bool>::from_data(TensorData::new(pad_mask, [1, 1, vocabulary_size]), device);
+    let inference_model = model.valid();
+    let mut token_ids = Vec::with_capacity(max_new_tokens);
+    let mut stopped_on_eos = false;
+
+    for _ in 0..max_new_tokens {
+        let context_length = context.len();
+        let context_tensor = Tensor::<2, Int>::from_data(
+            TensorData::new(
+                context.iter().map(|token| *token as i32).collect(),
+                [1, context_length],
+            ),
+            device,
+        );
+        let logits = inference_model.forward(context_tensor)?;
+        let [batch, sequence_length, output_vocabulary] = logits.dims();
+        if batch != 1 || sequence_length != context_length || output_vocabulary != vocabulary_size {
+            return Err("model logits do not match the inference input/tokenizer".into());
+        }
+        let last_logits = logits
+            .slice([0..1, context_length - 1..context_length, 0..vocabulary_size])
+            .mask_fill(pad_mask.clone(), f32::MIN)
+            .argmax(2)
+            .reshape([1]);
+        let next_token = last_logits
+            .try_into_data()?
+            .try_to_vec::<i32>()?
+            .first()
+            .copied()
+            .ok_or("greedy decoder produced no token")?;
+        let next_token = u32::try_from(next_token)?;
+        if next_token == pad_token_id {
+            return Err("PAD token was selected despite being masked from generation".into());
+        }
+        if next_token == eos_token_id {
+            stopped_on_eos = true;
+            break;
+        }
+        context.push(next_token);
+        token_ids.push(next_token);
+    }
+
+    let text = decode_human_readable(tokenizer, &token_ids)?;
+    Ok(GreedyGeneration {
+        token_ids,
+        text,
+        stopped_on_eos,
+    })
+}
+
+pub fn compare_fixed_prompts(
+    checkpoints: &[(&str, &OctonionTransformer, usize, &str)],
+    tokenizer: &Tokenizer,
+    prompts: &[String],
+    max_new_tokens: usize,
+    pad_token_id: u32,
+    bos_token_id: u32,
+    eos_token_id: u32,
+    device: &Device,
+) -> GenerationResult<Vec<CheckpointGenerationComparison>> {
+    if checkpoints.len() < 2 {
+        return Err("generation comparison requires at least two checkpoints".into());
+    }
+    if prompts.is_empty() {
+        return Err("generation comparison requires at least one fixed prompt".into());
+    }
+
+    let mut comparisons = Vec::with_capacity(checkpoints.len());
+    for (identity, model, max_sequence_len, model_sha256) in checkpoints {
+        let mut samples = Vec::with_capacity(prompts.len());
+        for prompt in prompts {
+            let generation = greedy_generate(
+                model,
+                tokenizer,
+                prompt,
+                max_new_tokens,
+                *max_sequence_len,
+                pad_token_id,
+                bos_token_id,
+                eos_token_id,
+                device,
+            )?;
+            samples.push(ComparedGeneration {
+                prompt: prompt.clone(),
+                generated_text: generation.text,
+                generated_token_ids: generation.token_ids,
+                stopped_on_eos: generation.stopped_on_eos,
+            });
+        }
+        comparisons.push(CheckpointGenerationComparison {
+            checkpoint_identity: (*identity).to_owned(),
+            model_sha256: (*model_sha256).to_owned(),
+            samples,
+        });
+    }
+    Ok(comparisons)
+}

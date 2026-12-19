@@ -1,0 +1,321 @@
+use burn::backend::GradientCheckpointingStrategy;
+use burn::module::{Module, ModuleVisitor, Param};
+use burn::optim::{AdamConfig, GradientsParams};
+use burn::prelude::*;
+use burn::tensor::{Int, TensorData};
+use octox::layers::octonion_module::OctonionLinearModule;
+use octox::models::transformer::{
+    OctonionTransformer, OctonionTransformerConfig, OctonionTransformerError,
+};
+
+fn cuda_device(strategy: GradientCheckpointingStrategy) -> Device {
+    let device = Device::cuda(0).autodiff();
+    match strategy {
+        GradientCheckpointingStrategy::Disabled => device,
+        GradientCheckpointingStrategy::Balanced => device.gradient_checkpointing(),
+    }
+}
+
+fn read_f32<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
+    tensor
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("FP32 CUDA tensor")
+}
+
+fn tensor_tokens(values: Vec<i64>, shape: [usize; 2], device: &Device) -> Tensor<2, Int> {
+    Tensor::from_data(TensorData::new(values, shape), device)
+}
+
+#[derive(Default)]
+struct ParameterSnapshot {
+    tensors: Vec<Vec<f32>>,
+}
+
+impl ModuleVisitor for ParameterSnapshot {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        self.tensors.push(read_f32(param.val()));
+    }
+}
+
+fn snapshot<M: Module>(module: &M) -> Vec<Vec<f32>> {
+    let mut visitor = ParameterSnapshot::default();
+    module.visit(&mut visitor);
+    visitor.tensors
+}
+
+#[test]
+fn transformer_configs_validate_all_projection_and_head_dimensions() {
+    let debug = OctonionTransformerConfig::debug();
+    debug.validate().expect("debug config");
+    assert_eq!(debug.d_model / debug.n_heads, 16);
+    assert_eq!(debug.d_ff, 4 * debug.d_model);
+
+    let small = OctonionTransformerConfig::small();
+    small.validate().expect("small config");
+    assert_eq!(small.d_model / small.n_heads, 32);
+    assert_eq!(small.d_ff, 4 * small.d_model);
+
+    let mut invalid = debug;
+    invalid.d_model = 66;
+    assert!(matches!(
+        invalid.validate(),
+        Err(OctonionTransformerError::InvalidConfig(_))
+    ));
+
+    let mut invalid = small;
+    invalid.n_heads = 7;
+    assert!(matches!(
+        invalid.validate(),
+        Err(OctonionTransformerError::InvalidConfig(_))
+    ));
+
+    assert!(OctonionLinearModule::new(10, 64, &Device::cuda(0)).is_err());
+}
+
+#[test]
+fn cuda_forward_shapes_are_finite_and_causally_masked() {
+    let device = cuda_device(GradientCheckpointingStrategy::Disabled);
+    device.seed(0x5eed);
+    let config = OctonionTransformerConfig::debug();
+    let model = OctonionTransformer::new(config, &device)
+        .expect("build CUDA Transformer")
+        .train();
+
+    let tokens = tensor_tokens(
+        (0..64).map(|i| (i % 1023 + 1) as i64).collect(),
+        [2, 32],
+        &device,
+    );
+    let logits = model.forward(tokens.clone()).expect("CUDA forward");
+    assert_eq!(logits.dims(), [2, 32, 1024]);
+    assert!(
+        read_f32(logits.clone())
+            .iter()
+            .all(|value| value.is_finite())
+    );
+
+    let prefix = 12;
+    let mut changed_values: Vec<i64> = (0..64).map(|i| (i % 1023 + 1) as i64).collect();
+    for token in &mut changed_values[prefix..32] {
+        *token = (*token + 37) % 1024;
+    }
+    let changed = tensor_tokens(changed_values, [2, 32], &device);
+    let changed_logits = model.forward(changed).expect("second CUDA forward");
+    let first = read_f32(logits);
+    let second = read_f32(changed_logits);
+    let prefix_len = prefix * 1024;
+    let max_prefix_difference = first
+        .iter()
+        .zip(second.iter())
+        .take(prefix_len)
+        .map(|(left, right)| (left - right).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_prefix_difference < 1e-5,
+        "future tokens changed earlier logits: max diff={max_prefix_difference}"
+    );
+}
+
+#[test]
+fn cuda_small_configuration_forward_shape_is_supported() {
+    let device = cuda_device(GradientCheckpointingStrategy::Disabled);
+    device.seed(0x5eed_128);
+    let model = OctonionTransformer::new(OctonionTransformerConfig::small(), &device)
+        .expect("build CUDA Transformer")
+        .train();
+    let tokens = tensor_tokens(
+        (0..8 * 128).map(|i| (i % 1024) as i64).collect(),
+        [8, 128],
+        &device,
+    );
+    let logits = model.forward(tokens).expect("small CUDA forward");
+    assert_eq!(logits.dims(), [8, 128, 1024]);
+    assert!(read_f32(logits).iter().all(|value| value.is_finite()));
+}
+
+#[test]
+fn shifted_next_token_loss_ignores_padding_targets() {
+    let device = Device::cuda(0);
+    let mut config = OctonionTransformerConfig::debug();
+    config.vocab_size = 4;
+    let model = OctonionTransformer::new(config, &device).expect("build CUDA Transformer");
+    let tokens = tensor_tokens(vec![1, 2, 0, 3], [1, 4], &device);
+    let logits = Tensor::<3>::from_data(
+        TensorData::new(
+            vec![
+                0.0, 0.0, 20.0, 0.0, // position 0 predicts token 2
+                0.0, 0.0, 0.0, 0.0, // position 1 predicts PAD, excluded from loss
+                0.0, 0.0, 0.0, 20.0, // position 2 predicts token 3
+                0.0, 0.0, 0.0, 0.0,
+            ],
+            [1, 4, 4],
+        ),
+        &device,
+    );
+    let loss = model
+        .next_token_loss(logits.clone(), tokens.clone())
+        .expect("shifted loss");
+    let loss_value = read_f32(loss)[0];
+    assert!(
+        loss_value < 1e-4,
+        "expected correct shifted labels: {loss_value}"
+    );
+
+    let mut changed_logits = read_f32(logits);
+    changed_logits[4..8].copy_from_slice(&[1000.0, -1000.0, 500.0, -500.0]);
+    let changed_logits =
+        Tensor::<3>::from_data(TensorData::new(changed_logits, [1, 4, 4]), &device);
+    let changed_loss = model
+        .next_token_loss(changed_logits, tokens.clone())
+        .expect("padded target loss");
+    assert!(
+        (read_f32(changed_loss)[0] - loss_value).abs() < 1e-6,
+        "changing logits at a padded target affected the loss"
+    );
+
+    let wrong_shift_logits = Tensor::<3>::from_data(
+        TensorData::new(
+            vec![
+                0.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            [1, 4, 4],
+        ),
+        &device,
+    );
+    let wrong_loss = model
+        .next_token_loss(wrong_shift_logits, tokens)
+        .expect("wrong-class shifted loss");
+    assert!(read_f32(wrong_loss)[0] > loss_value + 1.0);
+}
+
+#[test]
+fn cuda_gradients_and_optimizer_updates_cover_every_parameter_for_both_strategies() {
+    for strategy in [
+        GradientCheckpointingStrategy::Disabled,
+        GradientCheckpointingStrategy::Balanced,
+    ] {
+        let device = cuda_device(strategy);
+        device.seed(0x1234);
+        let model = OctonionTransformer::new(OctonionTransformerConfig::small(), &device)
+            .expect("build CUDA Transformer")
+            .train();
+        let tokens = tensor_tokens(
+            (0..32).map(|i| (i * 37 % 1023 + 1) as i64).collect(),
+            [2, 16],
+            &device,
+        );
+        let logits = model.forward(tokens.clone()).expect("CUDA forward");
+        let loss = model
+            .next_token_loss(logits, tokens)
+            .expect("next-token loss");
+        let gradients = loss.backward();
+
+        macro_rules! assert_gradient {
+            ($param:expr) => {{
+                let gradient = $param
+                    .val()
+                    .grad(&gradients)
+                    .expect("expected trainable parameter gradient");
+                let values = read_f32(gradient);
+                assert!(values.iter().all(|value| value.is_finite()));
+                assert!(values.iter().any(|value| value.abs() > 0.0));
+            }};
+        }
+
+        assert_gradient!(model.token_embedding.weight);
+        assert_gradient!(model.position_embedding.weight);
+        assert_gradient!(model.final_norm.gamma);
+        assert_gradient!(model.lm_head.weight);
+        for block in &model.blocks {
+            assert_gradient!(block.attention_norm.gamma);
+            assert_gradient!(block.qkv_projection.weights);
+            assert_gradient!(block.attention_output.weights);
+            assert_gradient!(block.ffn_norm.gamma);
+            assert_gradient!(block.ffn_expand.weights);
+            assert_gradient!(block.ffn_contract.weights);
+        }
+
+        let before = snapshot(&model);
+        let mut optimizer = AdamConfig::new().init();
+        let gradients = GradientsParams::from_grads(gradients, &model);
+        let updated = optimizer.step(1e-3, model, gradients);
+        let after = snapshot(&updated);
+        assert_eq!(before.len(), after.len());
+        for (index, (old, new)) in before.iter().zip(&after).enumerate() {
+            assert_eq!(old.len(), new.len());
+            assert!(
+                old.iter().zip(new).any(|(old, new)| old != new),
+                "parameter {index} did not update for {strategy:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cuda_synthetic_next_token_task_overfits_with_both_checkpoint_strategies() {
+    for strategy in [
+        GradientCheckpointingStrategy::Disabled,
+        GradientCheckpointingStrategy::Balanced,
+    ] {
+        let device = cuda_device(strategy);
+        device.seed(0xa11ce);
+        let model = OctonionTransformer::new(OctonionTransformerConfig::debug(), &device)
+            .expect("build synthetic CUDA model")
+            .train();
+        let tokens = tensor_tokens(
+            (0..64)
+                .map(|i| (if i < 32 { i + 1 } else { 64 - i }) as i64)
+                .collect(),
+            [2, 32],
+            &device,
+        );
+        let initial_logits = model.forward(tokens.clone()).expect("initial forward");
+        let initial_loss = model
+            .next_token_loss(initial_logits, tokens.clone())
+            .expect("initial loss");
+        let initial_value = read_f32(initial_loss.clone())[0];
+
+        let mut optimizer = AdamConfig::new().init();
+        let mut model = model;
+        let mut final_value = initial_value;
+        for _ in 0..30 {
+            let logits = model.forward(tokens.clone()).expect("training forward");
+            let loss = model
+                .next_token_loss(logits, tokens.clone())
+                .expect("training loss");
+            let gradients = loss.backward();
+            let gradients = GradientsParams::from_grads(gradients, &model);
+            model = optimizer.step(3e-3, model, gradients);
+            let logits = model
+                .forward(tokens.clone())
+                .expect("loss evaluation forward");
+            final_value = read_f32(
+                model
+                    .next_token_loss(logits, tokens.clone())
+                    .expect("loss evaluation"),
+            )[0];
+        }
+
+        assert!(
+            final_value < initial_value * 0.8,
+            "{strategy:?}: synthetic loss did not fall enough: {initial_value} -> {final_value}"
+        );
+        println!(
+            "{strategy:?}: synthetic next-token loss {initial_value:.6} -> {final_value:.6} in 30 updates"
+        );
+    }
+}
+
+#[test]
+fn debug_and_small_config_parameter_counts_match_expected_layouts() {
+    let device = Device::cuda(0);
+    for (config, expected) in [
+        (OctonionTransformerConfig::debug(), 139_456usize),
+        (OctonionTransformerConfig::small(), 328_320usize),
+    ] {
+        let model = OctonionTransformer::new(config, &device).expect("build model");
+        let actual: usize = snapshot(&model).iter().map(Vec::len).sum();
+        assert_eq!(actual, expected);
+    }
+}
