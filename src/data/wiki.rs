@@ -589,6 +589,73 @@ impl TokenizedDataset {
         })
     }
 
+    /// Returns a deterministic shuffled subset of batches, useful for quick validation.
+    /// `max_batches == 0` is rejected; use `batches_for_epoch` for a full split.
+    pub fn sampled_batches(
+        &self,
+        sequence_length: usize,
+        batch_size: usize,
+        sample_seed: u64,
+        max_batches: usize,
+        device: &Device,
+    ) -> DataResult<EpochBatchIterator<'_>> {
+        if batch_size == 0 || max_batches == 0 {
+            return Err(invalid_data(
+                "sampled validation needs positive batch and batch-count values",
+            ));
+        }
+        let windows = self.make_windows(sequence_length)?;
+        let mut order: Vec<usize> = (0..windows.len()).collect();
+        SplitMix64::new(sample_seed).shuffle(&mut order);
+        order.truncate(max_batches.saturating_mul(batch_size).min(order.len()));
+        Ok(EpochBatchIterator {
+            dataset: self,
+            windows,
+            order,
+            cursor: 0,
+            batch_size,
+            sequence_length,
+            device: device.clone(),
+        })
+    }
+
+    /// Returns an exact digest and target count for the deterministic validation window subset.
+    /// A zero `max_batches` selects the full split.
+    pub fn sampled_window_fingerprint(
+        &self,
+        sequence_length: usize,
+        batch_size: usize,
+        sample_seed: u64,
+        max_batches: usize,
+    ) -> DataResult<(usize, u64, String)> {
+        if batch_size == 0 {
+            return Err(invalid_data("batch size must be positive"));
+        }
+        let windows = self.make_windows(sequence_length)?;
+        let mut order: Vec<usize> = (0..windows.len()).collect();
+        if max_batches > 0 {
+            SplitMix64::new(sample_seed).shuffle(&mut order);
+            order.truncate(max_batches.saturating_mul(batch_size).min(order.len()));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"OctoX validation windows v1\0");
+        let mut targets = 0u64;
+        for &index in &order {
+            let window = windows[index];
+            hasher.update((window.token_count as u64).to_le_bytes());
+            let tokens = &self.tokens[window.start..window.start + window.token_count];
+            for token in tokens {
+                hasher.update(token.to_le_bytes());
+            }
+            targets += tokens
+                .iter()
+                .skip(1)
+                .filter(|&&token| token != PAD_ID)
+                .count() as u64;
+        }
+        Ok((order.len(), targets, format!("{:x}", hasher.finalize())))
+    }
+
     fn make_windows(&self, sequence_length: usize) -> DataResult<Vec<WindowRef>> {
         let mut windows = Vec::new();
         for range in &self.document_ranges {
@@ -604,6 +671,35 @@ impl TokenizedDataset {
 }
 
 impl EpochBatchIterator<'_> {
+    /// Returns the next token batch and its number of non-padding next-token targets.
+    /// The count is computed from window metadata so training need not reduce a GPU tensor.
+    pub fn next_with_target_count(&mut self) -> Option<(Tensor<2, Int>, u64)> {
+        if self.cursor >= self.order.len() {
+            return None;
+        }
+        let end = (self.cursor + self.batch_size).min(self.order.len());
+        let rows = end - self.cursor;
+        let mut ids = vec![PAD_ID as i32; rows * self.sequence_length];
+        let mut target_count = 0u64;
+        for (row, &order_index) in self.order[self.cursor..end].iter().enumerate() {
+            let window = self.windows[order_index];
+            let source = &self.dataset.tokens[window.start..window.start + window.token_count];
+            target_count += window.token_count.saturating_sub(1) as u64;
+            let destination_start = row * self.sequence_length;
+            for (column, token_id) in source.iter().enumerate() {
+                ids[destination_start + column] = *token_id as i32;
+            }
+        }
+        self.cursor = end;
+        Some((
+            Tensor::<2, Int>::from_data(
+                TensorData::new(ids, [rows, self.sequence_length]),
+                &self.device,
+            ),
+            target_count,
+        ))
+    }
+
     pub fn skip_batches(&mut self, count: usize) -> DataResult<()> {
         let batch_count = self.order.len().div_ceil(self.batch_size);
         if count > batch_count {
@@ -620,25 +716,7 @@ impl Iterator for EpochBatchIterator<'_> {
     type Item = Tensor<2, Int>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.cursor >= self.order.len() {
-            return None;
-        }
-        let end = (self.cursor + self.batch_size).min(self.order.len());
-        let rows = end - self.cursor;
-        let mut ids = vec![PAD_ID as i32; rows * self.sequence_length];
-        for (row, &order_index) in self.order[self.cursor..end].iter().enumerate() {
-            let window = self.windows[order_index];
-            let source = &self.dataset.tokens[window.start..window.start + window.token_count];
-            let destination_start = row * self.sequence_length;
-            for (column, token_id) in source.iter().enumerate() {
-                ids[destination_start + column] = *token_id as i32;
-            }
-        }
-        self.cursor = end;
-        Some(Tensor::<2, Int>::from_data(
-            TensorData::new(ids, [rows, self.sequence_length]),
-            &self.device,
-        ))
+        self.next_with_target_count().map(|(tokens, _)| tokens)
     }
 }
 

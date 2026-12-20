@@ -1,7 +1,11 @@
 use burn::prelude::*;
 use octox::layers::octonion_cubecl::{
-    octonion_backward_dw_cuda, octonion_backward_dx_cuda, octonion_forward_cuda,
+    octonion_backward_dw_cuda, octonion_backward_dw_cuda_tiled, octonion_backward_dx_cuda,
+    octonion_forward_cuda, octonion_forward_cuda_dense_fp16, octonion_forward_cuda_tensor_core,
     octonion_forward_cuda_tiled,
+};
+use octox::layers::octonion_dense::{
+    octonion_dense_contract_dw_f16_cuda, octonion_dense_expand_cuda,
 };
 use octox::layers::octonion_linear::OctonionLinear;
 use octox::octonion::octonion_structure;
@@ -22,16 +26,29 @@ fn direct_cubecl_forward_matches_cpu_and_dense_cuda() {
         let weights_f32: Vec<f32> = weights_f64.iter().map(|value| *value as f32).collect();
         let input_f32: Vec<f32> = input_f64.iter().map(|value| *value as f32).collect();
 
-        let input =
-            Tensor::<2>::from_data(TensorData::new(input_f32, [batch, in_features]), &device);
+        let input = Tensor::<2>::from_data(
+            TensorData::new(input_f32.clone(), [batch, in_features]),
+            &device,
+        );
         let weights = Tensor::<3>::from_data(
-            TensorData::new(weights_f32, [8, out_groups, in_groups]),
+            TensorData::new(weights_f32.clone(), [8, out_groups, in_groups]),
             &device,
         );
 
         let layer = OctonionLinear::new(in_features, out_features, weights_f64);
         let expected = layer.forward_reference(&input_f64, batch);
         let dense = layer.dense_weight();
+        let expanded = octonion_dense_expand_cuda(weights.clone())
+            .expect("GPU dense octonion expansion")
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("read expanded dense weights");
+        for (index, (actual, expected)) in expanded.iter().zip(&dense).enumerate() {
+            assert!(
+                (f64::from(*actual) - expected).abs() < 1e-6,
+                "GPU dense expansion mismatch at {index}: {actual} vs {expected}"
+            );
+        }
         let dense_f32: Vec<f32> = dense.iter().map(|value| *value as f32).collect();
         let dense_gpu = Tensor::<2>::from_data(
             TensorData::new(dense_f32, [out_features, in_features]),
@@ -53,9 +70,42 @@ fn direct_cubecl_forward_matches_cpu_and_dense_cuda() {
             .into_data()
             .try_to_vec::<f32>()
             .expect("read tiled CUDA output");
+        let tensor_core = octonion_forward_cuda_tensor_core(
+            Tensor::<2>::from_data(
+                TensorData::new(input_f32.clone(), [batch, in_features]),
+                &device,
+            ),
+            Tensor::<3>::from_data(
+                TensorData::new(weights_f32.clone(), [8, out_groups, in_groups]),
+                &device,
+            ),
+        )
+        .expect("Tensor Core CubeCL forward")
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read Tensor Core CUDA output");
+        let dense_fp16 = octonion_forward_cuda_dense_fp16(
+            Tensor::<2>::from_data(
+                TensorData::new(input_f32.clone(), [batch, in_features]),
+                &device,
+            ),
+            Tensor::<3>::from_data(
+                TensorData::new(weights_f32.clone(), [8, out_groups, in_groups]),
+                &device,
+            ),
+        )
+        .expect("Burn FP16 dense GEMM forward")
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read Burn FP16 dense GEMM output");
 
-        for (((expected, actual), tiled), dense) in
-            expected.iter().zip(actual).zip(tiled).zip(dense_output)
+        for (((((expected, actual), tiled), tensor_core), dense_fp16), dense) in expected
+            .iter()
+            .zip(actual)
+            .zip(tiled)
+            .zip(tensor_core)
+            .zip(dense_fp16)
+            .zip(dense_output)
         {
             assert!(
                 (expected - f64::from(actual)).abs() < 1e-4,
@@ -64,6 +114,14 @@ fn direct_cubecl_forward_matches_cpu_and_dense_cuda() {
             assert!(
                 (expected - f64::from(tiled)).abs() < 1e-4,
                 "tiled kernel mismatch: expected {expected}, got {tiled}"
+            );
+            assert!(
+                (expected - f64::from(tensor_core)).abs() < 3e-3,
+                "Tensor Core kernel mismatch: expected {expected}, got {tensor_core}"
+            );
+            assert!(
+                (expected - f64::from(dense_fp16)).abs() < 3e-3,
+                "Burn FP16 dense GEMM mismatch: expected {expected}, got {dense_fp16}"
             );
             assert!(
                 (actual - tiled).abs() < 1e-4,
@@ -80,6 +138,114 @@ fn direct_cubecl_forward_matches_cpu_and_dense_cuda() {
                 "dense CUDA mismatch: tiled {tiled}, dense {dense}, error {tiled_dense_error}"
             );
         }
+    }
+}
+
+#[test]
+fn dense_fp16_matmul_gradients_contract_to_compact_octonion_gradients() {
+    let device = Device::cuda(0);
+    let batch = 3usize;
+    let in_groups = 2usize;
+    let out_groups = 3usize;
+    let in_features = 8 * in_groups;
+    let out_features = 8 * out_groups;
+    let input_values: Vec<f32> = (0..batch * in_features)
+        .map(|index| (index as f32 - 17.0) / 31.0)
+        .collect();
+    let grad_values: Vec<f32> = (0..batch * out_features)
+        .map(|index| (index as f32 - 23.0) / 47.0)
+        .collect();
+    let weights_values: Vec<f32> = (0..8 * out_groups * in_groups)
+        .map(|index| (index as f32 - 13.0) / 59.0)
+        .collect();
+    let input =
+        Tensor::<2>::from_data(TensorData::new(input_values, [batch, in_features]), &device);
+    let grad = Tensor::<2>::from_data(TensorData::new(grad_values, [batch, out_features]), &device);
+    let weights = Tensor::<3>::from_data(
+        TensorData::new(weights_values, [8, out_groups, in_groups]),
+        &device,
+    );
+    let dense = octonion_dense_expand_cuda(weights.clone())
+        .expect("dense weights")
+        .cast(burn::tensor::DType::F16);
+    let input_f16 = input.clone().cast(burn::tensor::DType::F16);
+    let grad_f16 = grad.clone().cast(burn::tensor::DType::F16);
+    let dense_dx = grad_f16
+        .clone()
+        .matmul(dense.clone())
+        .cast(burn::tensor::DType::F32)
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read dense FP16 dX");
+    let reference_dx = octonion_backward_dx_cuda(grad.clone(), weights)
+        .expect("reference FP32 dX")
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read reference dX");
+    for (index, (actual, expected)) in dense_dx.iter().zip(&reference_dx).enumerate() {
+        assert!(
+            (actual - expected).abs() < 3e-3,
+            "dense FP16 dX mismatch at {index}: {actual} vs {expected}"
+        );
+    }
+
+    let dense_dw = grad_f16.transpose().matmul(input_f16);
+    let dense_dw_f32 = dense_dw
+        .clone()
+        .cast(burn::tensor::DType::F32)
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read expanded dense dW");
+    for row in 0..out_features {
+        for col in 0..in_features {
+            let expected: f32 = (0..batch)
+                .map(|n| {
+                    let g = ((n * out_features + row) as f32 - 23.0) / 47.0;
+                    let x = ((n * in_features + col) as f32 - 17.0) / 31.0;
+                    g * x
+                })
+                .sum();
+            let actual = dense_dw_f32[row * in_features + col];
+            assert!(
+                (actual - expected).abs() < 3e-3,
+                "dense FP16 GEMM dW mismatch at ({row}, {col}): {actual} vs {expected}"
+            );
+        }
+    }
+    let compact_dw = octonion_dense_contract_dw_f16_cuda(dense_dw, out_groups, in_groups)
+        .expect("compact dense FP16 dW")
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read compact dense dW");
+    let reference_dw = octonion_backward_dw_cuda_tiled(
+        Tensor::<2>::from_data(
+            TensorData::new(
+                (0..batch * in_features)
+                    .map(|index| (index as f32 - 17.0) / 31.0)
+                    .collect(),
+                [batch, in_features],
+            ),
+            &device,
+        ),
+        Tensor::<2>::from_data(
+            TensorData::new(
+                (0..batch * out_features)
+                    .map(|index| (index as f32 - 23.0) / 47.0)
+                    .collect(),
+                [batch, out_features],
+            ),
+            &device,
+        ),
+    )
+    .expect("reference FP32 dW")
+    .into_data()
+    .try_to_vec::<f32>()
+    .expect("read reference dW");
+    for (index, (actual, expected)) in compact_dw.iter().zip(&reference_dw).enumerate() {
+        assert!(
+            (actual - expected).abs() < 5e-3,
+            "dense FP16 compact dW mismatch at {index}: {actual} vs {expected}"
+        );
     }
 }
 
@@ -350,15 +516,35 @@ fn cuda_backward_gradients_match_cpu_reference_for_multiple_batches_and_groups()
         );
         let (actual_dx, actual_dw) =
             cuda_backward(&input, &weights, &grad, batch, in_groups, out_groups);
+        let device = Device::cuda(0);
+        let tiled_dw = octonion_backward_dw_cuda_tiled(
+            Tensor::<2>::from_data(
+                TensorData::new(input.clone(), [batch, in_groups * 8]),
+                &device,
+            ),
+            Tensor::<2>::from_data(
+                TensorData::new(grad.clone(), [batch, out_groups * 8]),
+                &device,
+            ),
+        )
+        .expect("tiled CUDA dW kernel")
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read tiled CUDA dW");
 
         let dx_error = max_abs_error_f32_f64(&actual_dx, &expected_dx);
         let dw_error = max_abs_error_f32_f64(&actual_dw, &expected_dw);
+        let tiled_dw_error = max_abs_error_f32_f64(&tiled_dw, &expected_dw);
         println!(
             "batch={batch} in_groups={in_groups} out_groups={out_groups} \
              max_abs_dX={dx_error:.8e} max_abs_dW={dw_error:.8e}"
         );
         assert!(dx_error < 1e-4, "dX CPU-reference error: {dx_error}");
         assert!(dw_error < 1e-4, "dW CPU-reference error: {dw_error}");
+        assert!(
+            tiled_dw_error < 1e-4,
+            "tiled dW CPU-reference error: {tiled_dw_error}"
+        );
         assert!(actual_dx.iter().any(|value| value.abs() > 1e-6));
         assert!(actual_dw.iter().any(|value| value.abs() > 1e-6));
     }

@@ -55,7 +55,7 @@ fn norm_multiplicative_noncommutative_nonassociative_alternative() {
     let xx_y = cd_mul(&cd_mul(&x, &x), &y);
     let x_xy = cd_mul(&x, &cd_mul(&x, &y));
     for (a, b) in xx_y.iter().zip(x_xy) {
-        assert_abs_diff_eq!(a, b, epsilon = 1e-10);
+        assert_abs_diff_eq!(*a, b, epsilon = 1e-10);
     }
 }
 
@@ -97,6 +97,6 @@ fn structured_forward_matches_dense_reference() {
         }
     }
     for (a, b) in direct.iter().zip(expected) {
-        assert_abs_diff_eq!(a, b, epsilon = 1e-10);
+        assert_abs_diff_eq!(*a, b, epsilon = 1e-10);
     }
 }

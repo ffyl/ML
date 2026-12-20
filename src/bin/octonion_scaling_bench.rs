@@ -5,8 +5,8 @@ use burn::module::Param;
 use burn::optim::{AdamConfig, GradientsParams};
 use burn::prelude::*;
 use octox::layers::octonion_cubecl::{
-    octonion_backward_dw_cuda, octonion_backward_dx_cuda, octonion_forward_cuda,
-    octonion_forward_cuda_autodiff, octonion_forward_cuda_tiled,
+    octonion_backward_dw_cuda, octonion_backward_dw_cuda_tiled, octonion_backward_dx_cuda,
+    octonion_forward_cuda, octonion_forward_cuda_autodiff, octonion_forward_cuda_tiled,
 };
 use octox::octonion::octonion_structure;
 
@@ -14,6 +14,7 @@ const CPU_REFERENCE_MAX_TERMS: u64 = 150_000_000;
 const CPU_FORWARD_TOLERANCE: f64 = 1e-4;
 const CPU_GRAD_TOLERANCE: f64 = 1e-4;
 const BASELINE_TILED_TOLERANCE: f32 = 1e-4;
+const DW_BASELINE_TILED_ABS_TOLERANCE: f32 = 5e-4;
 const STABILITY_STEPS: usize = 10;
 const LEARNING_RATE: f64 = 0.02;
 
@@ -473,15 +474,24 @@ fn benchmark_case(case: Case, device: &Device, selected_only: bool) {
         || octonion_backward_dx_cuda(grad.clone(), weights.clone()).expect("CUDA dX");
     let mut backward_dw =
         || octonion_backward_dw_cuda(input.clone(), grad.clone()).expect("CUDA dW");
+    let mut backward_dw_tiled =
+        || octonion_backward_dw_cuda_tiled(input.clone(), grad.clone()).expect("tiled CUDA dW");
 
     let baseline_values = read_tensor(baseline());
     let tiled_values = read_tensor(tiled());
     let actual_dx = read_tensor(backward_dx());
     let actual_dw = read_tensor(backward_dw());
+    let actual_dw_tiled = read_tensor(backward_dw_tiled());
     let baseline_tiled_error = max_abs_difference_f32(&baseline_values, &tiled_values);
+    let dw_tiled_error = max_abs_difference_f32(&actual_dw, &actual_dw_tiled);
     assert!(
         baseline_tiled_error < BASELINE_TILED_TOLERANCE,
         "baseline/tiled mismatch for {case:?}: {baseline_tiled_error}"
+    );
+    assert!(
+        dw_tiled_error < DW_BASELINE_TILED_ABS_TOLERANCE,
+        "baseline/tiled dW absolute error exceeded FP32 reduction tolerance for {case:?}: \
+         {dw_tiled_error} >= {DW_BASELINE_TILED_ABS_TOLERANCE}"
     );
 
     let terms = case.reference_terms();
@@ -535,6 +545,7 @@ fn benchmark_case(case: Case, device: &Device, selected_only: bool) {
         }
         drop(backward_dx());
         drop(backward_dw());
+        drop(backward_dw_tiled());
         synchronize(&cuda_device);
     }
 
@@ -551,14 +562,17 @@ fn benchmark_case(case: Case, device: &Device, selected_only: bool) {
     }
     let mut dx_samples = Vec::with_capacity(samples);
     let mut dw_samples = Vec::with_capacity(samples);
+    let mut dw_tiled_samples = Vec::with_capacity(samples);
     for _ in 0..warmups {
         drop(backward_dx());
         drop(backward_dw());
+        drop(backward_dw_tiled());
         synchronize(&cuda_device);
     }
     for _ in 0..samples {
         dx_samples.push(measure_tensor(&mut backward_dx, &cuda_device));
         dw_samples.push(measure_tensor(&mut backward_dw, &cuda_device));
+        dw_tiled_samples.push(measure_tensor(&mut backward_dw_tiled, &cuda_device));
     }
     let training_median = train_step_benchmark(
         case,
@@ -577,13 +591,14 @@ fn benchmark_case(case: Case, device: &Device, selected_only: bool) {
     let tiled_median = median(tiled_samples);
     let dx_median = median(dx_samples);
     let dw_median = median(dw_samples);
+    let dw_tiled_median = median(dw_tiled_samples);
     let training_flops = 2.0 * dense_equivalent_flops;
     let errors = match (forward_error, tiled_error, dx_error, dw_error) {
         (Some(forward), Some(tiled), Some(dx), Some(dw)) => format!(
-            "fwd={forward:.3e}/{tiled:.3e} dX={dx:.3e} dW={dw:.3e} baseline-tiled={baseline_tiled_error:.3e}"
+            "fwd={forward:.3e}/{tiled:.3e} dX={dx:.3e} dW={dw:.3e}/{dw_tiled_error:.3e} baseline-tiled={baseline_tiled_error:.3e}"
         ),
         _ => format!(
-            "CPU-reference=SKIPPED terms/op={terms} baseline-tiled={baseline_tiled_error:.3e}"
+            "CPU-reference=SKIPPED terms/op={terms} dW-baseline-tiled={dw_tiled_error:.3e} baseline-tiled={baseline_tiled_error:.3e}"
         ),
     };
     println!(
@@ -600,11 +615,12 @@ fn benchmark_case(case: Case, device: &Device, selected_only: bool) {
     );
     println!(
         "  backward dX={:.2}us dense-equivalent={:.3}GFLOP/s; \
-         dW={:.2}us dense-equivalent={:.3}GFLOP/s",
+         dW baseline={:.2}us tiled={:.2}us speedup={:.3}x",
         dx_median.as_secs_f64() * 1e6,
         dense_equivalent_flops / dx_median.as_secs_f64() / 1e9,
         dw_median.as_secs_f64() * 1e6,
-        dense_equivalent_flops / dw_median.as_secs_f64() / 1e9
+        dw_tiled_median.as_secs_f64() * 1e6,
+        dw_median.as_secs_f64() / dw_tiled_median.as_secs_f64()
     );
     println!(
         "  training step Adam Disabled={:.2}us dense-equivalent-fwd+dW={:.3}GFLOP/s",

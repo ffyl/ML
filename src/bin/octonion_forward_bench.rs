@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 
 use burn::backend::{Backend, BackendTypes, cuda::Cuda};
 use burn::prelude::*;
-use octox::layers::octonion_cubecl::{octonion_forward_cuda, octonion_forward_cuda_tiled};
+use octox::layers::octonion_cubecl::{
+    octonion_forward_cuda, octonion_forward_cuda_tensor_core, octonion_forward_cuda_tiled,
+};
 use octox::layers::octonion_linear::OctonionLinear;
 
 const WARMUP_ITERATIONS: usize = 5;
@@ -90,6 +92,10 @@ fn benchmark_case(batch: usize, in_groups: usize, out_groups: usize, burn_device
         octonion_forward_cuda_tiled(input.clone(), structured_weights.clone())
             .expect("tiled Octonion CubeCL forward")
     };
+    let mut tensor_core = || {
+        octonion_forward_cuda_tensor_core(input.clone(), structured_weights.clone())
+            .expect("Tensor Core Octonion CubeCL forward")
+    };
 
     let baseline_check = baseline()
         .into_data()
@@ -99,13 +105,23 @@ fn benchmark_case(batch: usize, in_groups: usize, out_groups: usize, burn_device
         .into_data()
         .try_to_vec::<f32>()
         .expect("read tiled result");
+    let tensor_core_check = tensor_core()
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read Tensor Core result");
     let baseline_cpu_error = max_error_f32_f64(&baseline_check, &cpu_reference);
     let tiled_cpu_error = max_error_f32_f64(&tiled_check, &cpu_reference);
+    let tensor_core_cpu_error = max_error_f32_f64(&tensor_core_check, &cpu_reference);
     let baseline_tiled_error = max_error_f32(&baseline_check, &tiled_check);
     assert!(
         baseline_tiled_error < 1e-4,
         "baseline/tiled mismatch for batch={batch}, in={in_features}, out={out_features}: \
          {baseline_tiled_error}"
+    );
+    assert!(
+        tensor_core_cpu_error < 5e-3,
+        "Tensor Core CPU-reference mismatch for batch={batch}, in={in_features}, out={out_features}: \
+         {tensor_core_cpu_error}"
     );
 
     for _ in 0..WARMUP_ITERATIONS {
@@ -113,15 +129,20 @@ fn benchmark_case(batch: usize, in_groups: usize, out_groups: usize, burn_device
         synchronize(&cuda_device);
         drop(black_box(tiled()));
         synchronize(&cuda_device);
+        drop(black_box(tensor_core()));
+        synchronize(&cuda_device);
     }
 
     let mut baseline_samples = Vec::with_capacity(MEASURED_ITERATIONS);
     let mut tiled_samples = Vec::with_capacity(MEASURED_ITERATIONS);
+    let mut tensor_core_samples = Vec::with_capacity(MEASURED_ITERATIONS);
     for iteration in 0..MEASURED_ITERATIONS {
         if iteration % 2 == 0 {
             baseline_samples.push(measure_once(&mut baseline, &cuda_device));
             tiled_samples.push(measure_once(&mut tiled, &cuda_device));
+            tensor_core_samples.push(measure_once(&mut tensor_core, &cuda_device));
         } else {
+            tensor_core_samples.push(measure_once(&mut tensor_core, &cuda_device));
             tiled_samples.push(measure_once(&mut tiled, &cuda_device));
             baseline_samples.push(measure_once(&mut baseline, &cuda_device));
         }
@@ -129,6 +150,7 @@ fn benchmark_case(batch: usize, in_groups: usize, out_groups: usize, burn_device
 
     let baseline_median = median(baseline_samples);
     let tiled_median = median(tiled_samples);
+    let tensor_core_median = median(tensor_core_samples);
     let operations = batch as f64 * in_features as f64 * out_features as f64 * 2.0;
     let baseline_seconds = baseline_median.as_secs_f64();
     let tiled_seconds = tiled_median.as_secs_f64();
@@ -138,17 +160,22 @@ fn benchmark_case(batch: usize, in_groups: usize, out_groups: usize, burn_device
     println!(
         "{batch:>5} {in_features:>5}->{out_features:<5} \
          {baseline_cpu_error:>11.2e} {tiled_cpu_error:>11.2e} {baseline_tiled_error:>12.2e} \
-         {baseline_us:>11.2} {tiled_us:>11.2} {speedup:>8.3} \
-         {baseline_gflops:>12.3} {tiled_gflops:>10.3} \
+         {tensor_core_cpu_error:>13.2e} {baseline_us:>11.2} {tiled_us:>11.2} \
+         {tensor_core_us:>14.2} {tc_speedup:>10.3} {baseline_speedup:>9.3} \
+         {baseline_gflops:>12.3} {tiled_gflops:>10.3} {tensor_core_gflops:>14.3} \
          {weight_elements:>12} {weight_mib:>11.3}",
         baseline_cpu_error = baseline_cpu_error,
         tiled_cpu_error = tiled_cpu_error,
         baseline_tiled_error = baseline_tiled_error,
+        tensor_core_cpu_error = tensor_core_cpu_error,
         baseline_us = baseline_median.as_secs_f64() * 1e6,
         tiled_us = tiled_median.as_secs_f64() * 1e6,
-        speedup = baseline_seconds / tiled_seconds,
+        tensor_core_us = tensor_core_median.as_secs_f64() * 1e6,
+        tc_speedup = tiled_seconds / tensor_core_median.as_secs_f64(),
+        baseline_speedup = baseline_seconds / tensor_core_median.as_secs_f64(),
         baseline_gflops = operations / baseline_seconds / 1e9,
         tiled_gflops = operations / tiled_seconds / 1e9,
+        tensor_core_gflops = operations / tensor_core_median.as_secs_f64() / 1e9,
         weight_mib = mib(weight_bytes),
     );
 }
@@ -156,28 +183,51 @@ fn benchmark_case(batch: usize, in_groups: usize, out_groups: usize, burn_device
 fn main() {
     let device = Device::cuda(0);
     println!(
-        "CUDA baseline vs tiled Octonion forward: {WARMUP_ITERATIONS} warmups, \
+        "CUDA baseline, tiled, and Tensor Core Octonion forward: {WARMUP_ITERATIONS} warmups, \
          {MEASURED_ITERATIONS} synchronized samples, median latency"
     );
     println!(
-        "batch  input->output baseline_CPU_err tiled_CPU_err tiled-baseline_err \
-         baseline_us tiled_us speedup baseline_GFLOP/s tiled_GFLOP/s weight_elems weight_MiB"
+        "batch  input->output baseline_CPU_err tiled_CPU_err tiled-baseline_err TC_CPU_err \
+         baseline_us tiled_us tensor_core_us TC/tiled TC/base baseline_GFLOP/s tiled_GFLOP/s \
+         TC_GFLOP/s weight_elems weight_MiB"
     );
 
-    for features in [64usize, 512, 1024] {
-        let groups = features / 8;
-        for batch in [1usize, 8, 32] {
-            benchmark_case(batch, groups, groups, &device);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--case") {
+        if args.len() != 4 {
+            eprintln!("usage: octonion_forward_bench --case BATCH IN_FEATURES OUT_FEATURES");
+            std::process::exit(2);
         }
-    }
-    for (in_groups, out_groups) in [(8usize, 16usize), (16, 8)] {
-        for batch in [1usize, 8, 32] {
-            benchmark_case(batch, in_groups, out_groups, &device);
+        let parse = |index: usize| {
+            args[index]
+                .parse::<usize>()
+                .unwrap_or_else(|_| panic!("invalid integer argument: {}", args[index]))
+        };
+        let batch = parse(1);
+        let in_features = parse(2);
+        let out_features = parse(3);
+        assert!(in_features % 8 == 0 && out_features % 8 == 0);
+        benchmark_case(batch, in_features / 8, out_features / 8, &device);
+    } else if args.is_empty() {
+        for features in [64usize, 512, 1024] {
+            let groups = features / 8;
+            for batch in [1usize, 8, 32] {
+                benchmark_case(batch, groups, groups, &device);
+            }
         }
+        for (in_groups, out_groups) in [(8usize, 16usize), (16, 8)] {
+            for batch in [1usize, 8, 32] {
+                benchmark_case(batch, in_groups, out_groups, &device);
+            }
+        }
+        benchmark_case(1024, 256, 1024, &device);
+    } else {
+        eprintln!("usage: octonion_forward_bench [--case BATCH IN_FEATURES OUT_FEATURES]");
+        std::process::exit(2);
     }
 
     println!(
-        "Weight volume is logical FP32 payload: 8 * in_groups * out_groups elements; the two \
+        "Weight volume is logical FP32 payload: 8 * in_groups * out_groups elements; all three \
          kernels use the same allocation."
     );
     println!(

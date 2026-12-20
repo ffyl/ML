@@ -49,17 +49,26 @@ toolkit in this build configuration; use the existing compatibility override
 `CUDARC_CUDA_VERSION=13040`. This selects the CUDA 13.4 bindings and is a build workaround,
 not a claim of native cudarc CUDA 13.5 support.
 
-Build the four project CLIs without changing the lockfile:
+Build the data tools, current model CLIs, and the original wiki-named compatibility aliases
+without changing the lockfile:
 
 ```bash
 CUDARC_CUDA_VERSION=13040 cargo build --release --locked \
   --bin octox_data \
   --bin octox_wiki_pilot \
   --bin octox_wiki_generate \
-  --bin octox_wiki_compare
+  --bin octox_wiki_compare \
+  --bin octox_train \
+  --bin octox_compare \
+  --bin octox_package \
+  --bin octox_generate
 ```
 
-This command was verified for Stage 9. Formatting check:
+The wiki-named training, generation, and comparison binaries remain as compatibility
+aliases for existing scripts. New training workflows use `octox_train`; new inference
+packages use `octox_generate`.
+
+Formatting check:
 
 ```bash
 cargo fmt --all -- --check
@@ -74,7 +83,7 @@ cubecl-llvm = { path = "vendor/cubecl-llvm" }
 
 Do not remove the patch or the CUDA override as a release cleanup.
 
-## Wikipedia data and tokenizer
+## Dataset: Hugging Face English Wikipedia dump
 
 The processed English Wikipedia corpus treats each physical LF-delimited record as a
 document. Preprocessing preserves case and wiki markup, replaces the recorded U+009D
@@ -108,7 +117,7 @@ are preserved in `target/octox_stage8b_5000/`.
 The existing command shape for a **new, unique run** is:
 
 ```bash
-CUDARC_CUDA_VERSION=13040 cargo run --release --locked --bin octox_wiki_pilot -- \
+CUDARC_CUDA_VERSION=13040 cargo run --release --locked --bin octox_train -- \
   --data-dir data/processed/wiki_en \
   --output-dir target/new_unique_run \
   --updates 5000 \
@@ -118,12 +127,76 @@ CUDARC_CUDA_VERSION=13040 cargo run --release --locked --bin octox_wiki_pilot --
   --weight-decay 0.1
 ```
 
+`--updates` runs a fixed number of optimizer steps. `--epochs N` instead runs N complete
+passes through the training windows. For the current processed dataset and batch size 8,
+one epoch is 42,683 updates; the previous 5,000-update Stage 8B run covered about 0.12
+epoch. Validation now uses a deterministic sample of 16 batches by default, rather than
+scanning all 7,305 validation windows at every check. Set `--validation-batches 0` to
+evaluate the full split at each validation point; this can take a long time for wider
+models.
+
+When stdout is an interactive terminal, `octox_train` shows a live progress bar with
+update and epoch position, train loss, throughput, elapsed time, and estimated time
+remaining. Detailed validation metrics are printed at each validation interval. CSV and
+JSONL metric logs are written for both terminal and redirected runs.
+
+The training runner defaults to the baseline Octonion forward kernel. Set
+`OCTOX_OCTONION_FORWARD_KERNEL=tiled` to use the verified tiled path. Set
+`OCTOX_OCTONION_FORWARD_KERNEL=dense_fp16` to try the experimental Burn dense GEMM
+forward with FP16 operands and FP32 output; it expands temporary dense weights while
+keeping FP32 compact master weights. When the input needs gradients, the dense FP16
+weights are retained for dX. Set `OCTOX_OCTONION_DW_KERNEL=dense_fp16` to compute dW
+with an FP16 dense GEMM and contract it back to compact FP32 Octonion gradients. This
+full dense path is experimental: a large-layer microbenchmark measured 21.6x over
+tiled forward+dX+dW, with relative L2 errors of 7.46e-3 for dX and 3.56e-3 for dW.
+The hand-written Tensor Core kernel remains
+benchmark-only because it was slower than both CUDA paths. Run
+`cargo run --release --locked --bin octonion_forward_bench` to compare them. The selected
+training path is recorded in `run.json`, and resume rejects a kernel mismatch.
+
+The structured weight-gradient kernel defaults to baseline. Set
+`OCTOX_OCTONION_DW_KERNEL=tiled` to use the lane-reduced tiled dW kernel. Its selection
+is recorded in `run.json` and must match when resuming.
+
+For GPU profiling of one OctonionLinear shape, build `octonion_forward_bench` and
+pass `--case BATCH IN_FEATURES OUT_FEATURES`; for example:
+
+```bash
+CUDARC_CUDA_VERSION=13040 cargo build --release --locked --bin octonion_forward_bench
+nsys profile --trace=cuda,osrt --force-overwrite --output target/octox_tc_large_nsys \
+  target/release/octonion_forward_bench --case 1024 2048 8192
+```
+
+The current Tensor Core profile diagnosis is recorded in `TENSOR_CORE_STAGE0.md`.
+To measure the cuBLAS reference after building, run:
+
+```bash
+CUDARC_CUDA_VERSION=13040 cargo run --release --locked --bin octonion_cublas_bench
+```
+
+The current cuBLAS ceiling measurements and precision comparison are in
+`OCTONION_GEMM_STAGE1.md`.
+
+Use `--batch-size N` to benchmark a larger physical batch (default 8, supported range
+1–64). This changes the tokens processed by each GPU update and is recorded in `run.json`;
+resume rejects a batch-size mismatch. Larger batches can use substantially more GPU memory.
+
+For a short stability sweep of the current wide pilot, run:
+
+```bash
+./scripts/scale_lr_sweep.sh
+```
+
+It runs 100 updates each at learning rates `0.0001`, `0.0003`, and `0.001`, with a shared
+seed and 16-batch sampled validation. This is an optimization preflight on the current
+Wikipedia data, not a coding-quality evaluation.
+
 Do not launch a long training run as part of release validation. For resume, provide the
 checkpoint directory, a new output directory, and the desired total update target; the
 sampler cursor and optimizer state are restored from checkpoint metadata:
 
 ```bash
-CUDARC_CUDA_VERSION=13040 cargo run --release --locked --bin octox_wiki_pilot -- \
+CUDARC_CUDA_VERSION=13040 cargo run --release --locked --bin octox_train -- \
   --data-dir data/processed/wiki_en \
   --resume-from CHECKPOINT_DIR \
   --output-dir target/new_resume_run \
@@ -159,6 +232,28 @@ It contained no PAD token or visible `Ġ`; it stopped at the 24-token limit rath
 EOS. The CLI refuses to overwrite an existing output file, so choose a new `--output`
 path for another run.
 
+### Inference-only package
+
+Create a portable directory containing the model, tokenizer, and a checksummed release
+manifest. It excludes optimizer state, training logs, and the dataset:
+
+```bash
+CUDARC_CUDA_VERSION=13040 target/release/octox_package export \
+  --checkpoint target/octox_stage8b_5000/checkpoint-005000 \
+  --tokenizer data/processed/wiki_en/tokenizer.json \
+  --output target/octox_release_fp32
+target/release/octox_package verify --package target/octox_release_fp32
+CUDARC_CUDA_VERSION=13040 target/release/octox_generate \
+  --package target/octox_release_fp32 \
+  --prompt "The history of the Roman Empire" \
+  --max-new-tokens 24
+```
+
+`verify` checks the package format, file checksums, model configuration, and special-token
+IDs without requiring the training dataset. Generation loads the model on CUDA and checks
+that its parameters are finite. The current package stores the model in FP32; quantized
+formats are not implemented yet.
+
 ## Results
 
 - **Stage 8B:** 5,000 successful updates; final validation loss `5.31388`, best observed
@@ -180,5 +275,7 @@ and known limitations are in [RELEASE_NOTES.md](./RELEASE_NOTES.md).
 - Lean 4 integration is absent.
 - No specialized programming or mathematics training/evaluation was performed.
 - Local checkpoint save/resume exists, but a production persistence/serving system does not.
-- No equal-budget dense Transformer comparison has established a quality or speed advantage.
+- Historical Python Dense/Octonion comparisons exist in `results.jsonl`, but use a different
+  architecture and materialize dense Octonion weights. No paired Dense-vs-Octonion run has
+  established a quality or speed advantage for the current Rust model and CubeCL path.
 - The parameter reduction is structural; it does not prove faster execution or better results.

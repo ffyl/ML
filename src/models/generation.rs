@@ -26,7 +26,7 @@ pub struct GreedyGeneration {
     pub stopped_on_eos: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InferenceRunConfig {
     pub source_sha256: String,
     pub train_artifact_sha256: String,

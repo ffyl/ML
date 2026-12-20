@@ -658,7 +658,7 @@ dependencies = [
  "num-traits",
  "oneshot",
  "rand 0.10.5",
- "rand_distr",
+ "rand_distr 0.6.0",
  "serde",
  "spin",
 ]
@@ -961,7 +961,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "num-traits",
  "rand 0.10.5",
- "rand_distr",
+ "rand_distr 0.6.0",
  "serde",
  "smallvec",
  "spin",
@@ -2139,6 +2139,7 @@ version = "0.19.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7359bf1de037ddada72729c3acec9b040f3468400c6e9e740b01ba0cd2e89562"
 dependencies = [
+ "half",
  "libloading 0.9.1",
 ]
 
@@ -3096,6 +3097,8 @@ dependencies = [
  "cfg-if",
  "crunchy",
  "num-traits",
+ "rand 0.9.5",
+ "rand_distr 0.5.1",
  "serde",
  "zerocopy",
 ]
@@ -4403,6 +4406,8 @@ dependencies = [
  "approx",
  "burn",
  "burn-autodiff",
+ "cudarc",
+ "half",
  "serde",
  "serde_json",
  "sha2",
@@ -4932,6 +4937,16 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "rand_distr"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8615d50dcf34fa31f7ab52692afec947c4dd0ab803cc87cb3b0b4570ff7463"
+dependencies = [
+ "num-traits",
+ "rand 0.9.5",
+]
 
 [[package]]
 name = "rand_distr"

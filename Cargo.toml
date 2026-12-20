@@ -9,6 +9,8 @@ license = "MIT"
 # Burn 0.22 uses the generic-free model/tensor API. CUDA is provided by CubeCL.
 burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff", "cuda", "cubecl", "optim"] }
 burn-autodiff = { version = "=0.22.1" }
+cudarc = { version = "=0.19.10", default-features = false, features = ["std", "cublas", "f16", "cuda-version-from-build-system"] }
+half = "=2.7.1"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = "=0.10.9"
@@ -19,8 +21,10 @@ approx = "0.7"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 1
+# GPU kernels dominate runtime, so expensive whole-program LTO is not worth the
+# long rebuilds during CUDA development and profiling.
+lto = false
+codegen-units = 16
 
 [features]
 default = ["cuda"]
