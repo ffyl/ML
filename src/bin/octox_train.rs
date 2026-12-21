@@ -595,7 +595,7 @@ fn write_run_config(path: &Path, config: &RunConfig) -> AppResult<()> {
 }
 
 fn default_octonion_forward_kernel() -> String {
-    "baseline".to_owned()
+    "dense_fp16".to_owned()
 }
 
 fn show_training_progress(
@@ -1361,16 +1361,28 @@ fn run() -> AppResult<()> {
 
 fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
     let mut options = parse_options()?;
-    let octonion_forward_kernel = std::env::var("OCTOX_OCTONION_FORWARD_KERNEL")
-        .unwrap_or_else(|_| default_octonion_forward_kernel());
+    let octonion_forward_kernel = match std::env::var("OCTOX_OCTONION_FORWARD_KERNEL") {
+        Ok(v) => v,
+        Err(_) => {
+            let v = default_octonion_forward_kernel();
+            println!("INFO: OCTOX_OCTONION_FORWARD_KERNEL not set, defaulting to {v}");
+            v
+        }
+    };
     if octonion_forward_kernel != "baseline"
         && octonion_forward_kernel != "tiled"
         && octonion_forward_kernel != "dense_fp16"
     {
         return Err("OCTOX_OCTONION_FORWARD_KERNEL must be baseline, tiled, or dense_fp16".into());
     }
-    let octonion_dw_kernel = std::env::var("OCTOX_OCTONION_DW_KERNEL")
-        .unwrap_or_else(|_| default_octonion_forward_kernel());
+    let octonion_dw_kernel = match std::env::var("OCTOX_OCTONION_DW_KERNEL") {
+        Ok(v) => v,
+        Err(_) => {
+            let v = default_octonion_forward_kernel();
+            println!("INFO: OCTOX_OCTONION_DW_KERNEL not set, defaulting to {v}");
+            v
+        }
+    };
     if octonion_dw_kernel != "baseline"
         && octonion_dw_kernel != "tiled"
         && octonion_dw_kernel != "dense_fp16"

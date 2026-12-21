@@ -29,6 +29,7 @@ codegen-units = 16
 [features]
 default = ["cuda"]
 cuda = []
+cublas-gemm = []
 
 [patch.crates-io]
 cubecl-llvm = { path = "vendor/cubecl-llvm" }
