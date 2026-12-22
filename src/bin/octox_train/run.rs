@@ -119,15 +119,22 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
         },
         pad_token_id: PAD_ID,
         device: "CUDA FP32, device 0".to_owned(),
-        initialization:
-            "CUDA device RNG seeded before construction; token/position embeddings and LM head Normal(0, 0.02); Octonion weights Uniform(-1/sqrt(in_features), +1/sqrt(in_features))"
-                .to_owned(),
+        initialization: if options.tie_weights {
+            "CUDA device RNG seeded before construction; token/position embeddings Normal(0, 0.02); tied LM projection reuses token embedding weights; Octonion weights Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned()
+        } else {
+            "CUDA device RNG seeded before construction; token/position embeddings and LM head Normal(0, 0.02); Octonion weights Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned()
+        },
+        tie_weights: options.tie_weights,
         resumed_from: options
             .resume_from
             .as_ref()
             .map(|path| path.display().to_string()),
         precision: "FP32".to_owned(),
-        architecture: "decoder-only; learned absolute positions; pre-RMSNorm (epsilon 1e-6); fused Octonion QKV D->3D; causal scaled dot-product attention; Octonion attention output; Octonion FFN D->4D->D with GELU; residual connections; independent dense bias-free LM head; embeddings and LM head initialized Normal(0, 0.02); Octonion weights initialized Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned(),
+        architecture: if options.tie_weights {
+            "decoder-only; learned absolute positions; pre-RMSNorm (epsilon 1e-6); fused Octonion QKV D->3D; causal scaled dot-product attention; Octonion attention output; Octonion FFN D->4D->D with GELU; residual connections; tied FP32 LM projection using token_embedding.weight transpose; embeddings initialized Normal(0, 0.02); Octonion weights initialized Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned()
+        } else {
+            "decoder-only; learned absolute positions; pre-RMSNorm (epsilon 1e-6); fused Octonion QKV D->3D; causal scaled dot-product attention; Octonion attention output; Octonion FFN D->4D->D with GELU; residual connections; independent dense bias-free LM head; embeddings and LM head initialized Normal(0, 0.02); Octonion weights initialized Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned()
+        },
         octonion_forward_kernel: octonion_forward_kernel.clone(),
         octonion_dw_kernel: octonion_dw_kernel.clone(),
         adamw_beta_1: 0.9,
@@ -201,6 +208,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
     model_config.d_ff = D_FF;
     model_config.n_layers = LAYERS;
     model_config.pad_token_id = PAD_ID as usize;
+    model_config.tie_weights = options.tie_weights;
     model_config.validate()?;
     let (mut model, mut optimizer) = if let (Some(checkpoint_path), Some(metadata)) =
         (options.resume_from.as_deref(), resume_metadata.as_ref())

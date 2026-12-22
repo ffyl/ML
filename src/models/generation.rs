@@ -44,6 +44,8 @@ pub struct InferenceRunConfig {
     pub max_updates: usize,
     pub pad_token_id: u32,
     #[serde(default)]
+    pub tie_weights: bool,
+    #[serde(default)]
     pub run_id: Option<String>,
 }
 
@@ -174,6 +176,7 @@ pub fn load_inference_checkpoint(
         d_ff: run.d_ff,
         n_layers: run.layers,
         pad_token_id: run.pad_token_id as usize,
+        tie_weights: run.tie_weights,
     };
     model_config.validate()?;
     let model = OctonionTransformer::new(model_config, device)?

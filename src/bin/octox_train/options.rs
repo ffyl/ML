@@ -18,6 +18,7 @@ struct Options {
     weight_decay: f64,
     exclude_weight_decay: bool,
     allow_resume_lr_change: bool,
+    tie_weights: bool,
     seed: u64,
 }
 
@@ -59,6 +60,8 @@ struct RunConfig {
     pad_token_id: u32,
     device: String,
     initialization: String,
+    #[serde(default)]
+    tie_weights: bool,
     resumed_from: Option<String>,
     #[serde(default)]
     precision: String,

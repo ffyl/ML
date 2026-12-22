@@ -174,6 +174,7 @@ pub fn load_release_package(
         d_ff: manifest.run.d_ff,
         n_layers: manifest.run.layers,
         pad_token_id: manifest.run.pad_token_id as usize,
+        tie_weights: manifest.run.tie_weights,
     };
     model_config.validate()?;
     let model = OctonionTransformer::new(model_config, device)?
@@ -235,6 +236,7 @@ pub fn verify_release_package(artifact_dir: impl AsRef<Path>) -> ReleaseResult<V
         d_ff: manifest.run.d_ff,
         n_layers: manifest.run.layers,
         pad_token_id: manifest.run.pad_token_id as usize,
+        tie_weights: manifest.run.tie_weights,
     };
     model_config.validate()?;
     for (token_id, token) in [

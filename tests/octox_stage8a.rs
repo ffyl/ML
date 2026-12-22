@@ -43,6 +43,7 @@ fn byte_level_decode_preserves_ids_and_checkpoint_comparison_reuses_prompts() {
             d_ff: 64,
             n_layers: 1,
             pad_token_id: manifest.special_tokens.pad as usize,
+            tie_weights: false,
         },
         &device,
     )

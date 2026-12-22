@@ -58,6 +58,7 @@ mod stage7_tests {
             d_ff: 64,
             n_layers: 1,
             pad_token_id: 0,
+            tie_weights: false,
         }
     }
 
@@ -93,6 +94,7 @@ mod stage7_tests {
             pad_token_id: 0,
             device: "CUDA FP32".to_owned(),
             initialization: "seeded".to_owned(),
+            tie_weights: false,
             resumed_from: None,
             precision: "FP32".to_owned(),
             architecture: "test".to_owned(),
@@ -207,6 +209,7 @@ mod stage7_tests {
         for field in [
             "run_id",
             "start_timestamp_utc",
+            "tie_weights",
             "precision",
             "architecture",
             "adamw_beta_1",
@@ -311,6 +314,94 @@ mod stage7_tests {
         ] {
             assert!(json.get(field).is_some(), "missing metric field {field}");
         }
+        Ok(())
+    }
+
+
+    #[test]
+    fn tied_embeddings_remove_exactly_one_vocabulary_projection_matrix() -> AppResult<()> {
+        let _guard = CUDA_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = Device::cuda(0).autodiff();
+        let mut untied_config = small_config();
+        untied_config.tie_weights = false;
+        device.seed(731);
+        let untied = OctonionTransformer::new(untied_config.clone(), &device)?;
+        let untied_parameters = snapshot(&untied).iter().map(Vec::len).sum::<usize>();
+
+        let mut tied_config = untied_config;
+        tied_config.tie_weights = true;
+        device.seed(731);
+        let tied = OctonionTransformer::new(tied_config, &device)?;
+        let tied_parameters = snapshot(&tied).iter().map(Vec::len).sum::<usize>();
+
+        assert_eq!(
+            untied_parameters - tied_parameters,
+            small_config().vocab_size * small_config().d_model
+        );
+        assert_eq!(untied_parameters - tied_parameters, 32 * 16);
+        assert_eq!(VOCAB_SIZE * D_MODEL, 8192 * 2048);
+        assert_eq!(VOCAB_SIZE * D_MODEL, 16_777_216);
+        Ok(())
+    }
+
+    #[test]
+    fn tied_embedding_gradient_matches_cpu_reference_for_lookup_and_projection() -> AppResult<()> {
+        let _guard = CUDA_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = Device::cuda(0).autodiff();
+        device.seed(7_319);
+        let embedding = burn::nn::EmbeddingConfig::new(4, 3).init(&device);
+        let token_ids = Tensor::from_data(TensorData::new(vec![1_i32, 2], [1, 2]), &device);
+        let hidden_values = vec![0.5_f32, -1.0, 2.0, 1.5, 0.25, -0.5];
+        // Flatten batch and sequence positions: the projection operates on
+        // [batch * sequence, d_model] before its result is reshaped to logits.
+        let hidden = Tensor::from_data(
+            TensorData::new(hidden_values.clone(), [2, 3]),
+            &device,
+        );
+        let embedded = embedding.forward(token_ids);
+        let logits = hidden.matmul(embedding.weight.val().transpose());
+        let loss = embedded.sum() + logits.sum();
+        let gradients = loss.backward();
+        let actual = embedding
+            .weight
+            .val()
+            .grad(&gradients)
+            .ok_or("tied embedding did not receive a gradient")?
+            .try_into_data()
+            .map_err(|error| format!("could not read tied embedding gradient: {error}"))?
+            .try_to_vec::<f32>()?;
+
+        // CPU reference: lookup contributes one to every component of rows 1 and 2;
+        // the tied output projection contributes the sum of hidden states to each row.
+        let mut expected = vec![0.0_f32; 4 * 3];
+        for token in [1_usize, 2] {
+            for dim in 0..3 {
+                expected[token * 3 + dim] += 1.0;
+            }
+        }
+        for vocab in 0..4 {
+            for dim in 0..3 {
+                expected[vocab * 3 + dim] += hidden_values[dim] + hidden_values[3 + dim];
+            }
+        }
+        assert_close(&actual, &expected, 1e-5);
+        assert!(actual[3..6].iter().all(|value| *value > 0.0));
+        assert!(actual[6..9].iter().all(|value| *value > 0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn resume_configuration_rejects_tied_weight_mode_changes() -> AppResult<()> {
+        let mut saved = test_run_config(2026, 8);
+        let mut current = saved.clone();
+        current.tie_weights = true;
+        assert!(validate_resume_config(&saved, &current, false).is_err());
+        saved.tie_weights = true;
+        assert!(validate_resume_config(&saved, &current, false).is_ok());
         Ok(())
     }
 
