@@ -189,6 +189,8 @@ impl OctonionTransformer {
         let logits = if let Some(ref lm_head) = self.lm_head {
             lm_head.forward(norm_out)
         } else {
+            // Model tensors and parameters are FP32. Keep this matmul in FP32:
+            // the tied projection must not use the Octonion dense_fp16 path.
             norm_out.matmul(self.token_embedding.weight.val().transpose())
         };
         Ok(logits)
