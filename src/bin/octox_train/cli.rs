@@ -1,0 +1,114 @@
+fn usage() -> &'static str {
+    "usage: octox_train [--data-dir PATH] [--output-dir PATH] \
+     [--stage LABEL] \
+     [--resume-from CHECKPOINT_DIR] [--updates 1..=5000 | --epochs 1..=100] \
+     [--validation-interval POSITIVE_INTEGER] [--validation-batches N (0=full)] \
+     [--batch-size 1..=64] [--lr VALUE] [--warmup-steps N] [--min-lr-ratio 0..=1] \
+     [--grad-clip VALUE] [--beta2 VALUE] [--weight-decay VALUE] [--seed U64] \
+     [--no-weight-decay-exclusions] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
+}
+
+fn parse_options() -> AppResult<Options> {
+    let mut options = Options {
+        data_dir: PathBuf::from("data/processed/wiki_en"),
+        output_dir: PathBuf::from("target/octox_train_run"),
+        stage: "OctoX Stage 8B controlled language-model training".to_owned(),
+        resume_from: None,
+        updates: DEFAULT_UPDATES,
+        epochs: None,
+        validation_batches: DEFAULT_VALIDATION_BATCHES,
+        validation_interval: DEFAULT_VALIDATION_INTERVAL,
+        batch_size: BATCH_SIZE,
+        allow_resume_smoke_update: false,
+        learning_rate: DEFAULT_LEARNING_RATE,
+        warmup_steps: DEFAULT_WARMUP_STEPS,
+        min_lr_ratio: DEFAULT_MIN_LR_RATIO,
+        grad_clip: DEFAULT_GRAD_CLIP,
+        beta_2: DEFAULT_BETA_2,
+        weight_decay: DEFAULT_WEIGHT_DECAY,
+        exclude_weight_decay: true,
+        allow_resume_lr_change: false,
+        seed: DEFAULT_SEED,
+    };
+    let mut updates_were_set = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(argument) = args.next() {
+        if argument == "--allow-resume-smoke-update" {
+            options.allow_resume_smoke_update = true;
+            continue;
+        }
+        if argument == "--allow-resume-lr-change" {
+            options.allow_resume_lr_change = true;
+            continue;
+        }
+        if argument == "--no-weight-decay-exclusions" {
+            options.exclude_weight_decay = false;
+            continue;
+        }
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {argument}\n{}", usage()))?;
+        match argument.as_str() {
+            "--data-dir" => options.data_dir = PathBuf::from(value),
+            "--output-dir" => options.output_dir = PathBuf::from(value),
+            "--stage" => options.stage = value,
+            "--resume-from" => options.resume_from = Some(PathBuf::from(value)),
+            "--updates" => {
+                updates_were_set = true;
+                options.updates = value.parse()?;
+            }
+            "--epochs" => options.epochs = Some(value.parse()?),
+            "--validation-interval" => options.validation_interval = value.parse()?,
+            "--validation-batches" => options.validation_batches = value.parse()?,
+            "--batch-size" => options.batch_size = value.parse()?,
+            "--lr" => options.learning_rate = value.parse()?,
+            "--warmup-steps" => options.warmup_steps = value.parse()?,
+            "--min-lr-ratio" => options.min_lr_ratio = value.parse()?,
+            "--grad-clip" => options.grad_clip = value.parse()?,
+            "--beta2" => options.beta_2 = value.parse()?,
+            "--weight-decay" => options.weight_decay = value.parse()?,
+            "--seed" => options.seed = value.parse()?,
+            _ => return Err(format!("unknown option: {argument}\n{}", usage()).into()),
+        }
+    }
+    if updates_were_set && options.epochs.is_some() {
+        return Err("choose either --updates or --epochs, not both".into());
+    }
+    if options
+        .epochs
+        .is_some_and(|epochs| epochs == 0 || epochs > MAX_EPOCHS)
+    {
+        return Err(format!("epochs must be in 1..={MAX_EPOCHS}").into());
+    }
+    let is_resume_smoke_step = options.allow_resume_smoke_update
+        && options.resume_from.is_some()
+        && options.updates == MAX_UPDATES + 1;
+    if options.epochs.is_none()
+        && (options.updates == 0 || (options.updates > MAX_UPDATES && !is_resume_smoke_step))
+    {
+        return Err(format!("updates must be in 1..={MAX_UPDATES}").into());
+    }
+    if options.validation_interval == 0 {
+        return Err("validation interval must be positive".into());
+    }
+    if options.batch_size == 0 || options.batch_size > MAX_BATCH_SIZE {
+        return Err(format!("batch size must be in 1..={MAX_BATCH_SIZE}").into());
+    }
+    if !options.learning_rate.is_finite() || options.learning_rate <= 0.0 {
+        return Err("learning rate must be finite and positive".into());
+    }
+    if !options.min_lr_ratio.is_finite() || !(0.0..=1.0).contains(&options.min_lr_ratio) {
+        return Err("minimum LR ratio must be finite and in 0..=1".into());
+    }
+    if !options.grad_clip.is_finite() || options.grad_clip <= 0.0 {
+        return Err("gradient clipping norm must be finite and positive".into());
+    }
+    if !options.beta_2.is_finite() || !(0.0..1.0).contains(&options.beta_2) {
+        return Err("AdamW beta2 must be finite and in 0..1".into());
+    }
+    if !options.weight_decay.is_finite() || options.weight_decay < 0.0 {
+        return Err("weight decay must be finite and nonnegative".into());
+    }
+    Ok(options)
+}
+
