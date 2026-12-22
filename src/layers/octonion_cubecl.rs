@@ -494,8 +494,8 @@ fn octonion_forward_selected_with_cache(
 pub fn resolve_kernel_str(env_val: Result<String, std::env::VarError>) -> String {
     env_val
         .map(|s| s.to_ascii_lowercase())
-        // Avoid expanding compact octonion weights into dense FP16 matrices by default.
-        .unwrap_or_else(|_| "tiled".to_owned())
+        // dense_fp16 is the current throughput baseline; tiled remains opt-in for experiments.
+        .unwrap_or_else(|_| "dense_fp16".to_owned())
 }
 
 /// Computes the input gradient for an OctonionLinear operation.
