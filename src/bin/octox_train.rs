@@ -35,7 +35,6 @@ const VALIDATION_BATCH_SIZE: usize = 8;
 const VALIDATION_SAMPLE_SEED: u64 = SPLIT_SEED ^ 0x6f63_746f_785f_7661;
 const DEFAULT_VALIDATION_INTERVAL: usize = 250;
 const DEFAULT_VALIDATION_BATCHES: usize = 32;
-const PARAMETER_FINITE_CHECK_INTERVAL: usize = 100;
 const DEFAULT_LEARNING_RATE: f64 = 0.003;
 const DEFAULT_WARMUP_STEPS: usize = 100;
 const DEFAULT_MIN_LR_RATIO: f64 = 0.1;
@@ -669,6 +668,7 @@ fn read_int_scalar(tensor: Tensor<1, Int>) -> AppResult<i32> {
         .ok_or("expected one integer scalar value")?)
 }
 
+#[allow(dead_code)]
 fn valid_target_count(tokens: Tensor<2, Int>) -> AppResult<u64> {
     let [batch, sequence_length] = tokens.dims();
     if sequence_length < 2 {
@@ -1153,6 +1153,27 @@ fn validate_resume_config(
     Ok(())
 }
 
+fn evaluate_epoch_batches(
+    model: &OctonionTransformer,
+    mut batches: octox::data::wiki::EpochBatchIterator<'_>,
+) -> AppResult<(f64, u64, usize)> {
+    let validation_model = model.valid();
+    let mut aggregate = TokenWeightedLoss::default();
+    let mut batch_count = 0usize;
+    while let Some((tokens, count)) = batches.next_with_target_count() {
+        if count == 0 {
+            return Err("validation batch contains no non-PAD targets".into());
+        }
+        let logits = validation_model.forward(tokens.clone())?;
+        let loss = validation_model.next_token_loss(logits, tokens)?;
+        let loss = read_float_scalar(loss)?;
+        aggregate.add_batch_mean(f64::from(loss), count)?;
+        batch_count += 1;
+    }
+    Ok((aggregate.mean()?, aggregate.target_count(), batch_count))
+}
+
+#[allow(dead_code)]
 fn evaluate_batches(
     model: &OctonionTransformer,
     batches: impl IntoIterator<Item = Tensor<2, Int>>,
@@ -1204,7 +1225,7 @@ fn evaluate(
             false,
         )
     };
-    let (loss, valid_targets, batches) = evaluate_batches(model, batches)?;
+    let (loss, valid_targets, batches) = evaluate_epoch_batches(model, batches)?;
     Ok(Evaluation {
         loss,
         valid_targets,
@@ -1238,16 +1259,6 @@ fn unigram_entropy(validation: &octox::data::wiki::TokenizedDataset) -> f64 {
         .sum()
 }
 
-fn validation_selection_hash(artifact_sha256: &str, seed: u64, windows: usize) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"OctoX fixed validation selection v1\0");
-    hasher.update(artifact_sha256.as_bytes());
-    hasher.update(seed.to_le_bytes());
-    hasher.update((SEQUENCE_LENGTH as u64).to_le_bytes());
-    hasher.update((VALIDATION_BATCH_SIZE as u64).to_le_bytes());
-    hasher.update((windows as u64).to_le_bytes());
-    format!("{:x}", hasher.finalize())
-}
 
 fn write_failure_report(run: &ActiveRun, reason: &str) -> AppResult<()> {
     let path = run.output_dir.join("failure.json");
@@ -1871,8 +1882,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
         let optimizer_started = Instant::now();
         model = optimizer.step(effective_lr, model, gradients);
         let optimizer_seconds = optimizer_started.elapsed().as_secs_f64();
-        let check_parameters = step % PARAMETER_FINITE_CHECK_INTERVAL == 0
-            || step % options.validation_interval == 0
+        let check_parameters = step % options.validation_interval == 0
             || step % 500 == 0
             || step % batches_per_epoch == 0
             || step == options.updates;

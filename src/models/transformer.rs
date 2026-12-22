@@ -176,7 +176,13 @@ impl OctonionTransformer {
             hidden = block.forward(hidden, causal_mask.clone())?;
         }
 
-        Ok(self.lm_head.forward(self.final_norm.forward(hidden)))
+        let norm_out = self.final_norm.forward(hidden);
+        let hidden_f16 = norm_out.cast(burn::tensor::DType::F16);
+        let weight_f16 = self.lm_head.weight.val().cast(burn::tensor::DType::F16);
+        let bias_f16 = self.lm_head.bias.as_ref().map(|b| b.val().cast(burn::tensor::DType::F16));
+        let logits_f16 = burn::tensor::module::linear(hidden_f16, weight_f16, bias_f16);
+        let logits = logits_f16.cast(burn::tensor::DType::F32);
+        Ok(logits)
     }
 
     pub fn next_token_loss(
