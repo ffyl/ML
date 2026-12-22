@@ -10,8 +10,16 @@ use octox::layers::octonion_dense::{
 use octox::layers::octonion_linear::OctonionLinear;
 use octox::octonion::octonion_structure;
 
+fn init_baseline_env() {
+    unsafe {
+        std::env::set_var("OCTOX_OCTONION_FORWARD_KERNEL", "baseline");
+        std::env::set_var("OCTOX_OCTONION_DW_KERNEL", "baseline");
+    }
+}
+
 #[test]
 fn direct_cubecl_forward_matches_cpu_and_dense_cuda() {
+    init_baseline_env();
     let device = Device::cuda(0);
 
     for (batch, in_groups, out_groups) in [(1usize, 1usize, 3usize), (2, 5, 2), (3, 3, 5)] {
@@ -143,6 +151,7 @@ fn direct_cubecl_forward_matches_cpu_and_dense_cuda() {
 
 #[test]
 fn dense_fp16_matmul_gradients_contract_to_compact_octonion_gradients() {
+    init_baseline_env();
     let device = Device::cuda(0);
     let batch = 3usize;
     let in_groups = 2usize;
@@ -251,6 +260,7 @@ fn dense_fp16_matmul_gradients_contract_to_compact_octonion_gradients() {
 
 #[test]
 fn sliced_cuda_views_keep_their_offset_and_strides() {
+    init_baseline_env();
     let device = Device::cuda(0);
     let batch = 2usize;
     let in_groups = 5usize;
@@ -492,6 +502,7 @@ fn max_abs_error_f32_f64(actual: &[f32], expected: &[f64]) -> f64 {
 
 #[test]
 fn cuda_backward_gradients_match_cpu_reference_for_multiple_batches_and_groups() {
+    init_baseline_env();
     for (batch, in_groups, out_groups) in [(1usize, 2usize, 3usize), (2, 4, 2), (8, 3, 5)] {
         let input: Vec<f32> = (0..batch * in_groups * 8)
             .map(|index| ((index * 17 % 53) as f32 - 26.0) / 61.0)
@@ -569,6 +580,7 @@ fn scalar_loss(
 
 #[test]
 fn cuda_backward_gradients_pass_finite_difference_check() {
+    init_baseline_env();
     let (batch, in_groups, out_groups) = (2usize, 2usize, 3usize);
     let input: Vec<f32> = (0..batch * in_groups * 8)
         .map(|index| ((index * 17 % 53) as f32 - 26.0) / 61.0)
@@ -656,6 +668,7 @@ fn cuda_backward_gradients_pass_finite_difference_check() {
 
 #[test]
 fn cuda_backward_kernels_preserve_zero_and_nonzero_gradient_behavior() {
+    init_baseline_env();
     let (batch, in_groups, out_groups) = (2usize, 3usize, 2usize);
     let input: Vec<f32> = (0..batch * in_groups * 8)
         .map(|index| ((index * 7 % 37) as f32 - 18.0) / 41.0)
@@ -687,6 +700,7 @@ fn cuda_backward_kernels_preserve_zero_and_nonzero_gradient_behavior() {
 
 #[test]
 fn cuda_backward_kernels_respect_sliced_tensor_strides() {
+    init_baseline_env();
     let device = Device::cuda(0);
     let (batch, in_groups, out_groups) = (2usize, 3usize, 2usize);
     let in_features = in_groups * 8;

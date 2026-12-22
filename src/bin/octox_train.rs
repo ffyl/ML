@@ -1389,10 +1389,6 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
     {
         return Err("OCTOX_OCTONION_DW_KERNEL must be baseline, tiled, or dense_fp16".into());
     }
-    unsafe {
-        std::env::set_var("OCTOX_OCTONION_FORWARD_KERNEL", &octonion_forward_kernel);
-        std::env::set_var("OCTOX_OCTONION_DW_KERNEL", &octonion_dw_kernel);
-    }
     let manifest = load_manifest(&options.data_dir)?;
     if manifest.vocabulary_size != VOCAB_SIZE
         || manifest.windowing.sequence_length != SEQUENCE_LENGTH
@@ -2219,20 +2215,6 @@ mod stage7_tests {
         let mut snapshot = ParameterSnapshot { values: Vec::new() };
         model.visit(&mut snapshot);
         snapshot.values
-    }
-
-    #[test]
-    fn default_kernel_is_dense_fp16_when_unset() {
-        unsafe {
-            std::env::remove_var("OCTOX_OCTONION_FORWARD_KERNEL");
-            std::env::remove_var("OCTOX_OCTONION_DW_KERNEL");
-        }
-        let fwd = std::env::var("OCTOX_OCTONION_FORWARD_KERNEL")
-            .unwrap_or_else(|_| default_octonion_forward_kernel());
-        let dw = std::env::var("OCTOX_OCTONION_DW_KERNEL")
-            .unwrap_or_else(|_| default_octonion_forward_kernel());
-        assert_eq!(fwd, "dense_fp16", "Forward kernel must default to dense_fp16");
-        assert_eq!(dw, "dense_fp16", "DW kernel must default to dense_fp16");
     }
 
     fn assert_close(left: &[f32], right: &[f32], tolerance: f32) {

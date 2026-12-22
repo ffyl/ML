@@ -481,11 +481,7 @@ fn octonion_forward_selected_with_cache(
 ) -> Result<(Tensor<2>, Option<Tensor<2>>), OctonionKernelError> {
     static FORWARD_KERNEL: OnceLock<String> = OnceLock::new();
     match FORWARD_KERNEL
-        .get_or_init(|| {
-            std::env::var("OCTOX_OCTONION_FORWARD_KERNEL")
-                .unwrap_or_else(|_| "baseline".to_owned())
-                .to_ascii_lowercase()
-        })
+        .get_or_init(|| resolve_kernel_str(std::env::var("OCTOX_OCTONION_FORWARD_KERNEL")))
         .as_str()
     {
         "tiled" => Ok((octonion_forward_cuda_tiled(input, weights)?, None)),
@@ -495,6 +491,12 @@ fn octonion_forward_selected_with_cache(
         }
         _ => Ok((octonion_forward_cuda(input, weights)?, None)),
     }
+}
+
+pub fn resolve_kernel_str(env_val: Result<String, std::env::VarError>) -> String {
+    env_val
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|_| "dense_fp16".to_owned())
 }
 
 /// Computes the input gradient for an OctonionLinear operation.
@@ -606,8 +608,7 @@ pub fn octonion_backward_dw_cuda(
 ) -> Result<Tensor<3>, OctonionKernelError> {
     static DW_KERNEL: OnceLock<String> = OnceLock::new();
     match DW_KERNEL
-        .get_or_init(|| std::env::var("OCTOX_OCTONION_DW_KERNEL").unwrap_or_default())
-        .to_ascii_lowercase()
+        .get_or_init(|| resolve_kernel_str(std::env::var("OCTOX_OCTONION_DW_KERNEL")))
         .as_str()
     {
         "tiled" => return octonion_backward_dw_cuda_tiled(input, grad),
@@ -1176,6 +1177,7 @@ mod tests {
     use burn::cubecl;
     use burn::cubecl::prelude::*;
     use burn::prelude::{Device, Tensor as BurnTensor};
+    use super::resolve_kernel_str;
 
     use crate::octonion::octonion_structure;
 
@@ -1237,5 +1239,11 @@ mod tests {
                 assert_eq!(actual[offset + 1], (lane ^ a) as f32);
             }
         }
+    }
+
+    #[test]
+    fn kernel_selection_defaults_to_dense_fp16_when_unset() {
+        let default_val = resolve_kernel_str(Err(std::env::VarError::NotPresent));
+        assert_eq!(default_val, "dense_fp16");
     }
 }

@@ -3,3 +3,4 @@ pub mod layers;
 pub mod models;
 pub mod octonion;
 pub mod training;
+pub mod cuda;
