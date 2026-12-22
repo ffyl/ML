@@ -18,6 +18,7 @@ pub struct OctonionTransformerConfig {
     pub d_ff: usize,
     pub n_layers: usize,
     pub pad_token_id: usize,
+    pub tie_weights: bool,
 }
 
 impl OctonionTransformerConfig {
@@ -30,6 +31,7 @@ impl OctonionTransformerConfig {
             d_ff: 256,
             n_layers: 1,
             pad_token_id: 0,
+            tie_weights: false,
         }
     }
 
@@ -42,6 +44,7 @@ impl OctonionTransformerConfig {
             d_ff: 512,
             n_layers: 2,
             pad_token_id: 0,
+            tie_weights: false,
         }
     }
 
@@ -111,7 +114,7 @@ pub struct OctonionTransformer {
     pub position_embedding: Embedding,
     pub blocks: Vec<OctonionTransformerBlock>,
     pub final_norm: RmsNorm,
-    pub lm_head: Linear,
+    pub lm_head: Option<Linear>,
     #[module(skip)]
     config: OctonionTransformerConfig,
 }
@@ -138,10 +141,16 @@ impl OctonionTransformer {
             .map(|_| OctonionTransformerBlock::new(&config, device))
             .collect::<Result<Vec<_>, _>>()?;
         let final_norm = norm_config.init(device);
-        let lm_head = LinearConfig::new(config.d_model, config.vocab_size)
-            .with_bias(false)
-            .with_initializer(embedding_initializer)
-            .init(device);
+        let lm_head = if config.tie_weights {
+            None
+        } else {
+            Some(
+                LinearConfig::new(config.d_model, config.vocab_size)
+                    .with_bias(false)
+                    .with_initializer(embedding_initializer)
+                    .init(device),
+            )
+        };
 
         Ok(Self {
             token_embedding,
@@ -176,7 +185,13 @@ impl OctonionTransformer {
             hidden = block.forward(hidden, causal_mask.clone())?;
         }
 
-        Ok(self.lm_head.forward(self.final_norm.forward(hidden)))
+        let norm_out = self.final_norm.forward(hidden);
+        let logits = if let Some(ref lm_head) = self.lm_head {
+            lm_head.forward(norm_out)
+        } else {
+            norm_out.matmul(self.token_embedding.weight.val().transpose())
+        };
+        Ok(logits)
     }
 
     pub fn next_token_loss(

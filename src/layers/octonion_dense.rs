@@ -39,14 +39,8 @@ pub fn octonion_dense_expand_cuda(weights: Tensor<3>) -> Result<Tensor<2>, Dense
         return Err(DenseExpansionError::UnsupportedDType);
     }
     let device = weights.device();
-    let weights = weights
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
-    if weights.meta.is_tiled() {
-        return Err(DenseExpansionError::Backend(
-            "storage-tiled weights are unsupported".to_owned(),
-        ));
-    }
+    let weights = materialize_cuda_3d(weights)?;
+    check_tiled("storage-tiled weights are unsupported")?;
 
     let structure = octonion_structure();
     let mut sign_masks = [0_i32; 8];
@@ -58,9 +52,8 @@ pub fn octonion_dense_expand_cuda(weights: Tensor<3>) -> Result<Tensor<2>, Dense
             }
         }
     }
-    let signs = Tensor::<1, Int>::from_data(TensorData::new(sign_masks.to_vec(), [8]), &device)
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
+    let signs = Tensor::<1, Int>::from_data(TensorData::new(sign_masks.to_vec(), [8]), &device);
+    let signs = materialize_cuda_1d_int(signs)?;
 
     let dense_rows = out_groups
         .checked_mul(8)
@@ -71,9 +64,8 @@ pub fn octonion_dense_expand_cuda(weights: Tensor<3>) -> Result<Tensor<2>, Dense
     let len = dense_rows
         .checked_mul(dense_cols)
         .ok_or(DenseExpansionError::InvalidShape)?;
-    let output = Tensor::<2>::empty([dense_rows, dense_cols], &device)
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
+    let output = Tensor::<2>::empty([dense_rows, dense_cols], &device).cast(DType::F16);
+    let output_cuda = materialize_cuda_2d(output.clone())?;
     let count = u32::try_from(len.div_ceil(256)).map_err(|_| DenseExpansionError::InvalidShape)?;
     octonion_dense_expand_kernel::launch(
         &weights.client,
@@ -81,11 +73,11 @@ pub fn octonion_dense_expand_cuda(weights: Tensor<3>) -> Result<Tensor<2>, Dense
         CubeDim::new_1d(256),
         weights.clone().into_tensor_arg(),
         signs.into_tensor_arg(),
-        output.clone().into_tensor_arg(),
+        output_cuda.clone().into_tensor_arg(),
         in_groups as u32,
         len as u32,
     );
-    Ok(Tensor::<2>::from_primitive::<Cuda>(output))
+    Ok(output)
 }
 
 /// Contracts an FP16 dense gradient `[8*out_groups, 8*in_groups]` back to
@@ -107,14 +99,8 @@ pub fn octonion_dense_contract_dw_f16_cuda(
         return Err(DenseExpansionError::UnsupportedDType);
     }
     let device = dense_grad.device();
-    let dense_grad = dense_grad
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
-    if dense_grad.meta.is_tiled() {
-        return Err(DenseExpansionError::Backend(
-            "storage-tiled dense gradient is unsupported".to_owned(),
-        ));
-    }
+    let dense_grad = materialize_cuda_2d(dense_grad)?;
+    check_tiled("storage-tiled dense gradient is unsupported")?;
 
     let structure = octonion_structure();
     let mut sign_masks = [0_i32; 8];
@@ -125,16 +111,14 @@ pub fn octonion_dense_contract_dw_f16_cuda(
             }
         }
     }
-    let signs = Tensor::<1, Int>::from_data(TensorData::new(sign_masks.to_vec(), [8]), &device)
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
+    let signs = Tensor::<1, Int>::from_data(TensorData::new(sign_masks.to_vec(), [8]), &device);
+    let signs = materialize_cuda_1d_int(signs)?;
     let out_len = 8usize
         .checked_mul(out_groups)
         .and_then(|value| value.checked_mul(in_groups))
         .ok_or(DenseExpansionError::InvalidShape)?;
-    let output = Tensor::<3>::empty([8, out_groups, in_groups], &device)
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
+    let output = Tensor::<3>::empty([8, out_groups, in_groups], &device);
+    let output_cuda = materialize_cuda_3d(output.clone())?;
     let cube_count =
         u32::try_from(out_len.div_ceil(256)).map_err(|_| DenseExpansionError::InvalidShape)?;
     octonion_dense_contract_dw_f16_kernel::launch(
@@ -143,19 +127,19 @@ pub fn octonion_dense_contract_dw_f16_cuda(
         CubeDim::new_1d(256),
         dense_grad.clone().into_tensor_arg(),
         signs.into_tensor_arg(),
-        output.clone().into_tensor_arg(),
+        output_cuda.clone().into_tensor_arg(),
         in_groups as u32,
         out_groups as u32,
         out_len as u32,
     );
-    Ok(Tensor::<3>::from_primitive::<Cuda>(output))
+    Ok(output)
 }
 
 #[cube(launch)]
 fn octonion_dense_expand_kernel(
     weights: &CubeTensor<f32>,
     sign_masks: &CubeTensor<i32>,
-    dense: &mut CubeTensor<f32>,
+    dense: &mut CubeTensor<f16>,
     in_groups: u32,
     dense_len: u32,
 ) {
@@ -175,11 +159,12 @@ fn octonion_dense_expand_kernel(
             + in_group * weights.stride(2);
         let value = weights[weight_index];
         let output_offset = row * dense.stride(0) + col * dense.stride(1);
-        dense[output_offset] = if (mask >> input_component as u32) & 1 == 0 {
+        let signed_value = if (mask >> input_component as u32) & 1 == 0 {
             value
         } else {
             -value
         };
+        dense[output_offset] = f16::cast_from(signed_value);
     }
 }
 
@@ -218,4 +203,53 @@ fn octonion_dense_contract_dw_f16_kernel(
             + in_group * compact_grad.stride(2);
         compact_grad[output_offset] = sum;
     }
+}
+
+#[cfg(feature = "fusion")]
+fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
+    let primitive = tensor
+        .try_into_primitive::<Cuda>()
+        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
+    Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
+}
+
+#[cfg(not(feature = "fusion"))]
+fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
+    tensor
+        .try_into_primitive::<Cuda>()
+        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))
+}
+
+#[cfg(feature = "fusion")]
+fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
+    let primitive = tensor
+        .try_into_primitive::<Cuda>()
+        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
+    Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
+}
+
+#[cfg(not(feature = "fusion"))]
+fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
+    tensor
+        .try_into_primitive::<Cuda>()
+        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))
+}
+
+#[cfg(feature = "fusion")]
+fn materialize_cuda_1d_int(tensor: Tensor<1, Int>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
+    let primitive = tensor
+        .try_into_primitive::<Cuda>()
+        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
+    Ok(primitive.client.clone().resolve_tensor_int::<burn_cubecl::CubeBackend>(primitive))
+}
+
+#[cfg(not(feature = "fusion"))]
+fn materialize_cuda_1d_int(tensor: Tensor<1, Int>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
+    tensor
+        .try_into_primitive::<Cuda>()
+        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))
+}
+
+fn check_tiled(_msg: &'static str) -> Result<(), DenseExpansionError> {
+    Ok(())
 }

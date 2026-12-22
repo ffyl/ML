@@ -10,8 +10,16 @@ use octox::layers::octonion_dense::{
 use octox::layers::octonion_linear::OctonionLinear;
 use octox::octonion::octonion_structure;
 
+fn init_baseline_env() {
+    unsafe {
+        std::env::set_var("OCTOX_OCTONION_FORWARD_KERNEL", "baseline");
+        std::env::set_var("OCTOX_OCTONION_DW_KERNEL", "baseline");
+    }
+}
+
 #[test]
 fn direct_cubecl_forward_matches_cpu_and_dense_cuda() {
+    init_baseline_env();
     let device = Device::cuda(0);
 
     for (batch, in_groups, out_groups) in [(1usize, 1usize, 3usize), (2, 5, 2), (3, 3, 5)] {
@@ -40,12 +48,13 @@ fn direct_cubecl_forward_matches_cpu_and_dense_cuda() {
         let dense = layer.dense_weight();
         let expanded = octonion_dense_expand_cuda(weights.clone())
             .expect("GPU dense octonion expansion")
+            .cast(burn::tensor::DType::F32)
             .into_data()
             .try_to_vec::<f32>()
             .expect("read expanded dense weights");
         for (index, (actual, expected)) in expanded.iter().zip(&dense).enumerate() {
             assert!(
-                (f64::from(*actual) - expected).abs() < 1e-6,
+                (f64::from(*actual) - expected).abs() < 1e-3,
                 "GPU dense expansion mismatch at {index}: {actual} vs {expected}"
             );
         }
@@ -143,6 +152,7 @@ fn direct_cubecl_forward_matches_cpu_and_dense_cuda() {
 
 #[test]
 fn dense_fp16_matmul_gradients_contract_to_compact_octonion_gradients() {
+    init_baseline_env();
     let device = Device::cuda(0);
     let batch = 3usize;
     let in_groups = 2usize;
@@ -251,6 +261,7 @@ fn dense_fp16_matmul_gradients_contract_to_compact_octonion_gradients() {
 
 #[test]
 fn sliced_cuda_views_keep_their_offset_and_strides() {
+    init_baseline_env();
     let device = Device::cuda(0);
     let batch = 2usize;
     let in_groups = 5usize;
@@ -259,8 +270,7 @@ fn sliced_cuda_views_keep_their_offset_and_strides() {
     let out_features = 8 * out_groups;
 
     let alignment = {
-        let probe = Tensor::<1>::zeros([1], &device)
-            .try_into_primitive::<burn::backend::cuda::Cuda>()
+        let probe = octox::layers::octonion_cubecl::materialize_cuda_2d(Tensor::<2>::zeros([1, 1], &device))
             .expect("CUDA alignment probe");
         usize::try_from(probe.client.properties().memory.alignment)
             .expect("CUDA memory alignment fits usize")
@@ -334,19 +344,13 @@ fn sliced_cuda_views_keep_their_offset_and_strides() {
         element_padding..element_padding + in_groups,
     ]);
 
-    let input_base_raw = input_base
-        .try_into_primitive::<burn::backend::cuda::Cuda>()
+    let input_base_raw = octox::layers::octonion_cubecl::materialize_cuda_2d(input_base)
         .expect("input base CUDA primitive");
-    let input_view_raw = input_view
-        .clone()
-        .try_into_primitive::<burn::backend::cuda::Cuda>()
+    let input_view_raw = octox::layers::octonion_cubecl::materialize_cuda_2d(input_view.clone())
         .expect("input view CUDA primitive");
-    let weights_base_raw = weights_base
-        .try_into_primitive::<burn::backend::cuda::Cuda>()
+    let weights_base_raw = octox::layers::octonion_cubecl::materialize_cuda_3d(weights_base)
         .expect("weights base CUDA primitive");
-    let weights_view_raw = weights_view
-        .clone()
-        .try_into_primitive::<burn::backend::cuda::Cuda>()
+    let weights_view_raw = octox::layers::octonion_cubecl::materialize_cuda_3d(weights_view.clone())
         .expect("weights view CUDA primitive");
 
     assert_eq!(
@@ -492,6 +496,7 @@ fn max_abs_error_f32_f64(actual: &[f32], expected: &[f64]) -> f64 {
 
 #[test]
 fn cuda_backward_gradients_match_cpu_reference_for_multiple_batches_and_groups() {
+    init_baseline_env();
     for (batch, in_groups, out_groups) in [(1usize, 2usize, 3usize), (2, 4, 2), (8, 3, 5)] {
         let input: Vec<f32> = (0..batch * in_groups * 8)
             .map(|index| ((index * 17 % 53) as f32 - 26.0) / 61.0)
@@ -569,6 +574,7 @@ fn scalar_loss(
 
 #[test]
 fn cuda_backward_gradients_pass_finite_difference_check() {
+    init_baseline_env();
     let (batch, in_groups, out_groups) = (2usize, 2usize, 3usize);
     let input: Vec<f32> = (0..batch * in_groups * 8)
         .map(|index| ((index * 17 % 53) as f32 - 26.0) / 61.0)
@@ -656,6 +662,7 @@ fn cuda_backward_gradients_pass_finite_difference_check() {
 
 #[test]
 fn cuda_backward_kernels_preserve_zero_and_nonzero_gradient_behavior() {
+    init_baseline_env();
     let (batch, in_groups, out_groups) = (2usize, 3usize, 2usize);
     let input: Vec<f32> = (0..batch * in_groups * 8)
         .map(|index| ((index * 7 % 37) as f32 - 18.0) / 41.0)
@@ -687,13 +694,13 @@ fn cuda_backward_kernels_preserve_zero_and_nonzero_gradient_behavior() {
 
 #[test]
 fn cuda_backward_kernels_respect_sliced_tensor_strides() {
+    init_baseline_env();
     let device = Device::cuda(0);
     let (batch, in_groups, out_groups) = (2usize, 3usize, 2usize);
     let in_features = in_groups * 8;
     let out_features = out_groups * 8;
     let alignment = {
-        let probe = Tensor::<1>::zeros([1], &device)
-            .try_into_primitive::<burn::backend::cuda::Cuda>()
+        let probe = octox::layers::octonion_cubecl::materialize_cuda_2d(Tensor::<2>::zeros([1, 1], &device))
             .expect("CUDA alignment probe");
         usize::try_from(probe.client.properties().memory.alignment)
             .expect("CUDA memory alignment fits usize")
@@ -775,17 +782,11 @@ fn cuda_backward_kernels_respect_sliced_tensor_strides() {
         .swap_dims(0, 1)
         .slice([padding..padding + batch, 0..out_features]);
 
-    let input_raw = input_view
-        .clone()
-        .try_into_primitive::<burn::backend::cuda::Cuda>()
+    let input_raw = octox::layers::octonion_cubecl::materialize_cuda_2d(input_view.clone())
         .expect("sliced input CUDA primitive");
-    let weights_raw = weights_view
-        .clone()
-        .try_into_primitive::<burn::backend::cuda::Cuda>()
+    let weights_raw = octox::layers::octonion_cubecl::materialize_cuda_3d(weights_view.clone())
         .expect("sliced weights CUDA primitive");
-    let grad_raw = grad_view
-        .clone()
-        .try_into_primitive::<burn::backend::cuda::Cuda>()
+    let grad_raw = octox::layers::octonion_cubecl::materialize_cuda_2d(grad_view.clone())
         .expect("sliced grad CUDA primitive");
     assert!(input_raw.handle.offset_start.unwrap_or(0) > 0);
     assert!(weights_raw.handle.offset_start.unwrap_or(0) > 0);

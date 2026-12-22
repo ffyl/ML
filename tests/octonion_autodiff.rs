@@ -5,6 +5,13 @@ use octox::layers::octonion_cubecl::{
     octonion_backward_dw_cuda, octonion_backward_dx_cuda, octonion_forward_cuda_autodiff,
 };
 
+fn init_baseline_env() {
+    unsafe {
+        std::env::set_var("OCTOX_OCTONION_FORWARD_KERNEL", "baseline");
+        std::env::set_var("OCTOX_OCTONION_DW_KERNEL", "baseline");
+    }
+}
+
 fn tensor2(
     values: &[f32],
     batch: usize,
@@ -12,6 +19,7 @@ fn tensor2(
     device: &Device,
     strategy: GradientCheckpointingStrategy,
 ) -> Tensor<2> {
+    init_baseline_env();
     Tensor::<2>::from_data(TensorData::new(values.to_vec(), [batch, features]), device)
         .autodiff()
         .with_gradient_checkpointing_strategy(strategy)
@@ -23,6 +31,7 @@ fn tensor3(
     device: &Device,
     strategy: GradientCheckpointingStrategy,
 ) -> Tensor<3> {
+    init_baseline_env();
     Tensor::<3>::from_data(TensorData::new(values.to_vec(), shape), device)
         .autodiff()
         .with_gradient_checkpointing_strategy(strategy)

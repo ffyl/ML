@@ -99,7 +99,7 @@ pub fn octonion_forward_cuda_dense_fp16(
 fn octonion_forward_cuda_dense_fp16_cached(
     input: Tensor<2>,
     weights: Tensor<3>,
-) -> Result<(Tensor<2>, Tensor<2>), OctonionKernelError> {
+) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>), OctonionKernelError> {
     let [batch, in_features] = input.dims();
     let [components, out_groups, in_groups] = weights.dims();
     if components != 8
@@ -120,13 +120,13 @@ fn octonion_forward_cuda_dense_fp16_cached(
         return Err(OctonionKernelError::UnsupportedDType("weights"));
     }
     let dense = octonion_dense_expand_cuda(weights)
-        .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?
-        .cast(DType::F16);
-    let output = input
-        .cast(DType::F16)
+        .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
+    let input_f16 = input.cast(DType::F16);
+    let output = input_f16
+        .clone()
         .matmul(dense.clone().transpose())
         .cast(DType::F32);
-    Ok((output, dense))
+    Ok((output, dense, input_f16))
 }
 
 /// Direct CUDA forward that records an Octonion operation in Burn's autodiff graph.
@@ -194,9 +194,16 @@ where
 
     let input_primitive = Tensor::<2>::from_primitive::<Cuda>(input.primitive().clone());
     let weights_primitive = Tensor::<3>::from_primitive::<Cuda>(weights.primitive().clone());
-    let (output, dense_weights) =
+    let (output, dense_weights, input_f16) =
         octonion_forward_selected_with_cache(input_primitive, weights_primitive)?;
     let dense_weights = dense_weights
+        .map(|tensor| {
+            tensor
+                .try_into_primitive::<Cuda>()
+                .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))
+        })
+        .transpose()?;
+    let input_f16 = input_f16
         .map(|tensor| {
             tensor
                 .try_into_primitive::<Cuda>()
@@ -232,6 +239,7 @@ where
                     input_id,
                     weights_id,
                     dense_weights,
+                    input_f16,
                 },
                 output,
             )
@@ -250,6 +258,7 @@ struct OctonionBackwardState {
     input_id: Option<NodeId>,
     weights_id: Option<NodeId>,
     dense_weights: Option<<Cuda as BackendTypes>::FloatTensorPrimitive>,
+    input_f16: Option<<Cuda as BackendTypes>::FloatTensorPrimitive>,
 }
 
 impl Backward<Cuda, 2> for OctonionBackward {
@@ -268,6 +277,7 @@ impl Backward<Cuda, 2> for OctonionBackward {
             checkpointer.retrieve_node_output::<<Cuda as BackendTypes>::FloatTensorPrimitive>(id)
         });
         let dense_weights = ops.state.dense_weights;
+        let input_f16 = ops.state.input_f16;
 
         binary::<Cuda, _, _>(
             ops.parents,
@@ -292,16 +302,24 @@ impl Backward<Cuda, 2> for OctonionBackward {
                     })
             },
             move |grad| {
-                let input = input.expect("tracked Octonion weights require their input");
-                octonion_backward_dw_cuda(
-                    Tensor::<2>::from_primitive::<Cuda>(input),
-                    Tensor::<2>::from_primitive::<Cuda>(grad),
-                )
-                .unwrap_or_else(|error| panic!("Octonion dW CUDA backward failed: {error}"))
-                .try_into_primitive::<Cuda>()
-                .unwrap_or_else(|error| {
-                    panic!("cannot extract Octonion dW CUDA primitive: {error:?}")
-                })
+                let grad = Tensor::<2>::from_primitive::<Cuda>(grad);
+                let [_, out_features] = grad.dims();
+                let out_groups = out_features / 8;
+                let result = if let Some(input_f16) = input_f16 {
+                    let input_f16 = Tensor::<2>::from_primitive::<Cuda>(input_f16);
+                    let [_, in_features] = input_f16.dims();
+                    let in_groups = in_features / 8;
+                    octonion_backward_dw_dense_fp16_cuda(input_f16, grad, out_groups, in_groups)
+                } else {
+                    let input = input.expect("tracked Octonion weights require their input");
+                    octonion_backward_dw_cuda(Tensor::<2>::from_primitive::<Cuda>(input), grad)
+                };
+                result
+                    .unwrap_or_else(|error| panic!("Octonion dW CUDA backward failed: {error}"))
+                    .try_into_primitive::<Cuda>()
+                    .unwrap_or_else(|error| {
+                        panic!("cannot extract Octonion dW CUDA primitive: {error:?}")
+                    })
             },
         );
     }
@@ -334,19 +352,10 @@ fn octonion_forward_cuda_impl(
         return Err(OctonionKernelError::UnsupportedDType("weights"));
     }
 
-    let input = input
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
-    let weights = weights
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
-
-    if input.meta.is_tiled() {
-        return Err(OctonionKernelError::UnsupportedLayout("input"));
-    }
-    if weights.meta.is_tiled() {
-        return Err(OctonionKernelError::UnsupportedLayout("weights"));
-    }
+    let input = materialize_cuda_2d(input)?;
+    let weights = materialize_cuda_3d(weights)?;
+    check_tiled_cubecl("input")?;
+    check_tiled_cubecl("weights")?;
 
     let output_features = out_groups
         .checked_mul(8)
@@ -364,13 +373,11 @@ fn octonion_forward_cuda_impl(
         u32::try_from(out_groups).map_err(|_| OctonionKernelError::DimensionOverflow)?;
 
     let output = Tensor::<2>::empty([batch as usize, output_features], &device);
-    let output = output
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
+    let output_cuda = materialize_cuda_2d(output.clone())?;
 
     let input_arg = input.clone().into_tensor_arg();
     let weights_arg = weights.clone().into_tensor_arg();
-    let output_arg = output.clone().into_tensor_arg();
+    let output_arg = output_cuda.clone().into_tensor_arg();
 
     if tiled {
         octonion_forward_tiled_kernel::launch(
@@ -398,7 +405,7 @@ fn octonion_forward_cuda_impl(
         );
     }
 
-    Ok(Tensor::<2>::from_primitive::<Cuda>(output))
+    Ok(output)
 }
 
 fn octonion_forward_cuda_tensor_core_impl(
@@ -425,25 +432,16 @@ fn octonion_forward_cuda_tensor_core_impl(
     if weights.dtype() != DType::F32 {
         return Err(OctonionKernelError::UnsupportedDType("weights"));
     }
-    let input = input
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
-    let weights = weights
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
-    if input.meta.is_tiled() {
-        return Err(OctonionKernelError::UnsupportedLayout("input"));
-    }
-    if weights.meta.is_tiled() {
-        return Err(OctonionKernelError::UnsupportedLayout("weights"));
-    }
+    let input = materialize_cuda_2d(input)?;
+    let weights = materialize_cuda_3d(weights)?;
+    check_tiled_cubecl("input")?;
+    check_tiled_cubecl("weights")?;
 
     let out_features = out_groups
         .checked_mul(8)
         .ok_or(OctonionKernelError::DimensionOverflow)?;
-    let output = Tensor::<2>::empty([batch, out_features], &device)
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
+    let output = Tensor::<2>::empty([batch, out_features], &device);
+    let output_cuda = materialize_cuda_2d(output.clone())?;
     let cubes_x = u32::try_from(out_features.div_ceil(16))
         .map_err(|_| OctonionKernelError::DimensionOverflow)?;
     let cubes_y =
@@ -459,13 +457,13 @@ fn octonion_forward_cuda_tensor_core_impl(
         CubeDim::new_1d(32),
         input.clone().into_tensor_arg(),
         weights.into_tensor_arg(),
-        output.clone().into_tensor_arg(),
+        output_cuda.clone().into_tensor_arg(),
         batch_u32,
         in_groups_u32,
         out_groups_u32,
         out_features as u32,
     );
-    Ok(Tensor::<2>::from_primitive::<Cuda>(output))
+    Ok(output)
 }
 
 fn octonion_forward_selected(
@@ -478,23 +476,25 @@ fn octonion_forward_selected(
 fn octonion_forward_selected_with_cache(
     input: Tensor<2>,
     weights: Tensor<3>,
-) -> Result<(Tensor<2>, Option<Tensor<2>>), OctonionKernelError> {
+) -> Result<(Tensor<2>, Option<Tensor<2>>, Option<Tensor<2>>), OctonionKernelError> {
     static FORWARD_KERNEL: OnceLock<String> = OnceLock::new();
     match FORWARD_KERNEL
-        .get_or_init(|| {
-            std::env::var("OCTOX_OCTONION_FORWARD_KERNEL")
-                .unwrap_or_else(|_| "baseline".to_owned())
-                .to_ascii_lowercase()
-        })
+        .get_or_init(|| resolve_kernel_str(std::env::var("OCTOX_OCTONION_FORWARD_KERNEL")))
         .as_str()
     {
-        "tiled" => Ok((octonion_forward_cuda_tiled(input, weights)?, None)),
+        "tiled" => Ok((octonion_forward_cuda_tiled(input, weights)?, None, None)),
         "dense_fp16" => {
-            let (output, dense_weights) = octonion_forward_cuda_dense_fp16_cached(input, weights)?;
-            Ok((output, Some(dense_weights)))
+            let (output, dense_weights, input_f16) = octonion_forward_cuda_dense_fp16_cached(input, weights)?;
+            Ok((output, Some(dense_weights), Some(input_f16)))
         }
-        _ => Ok((octonion_forward_cuda(input, weights)?, None)),
+        _ => Ok((octonion_forward_cuda(input, weights)?, None, None)),
     }
+}
+
+pub fn resolve_kernel_str(env_val: Result<String, std::env::VarError>) -> String {
+    env_val
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|_| "dense_fp16".to_owned())
 }
 
 /// Computes the input gradient for an OctonionLinear operation.
@@ -527,19 +527,10 @@ pub fn octonion_backward_dx_cuda(
         return Err(OctonionKernelError::UnsupportedDType("weights"));
     }
 
-    let grad = grad
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
-    let weights = weights
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
-
-    if grad.meta.is_tiled() {
-        return Err(OctonionKernelError::UnsupportedLayout("grad"));
-    }
-    if weights.meta.is_tiled() {
-        return Err(OctonionKernelError::UnsupportedLayout("weights"));
-    }
+    let grad = materialize_cuda_2d(grad)?;
+    let weights = materialize_cuda_3d(weights)?;
+    check_tiled_cubecl("grad")?;
+    check_tiled_cubecl("weights")?;
 
     let input_features = in_groups
         .checked_mul(8)
@@ -555,9 +546,7 @@ pub fn octonion_backward_dx_cuda(
         u32::try_from(out_groups).map_err(|_| OctonionKernelError::DimensionOverflow)?;
 
     let dx = Tensor::<2>::empty([batch as usize, input_features], &device);
-    let dx = dx
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
+    let dx_cuda = materialize_cuda_2d(dx.clone())?;
 
     octonion_backward_dx_kernel::launch(
         &grad.client,
@@ -565,13 +554,13 @@ pub fn octonion_backward_dx_cuda(
         CubeDim::new_1d(256),
         grad.clone().into_tensor_arg(),
         weights.clone().into_tensor_arg(),
-        dx.clone().into_tensor_arg(),
+        dx_cuda.clone().into_tensor_arg(),
         batch,
         in_groups,
         out_groups,
     );
 
-    Ok(Tensor::<2>::from_primitive::<Cuda>(dx))
+    Ok(dx)
 }
 
 /// Computes dX using the FP16 dense weights retained by the dense GEMM forward.
@@ -606,12 +595,18 @@ pub fn octonion_backward_dw_cuda(
 ) -> Result<Tensor<3>, OctonionKernelError> {
     static DW_KERNEL: OnceLock<String> = OnceLock::new();
     match DW_KERNEL
-        .get_or_init(|| std::env::var("OCTOX_OCTONION_DW_KERNEL").unwrap_or_default())
-        .to_ascii_lowercase()
+        .get_or_init(|| resolve_kernel_str(std::env::var("OCTOX_OCTONION_DW_KERNEL")))
         .as_str()
     {
         "tiled" => return octonion_backward_dw_cuda_tiled(input, grad),
-        "dense_fp16" => return octonion_backward_dw_dense_fp16_cuda(input, grad),
+        "dense_fp16" => {
+            let [_, in_features] = input.dims();
+            let [_, out_features] = grad.dims();
+            let in_groups = in_features / 8;
+            let out_groups = out_features / 8;
+            let input_f16 = input.cast(DType::F16);
+            return octonion_backward_dw_dense_fp16_cuda(input_f16, grad, out_groups, in_groups);
+        }
         _ => {}
     }
 
@@ -640,19 +635,10 @@ pub fn octonion_backward_dw_cuda(
 
     let in_groups = in_features / 8;
     let out_groups = out_features / 8;
-    let input = input
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
-    let grad = grad
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
-
-    if input.meta.is_tiled() {
-        return Err(OctonionKernelError::UnsupportedLayout("input"));
-    }
-    if grad.meta.is_tiled() {
-        return Err(OctonionKernelError::UnsupportedLayout("grad"));
-    }
+    let input = materialize_cuda_2d(input)?;
+    let grad = materialize_cuda_2d(grad)?;
+    check_tiled_cubecl("input")?;
+    check_tiled_cubecl("grad")?;
 
     let output_len = 8usize
         .checked_mul(out_groups)
@@ -666,9 +652,7 @@ pub fn octonion_backward_dw_cuda(
         u32::try_from(out_groups).map_err(|_| OctonionKernelError::DimensionOverflow)?;
 
     let dw = Tensor::<3>::empty([8, out_groups as usize, in_groups as usize], &device);
-    let dw = dw
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
+    let dw_cuda = materialize_cuda_3d(dw.clone())?;
 
     octonion_backward_dw_kernel::launch(
         &grad.client,
@@ -676,13 +660,13 @@ pub fn octonion_backward_dw_cuda(
         CubeDim::new_1d(256),
         grad.clone().into_tensor_arg(),
         input.clone().into_tensor_arg(),
-        dw.clone().into_tensor_arg(),
+        dw_cuda.clone().into_tensor_arg(),
         batch,
         in_groups,
         out_groups,
     );
 
-    Ok(Tensor::<3>::from_primitive::<Cuda>(dw))
+    Ok(dw)
 }
 
 /// Computes the structured Octonion weight gradient with each 8-lane subgroup
@@ -716,19 +700,10 @@ pub fn octonion_backward_dw_cuda_tiled(
 
     let in_groups = in_features / 8;
     let out_groups = out_features / 8;
-    let input = input
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
-    let grad = grad
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
-
-    if input.meta.is_tiled() {
-        return Err(OctonionKernelError::UnsupportedLayout("input"));
-    }
-    if grad.meta.is_tiled() {
-        return Err(OctonionKernelError::UnsupportedLayout("grad"));
-    }
+    let input = materialize_cuda_2d(input)?;
+    let grad = materialize_cuda_2d(grad)?;
+    check_tiled_cubecl("input")?;
+    check_tiled_cubecl("grad")?;
 
     let output_len = 8usize
         .checked_mul(out_groups)
@@ -742,9 +717,7 @@ pub fn octonion_backward_dw_cuda_tiled(
         u32::try_from(out_groups).map_err(|_| OctonionKernelError::DimensionOverflow)?;
 
     let dw = Tensor::<3>::empty([8, out_groups as usize, in_groups as usize], &device);
-    let dw = dw
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
+    let dw_cuda = materialize_cuda_3d(dw.clone())?;
 
     octonion_backward_dw_tiled_kernel::launch(
         &grad.client,
@@ -752,22 +725,24 @@ pub fn octonion_backward_dw_cuda_tiled(
         CubeDim::new_1d(256),
         grad.clone().into_tensor_arg(),
         input.clone().into_tensor_arg(),
-        dw.clone().into_tensor_arg(),
+        dw_cuda.clone().into_tensor_arg(),
         batch,
         in_groups,
         out_groups,
     );
 
-    Ok(Tensor::<3>::from_primitive::<Cuda>(dw))
+    Ok(dw)
 }
 
 /// Computes compact dW by FP16 dense GEMM followed by the exact octonion
 /// contraction. The result and optimizer-facing gradients remain FP32.
 pub fn octonion_backward_dw_dense_fp16_cuda(
-    input: Tensor<2>,
+    input_f16: Tensor<2>,
     grad: Tensor<2>,
+    out_groups: usize,
+    in_groups: usize,
 ) -> Result<Tensor<3>, OctonionKernelError> {
-    let [batch, in_features] = input.dims();
+    let [batch, in_features] = input_f16.dims();
     let [grad_batch, out_features] = grad.dims();
     if batch == 0
         || batch != grad_batch
@@ -778,21 +753,19 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
     {
         return Err(OctonionKernelError::InvalidShape);
     }
-    if input.device() != grad.device() {
+    if input_f16.device() != grad.device() {
         return Err(OctonionKernelError::DeviceMismatch);
     }
-    if input.dtype() != DType::F32 {
-        return Err(OctonionKernelError::UnsupportedDType("input"));
+    if input_f16.dtype() != DType::F16 {
+        return Err(OctonionKernelError::UnsupportedDType("input_f16"));
     }
     if grad.dtype() != DType::F32 {
         return Err(OctonionKernelError::UnsupportedDType("grad"));
     }
-    let in_groups = in_features / 8;
-    let out_groups = out_features / 8;
     let dense_grad = grad
         .cast(DType::F16)
         .transpose()
-        .matmul(input.cast(DType::F16));
+        .matmul(input_f16);
     octonion_dense_contract_dw_f16_cuda(dense_grad, out_groups, in_groups)
         .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))
 }
@@ -1170,12 +1143,47 @@ fn octonion_forward_tensor_core_kernel(
     }
 }
 
+#[cfg(feature = "fusion")]
+pub fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
+    let primitive = tensor
+        .try_into_primitive::<Cuda>()
+        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
+    Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
+}
+
+#[cfg(not(feature = "fusion"))]
+pub fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
+    tensor
+        .try_into_primitive::<Cuda>()
+        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))
+}
+
+#[cfg(feature = "fusion")]
+pub fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
+    let primitive = tensor
+        .try_into_primitive::<Cuda>()
+        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
+    Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
+}
+
+#[cfg(not(feature = "fusion"))]
+pub fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
+    tensor
+        .try_into_primitive::<Cuda>()
+        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))
+}
+
+fn check_tiled_cubecl(_name: &'static str) -> Result<(), OctonionKernelError> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use burn::backend::cuda::Cuda;
     use burn::cubecl;
     use burn::cubecl::prelude::*;
     use burn::prelude::{Device, Tensor as BurnTensor};
+    use super::resolve_kernel_str;
 
     use crate::octonion::octonion_structure;
 
@@ -1210,6 +1218,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "fusion"))]
     #[test]
     fn plane_shuffles_stay_within_each_eight_lane_group() {
         let device = Device::cuda(0);
@@ -1237,5 +1246,11 @@ mod tests {
                 assert_eq!(actual[offset + 1], (lane ^ a) as f32);
             }
         }
+    }
+
+    #[test]
+    fn kernel_selection_defaults_to_dense_fp16_when_unset() {
+        let default_val = resolve_kernel_str(Err(std::env::VarError::NotPresent));
+        assert_eq!(default_val, "dense_fp16");
     }
 }

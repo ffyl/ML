@@ -1,0 +1,316 @@
+#[derive(Debug)]
+struct Options {
+    data_dir: PathBuf,
+    output_dir: PathBuf,
+    stage: String,
+    resume_from: Option<PathBuf>,
+    updates: usize,
+    epochs: Option<usize>,
+    validation_batches: usize,
+    validation_interval: usize,
+    batch_size: usize,
+    allow_resume_smoke_update: bool,
+    learning_rate: f64,
+    warmup_steps: usize,
+    min_lr_ratio: f64,
+    grad_clip: f32,
+    beta_2: f32,
+    weight_decay: f64,
+    exclude_weight_decay: bool,
+    allow_resume_lr_change: bool,
+    seed: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct RunConfig {
+    stage: String,
+    #[serde(default)]
+    run_id: String,
+    #[serde(default)]
+    start_timestamp_utc: String,
+    created_unix_seconds: u64,
+    source_sha256: String,
+    train_artifact_sha256: String,
+    validation_artifact_sha256: String,
+    manifest_sha256: String,
+    tokenizer_sha256: String,
+    split_seed: u64,
+    epoch_shuffle: String,
+    seed: u64,
+    vocab_size: usize,
+    d_model: usize,
+    heads: usize,
+    d_ff: usize,
+    layers: usize,
+    sequence_length: usize,
+    batch_size: usize,
+    max_updates: usize,
+    optimizer: String,
+    learning_rate: f64,
+    #[serde(default)]
+    warmup_steps: usize,
+    #[serde(default = "default_min_lr_ratio")]
+    min_lr_ratio: f64,
+    learning_rate_is_experimental_candidate: bool,
+    weight_decay: f64,
+    weight_decay_is_experimental_candidate: bool,
+    validation_interval_updates: usize,
+    validation_batches: String,
+    pad_token_id: u32,
+    device: String,
+    initialization: String,
+    resumed_from: Option<String>,
+    #[serde(default)]
+    precision: String,
+    #[serde(default)]
+    architecture: String,
+    #[serde(default = "default_octonion_forward_kernel")]
+    octonion_forward_kernel: String,
+    #[serde(default = "default_octonion_forward_kernel")]
+    octonion_dw_kernel: String,
+    #[serde(default)]
+    adamw_beta_1: f32,
+    #[serde(default = "default_beta_2")]
+    adamw_beta_2: f32,
+    #[serde(default)]
+    adamw_epsilon: f32,
+    #[serde(default)]
+    adamw_amsgrad: bool,
+    #[serde(default)]
+    adamw_cautious_weight_decay: bool,
+    #[serde(default)]
+    gradient_clipping: Option<String>,
+    #[serde(default)]
+    exclude_weight_decay_from_embeddings_norms_and_lm_head: bool,
+    #[serde(default)]
+    cuda_rng_seed_source: String,
+    #[serde(default)]
+    validation_sample_seed: u64,
+    #[serde(default)]
+    validation_sample_windows: usize,
+    #[serde(default)]
+    validation_sample_targets: u64,
+    #[serde(default)]
+    validation_sample_sha256: String,
+    #[serde(default)]
+    validation_unigram_entropy_nats: f64,
+    #[serde(default)]
+    git_commit: Option<String>,
+    #[serde(default)]
+    rustc_version: Option<String>,
+    #[serde(default)]
+    cuda_toolkit_version: Option<String>,
+    #[serde(default)]
+    cuda_driver_version: Option<String>,
+    #[serde(default)]
+    cuda_device_name: Option<String>,
+    #[serde(default)]
+    cudarc_cuda_version_override: Option<String>,
+    #[serde(default)]
+    burn_version: String,
+    #[serde(default)]
+    cubecl_version: String,
+    #[serde(default)]
+    cubecl_cuda_version: String,
+    #[serde(default)]
+    safety_stop_policy: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct DatasetIdentity {
+    source_sha256: String,
+    train_artifact_sha256: String,
+    validation_artifact_sha256: String,
+    manifest_sha256: String,
+    tokenizer_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct SamplerPosition {
+    next_epoch: u64,
+    next_batch_index: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct CheckpointMetadata {
+    format_version: u32,
+    completed_updates: usize,
+    sampler_position: SamplerPosition,
+    run_config: RunConfig,
+    dataset: DatasetIdentity,
+    parameter_ids: Vec<u64>,
+    runtime_rng_state: String,
+    #[serde(default)]
+    checkpoint_identity: String,
+    #[serde(default)]
+    model_sha256: String,
+    #[serde(default)]
+    optimizer_sha256: String,
+}
+
+struct ParameterIdCollector {
+    ids: Vec<u64>,
+}
+
+impl ModuleVisitor for ParameterIdCollector {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        self.ids.push(param.id.val());
+    }
+}
+
+struct ParameterIdRestorer<'a> {
+    ids: &'a [u64],
+    next: usize,
+    incomplete: bool,
+}
+
+impl ModuleMapper for ParameterIdRestorer<'_> {
+    fn map_float<const D: usize>(&mut self, mut param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+        if let Some(id) = self.ids.get(self.next) {
+            param.id = ParamId::from(*id);
+        } else {
+            self.incomplete = true;
+        }
+        self.next += 1;
+        param
+    }
+}
+
+#[derive(Serialize)]
+struct MetricRow {
+    run_id: String,
+    checkpoint_identity: String,
+    checkpoint_persisted: bool,
+    step: usize,
+    epoch: u64,
+    train_loss: Option<f64>,
+    validation_loss: Option<f64>,
+    validation_perplexity: Option<f64>,
+    validation_targets: Option<u64>,
+    validation_duration_seconds: Option<f64>,
+    gradient_norm: Option<f64>,
+    gradient_norm_before_clip: Option<f64>,
+    gradient_norm_after_clip: Option<f64>,
+    effective_learning_rate: Option<f64>,
+    forward_seconds: Option<f64>,
+    loss_seconds: Option<f64>,
+    backward_seconds: Option<f64>,
+    grad_norm_seconds: Option<f64>,
+    optimizer_seconds: Option<f64>,
+    non_pad_targets_processed: u64,
+    cumulative_non_pad_targets_processed: u64,
+    targets_per_second: Option<f64>,
+    step_duration_seconds: Option<f64>,
+    elapsed_seconds: f64,
+    cuda_process_memory_mib: Option<u64>,
+    cuda_device_memory_used_mib: Option<u64>,
+    cuda_device_memory_free_mib: Option<u64>,
+    cuda_memory_observation_error: Option<String>,
+    status: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ValidationRecord {
+    step: usize,
+    loss: f64,
+    perplexity: f64,
+    valid_targets: u64,
+    batches: usize,
+    full_split: bool,
+    duration_seconds: f64,
+}
+
+struct Evaluation {
+    loss: f64,
+    valid_targets: u64,
+    batches: usize,
+    full_split: bool,
+    duration_seconds: f64,
+}
+
+struct ActiveRun {
+    output_dir: PathBuf,
+    run_id: String,
+    last_successful_step: usize,
+    latest_checkpoint_step: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct CheckpointInventoryItem {
+    step: usize,
+    checkpoint_identity: String,
+    model_sha256: String,
+    optimizer_sha256: String,
+    model_size_bytes: u64,
+    optimizer_size_bytes: u64,
+}
+
+#[derive(Default)]
+struct ParameterFiniteVisitor {
+    all_finite: Option<Tensor<1, burn::tensor::Bool>>,
+    parameters: usize,
+}
+
+impl ModuleVisitor for ParameterFiniteVisitor {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        let finite = param.val().is_finite().all();
+        self.all_finite = Some(match self.all_finite.take() {
+            Some(all_finite) => all_finite.bool_and(finite),
+            None => finite,
+        });
+        self.parameters += 1;
+    }
+}
+
+#[derive(Default)]
+struct MemorySnapshot {
+    process_memory_mib: Option<u64>,
+    device_used_mib: Option<u64>,
+    device_free_mib: Option<u64>,
+    error: Option<String>,
+}
+
+struct RuntimeVersions {
+    git_commit: Option<String>,
+    rustc: Option<String>,
+    cuda_toolkit: Option<String>,
+    cuda_driver: Option<String>,
+    cuda_device: Option<String>,
+    cudarc_override: Option<String>,
+}
+
+struct GradientNormVisitor<'a> {
+    gradients: &'a Gradients,
+    squared_norm: Option<Tensor<1>>,
+    missing: usize,
+}
+
+impl ModuleVisitor for GradientNormVisitor<'_> {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        let Some(gradient) = param.val().grad(self.gradients) else {
+            self.missing += 1;
+            return;
+        };
+        let squared_norm = gradient.square().sum();
+        self.squared_norm = Some(match self.squared_norm.take() {
+            Some(total) => total + squared_norm,
+            None => squared_norm,
+        });
+    }
+}
+
+struct GradientScaleVisitor<'a> {
+    gradients: &'a mut Gradients,
+    scale: f32,
+}
+
+impl ModuleVisitor for GradientScaleVisitor<'_> {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        if let Some(gradient) = param.val().grad(self.gradients) {
+            param
+                .val()
+                .grad_replace(self.gradients, gradient.mul_scalar(self.scale));
+        }
+    }
+}
+

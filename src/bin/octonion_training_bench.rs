@@ -224,6 +224,15 @@ fn main() {
         &device,
     );
     let grad = Tensor::<2>::ones([BATCH, OUT_GROUPS * 8], &device);
+    #[cfg(feature = "fusion")]
+    let cuda_device = input
+        .clone()
+        .try_into_primitive::<Cuda>()
+        .expect("CUDA input primitive")
+        .client
+        .device()
+        .clone();
+    #[cfg(not(feature = "fusion"))]
     let cuda_device = input
         .clone()
         .try_into_primitive::<Cuda>()

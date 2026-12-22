@@ -1,0 +1,276 @@
+fn parameter_ids<M: Module>(model: &M) -> Vec<u64> {
+    let mut collector = ParameterIdCollector { ids: Vec::new() };
+    model.visit(&mut collector);
+    collector.ids
+}
+
+fn parameters_are_finite<M: Module>(model: &M) -> AppResult<bool> {
+    let mut visitor = ParameterFiniteVisitor::default();
+    model.visit(&mut visitor);
+    if visitor.parameters == 0 {
+        return Err("model has no floating-point parameters to validate".into());
+    }
+    let finite = visitor
+        .all_finite
+        .ok_or("model parameter finite check produced no result")?;
+    Ok(read_int_scalar(finite.int())? != 0)
+}
+
+fn sha256_file(path: &Path) -> AppResult<String> {
+    let digest = Sha256::digest(fs::read(path)?);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn restore_parameter_ids<M: Module>(model: M, ids: &[u64]) -> AppResult<M> {
+    let mut current_ids = parameter_ids(&model);
+    if current_ids.len() != ids.len() {
+        return Err(format!(
+            "checkpoint has {} parameter IDs but model has {} floating parameters",
+            ids.len(),
+            current_ids.len()
+        )
+        .into());
+    }
+    let expected_count = current_ids.len();
+    current_ids.clear();
+    current_ids.extend_from_slice(ids);
+    current_ids.sort_unstable();
+    if current_ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("checkpoint contains duplicate parameter IDs".into());
+    }
+    let mut mapper = ParameterIdRestorer {
+        ids,
+        next: 0,
+        incomplete: false,
+    };
+    let model = model.map(&mut mapper);
+    if mapper.incomplete || mapper.next != expected_count {
+        return Err("could not restore all checkpoint parameter IDs".into());
+    }
+    Ok(model)
+}
+
+fn sampler_position(
+    completed_updates: usize,
+    batches_per_epoch: usize,
+) -> AppResult<SamplerPosition> {
+    if batches_per_epoch == 0 {
+        return Err("training split produced no batches".into());
+    }
+    Ok(SamplerPosition {
+        next_epoch: u64::try_from(completed_updates / batches_per_epoch)?,
+        next_batch_index: completed_updates % batches_per_epoch,
+    })
+}
+
+fn checkpoint(
+    output_dir: &Path,
+    step: usize,
+    model: &OctonionTransformer,
+    optimizer: &ModuleOptimizer,
+    run_config: &RunConfig,
+    dataset: &DatasetIdentity,
+    batches_per_epoch: usize,
+) -> AppResult<()> {
+    let path = output_dir.join(format!("checkpoint-{step:06}"));
+    if path.exists() {
+        return Err(format!("refusing to overwrite checkpoint: {}", path.display()).into());
+    }
+    let staging_path = output_dir.join(format!(".checkpoint-{step:06}.tmp-{}", std::process::id()));
+    if staging_path.exists() {
+        return Err(format!(
+            "refusing to overwrite checkpoint staging directory: {}",
+            staging_path.display()
+        )
+        .into());
+    }
+    fs::create_dir(&staging_path)?;
+    model
+        .clone()
+        .save_file(staging_path.join("model.bpk"))
+        .map_err(|error| format!("save model checkpoint at step {step}: {error}"))?;
+    optimizer
+        .save(staging_path.join("optimizer.bpk"))
+        .map_err(|error| format!("save optimizer checkpoint at step {step}: {error}"))?;
+    let model_sha256 = sha256_file(&staging_path.join("model.bpk"))?;
+    let optimizer_sha256 = sha256_file(&staging_path.join("optimizer.bpk"))?;
+    let metadata = CheckpointMetadata {
+        format_version: 1,
+        completed_updates: step,
+        sampler_position: sampler_position(step, batches_per_epoch)?,
+        run_config: run_config.clone(),
+        dataset: dataset.clone(),
+        parameter_ids: parameter_ids(model),
+        runtime_rng_state: "No stochastic training operations occur after model initialization; the data sampler is derived from the recorded seed and position. CUDA RNG state is not serialized.".to_owned(),
+        checkpoint_identity: format!("{}#step-{step:06}", run_config.run_id),
+        model_sha256,
+        optimizer_sha256,
+    };
+    {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(staging_path.join("checkpoint.json"))?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, &metadata)?;
+        writer.flush()?;
+    }
+    for filename in ["model.bpk", "optimizer.bpk", "checkpoint.json"] {
+        let file = staging_path.join(filename);
+        if !file.is_file() || fs::metadata(&file)?.len() == 0 {
+            return Err(format!("checkpoint step {step} is missing a non-empty {filename}").into());
+        }
+    }
+    fs::rename(&staging_path, &path)?;
+    for filename in ["model.bpk", "optimizer.bpk", "checkpoint.json"] {
+        if !path.join(filename).is_file() {
+            return Err(format!("checkpoint step {step} was published without {filename}").into());
+        }
+    }
+    Ok(())
+}
+
+fn checkpoint_if_missing(
+    output_dir: &Path,
+    step: usize,
+    model: &OctonionTransformer,
+    optimizer: &ModuleOptimizer,
+    run_config: &RunConfig,
+    dataset: &DatasetIdentity,
+    batches_per_epoch: usize,
+) -> AppResult<()> {
+    let path = output_dir.join(format!("checkpoint-{step:06}"));
+    if path.exists() {
+        let metadata = read_checkpoint_metadata(&path)?;
+        if metadata.completed_updates != step {
+            return Err(format!("checkpoint metadata step mismatch at {}", path.display()).into());
+        }
+        return Ok(());
+    }
+    checkpoint(
+        output_dir,
+        step,
+        model,
+        optimizer,
+        run_config,
+        dataset,
+        batches_per_epoch,
+    )
+}
+
+fn read_checkpoint_metadata(path: &Path) -> AppResult<CheckpointMetadata> {
+    let metadata: CheckpointMetadata =
+        serde_json::from_slice(&fs::read(path.join("checkpoint.json")).map_err(|error| {
+            format!(
+                "checkpoint {} has no resumable Stage 7 metadata: {error}",
+                path.display()
+            )
+        })?)?;
+    if metadata.format_version != 1 {
+        return Err(format!(
+            "unsupported checkpoint metadata version {}",
+            metadata.format_version
+        )
+        .into());
+    }
+    for filename in ["model.bpk", "optimizer.bpk"] {
+        let file_path = path.join(filename);
+        if !file_path.is_file() || fs::metadata(&file_path)?.len() == 0 {
+            return Err(format!(
+                "checkpoint is missing a non-empty required file {}",
+                file_path.display()
+            )
+            .into());
+        }
+    }
+    if !metadata.model_sha256.is_empty()
+        && metadata.model_sha256 != sha256_file(&path.join("model.bpk"))?
+    {
+        return Err("checkpoint model SHA-256 does not match its metadata".into());
+    }
+    if !metadata.optimizer_sha256.is_empty()
+        && metadata.optimizer_sha256 != sha256_file(&path.join("optimizer.bpk"))?
+    {
+        return Err("checkpoint optimizer SHA-256 does not match its metadata".into());
+    }
+    Ok(metadata)
+}
+
+fn checkpoint_inventory(
+    output_dir: &Path,
+    steps: &[usize],
+    dataset: &DatasetIdentity,
+    run_id: &str,
+    batches_per_epoch: usize,
+) -> AppResult<Vec<CheckpointInventoryItem>> {
+    let mut inventory = Vec::with_capacity(steps.len());
+    for &step in steps {
+        let path = output_dir.join(format!("checkpoint-{step:06}"));
+        let metadata = read_checkpoint_metadata(&path)?;
+        if metadata.completed_updates != step
+            || metadata.dataset != *dataset
+            || metadata.sampler_position != sampler_position(step, batches_per_epoch)?
+            || metadata.checkpoint_identity != format!("{run_id}#step-{step:06}")
+        {
+            return Err(format!("checkpoint metadata verification failed at step {step}").into());
+        }
+        let model_path = path.join("model.bpk");
+        let optimizer_path = path.join("optimizer.bpk");
+        inventory.push(CheckpointInventoryItem {
+            step,
+            checkpoint_identity: metadata.checkpoint_identity,
+            model_sha256: metadata.model_sha256,
+            optimizer_sha256: metadata.optimizer_sha256,
+            model_size_bytes: fs::metadata(model_path)?.len(),
+            optimizer_size_bytes: fs::metadata(optimizer_path)?.len(),
+        });
+    }
+    Ok(inventory)
+}
+
+fn validate_resume_config(
+    saved: &RunConfig,
+    current: &RunConfig,
+    allow_lr_change: bool,
+) -> AppResult<()> {
+    let mut comparable = saved.clone();
+    comparable.stage = current.stage.clone();
+    comparable.run_id = current.run_id.clone();
+    comparable.start_timestamp_utc = current.start_timestamp_utc.clone();
+    comparable.created_unix_seconds = current.created_unix_seconds;
+    comparable.max_updates = current.max_updates;
+    if allow_lr_change {
+        comparable.learning_rate = current.learning_rate;
+        comparable.warmup_steps = current.warmup_steps;
+        comparable.min_lr_ratio = current.min_lr_ratio;
+    }
+    comparable.validation_interval_updates = current.validation_interval_updates;
+    comparable.validation_batches = current.validation_batches.clone();
+    comparable.resumed_from = current.resumed_from.clone();
+    comparable.precision = current.precision.clone();
+    comparable.architecture = current.architecture.clone();
+    comparable.adamw_beta_1 = current.adamw_beta_1;
+    comparable.adamw_beta_2 = current.adamw_beta_2;
+    comparable.adamw_epsilon = current.adamw_epsilon;
+    comparable.adamw_amsgrad = current.adamw_amsgrad;
+    comparable.adamw_cautious_weight_decay = current.adamw_cautious_weight_decay;
+    comparable.gradient_clipping = current.gradient_clipping.clone();
+    comparable.safety_stop_policy = current.safety_stop_policy.clone();
+    comparable.git_commit = current.git_commit.clone();
+    comparable.rustc_version = current.rustc_version.clone();
+    comparable.cuda_toolkit_version = current.cuda_toolkit_version.clone();
+    comparable.cuda_driver_version = current.cuda_driver_version.clone();
+    comparable.cuda_device_name = current.cuda_device_name.clone();
+    comparable.cudarc_cuda_version_override = current.cudarc_cuda_version_override.clone();
+    comparable.burn_version = current.burn_version.clone();
+    comparable.cubecl_version = current.cubecl_version.clone();
+    comparable.cubecl_cuda_version = current.cubecl_cuda_version.clone();
+    if comparable != *current {
+        return Err(
+            "resume configuration differs from checkpoint (only total update target may change)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+

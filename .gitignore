@@ -6,3 +6,11 @@ wiki_en_*.txt.lm_cache/
 *.npz
 wiki_en_*.txt
 wiki_en_test.txt
+reports/octox_opt/*.log
+reports/octox_opt/*.nsys-rep
+reports/octox_opt/*.sqlite
+perf/
+*.sqlite
+*.nsys-rep
+*.bpk
+/reports
