@@ -341,7 +341,8 @@ mod stage7_tests {
             small_config().vocab_size * small_config().d_model
         );
         assert_eq!(untied_parameters - tied_parameters, 32 * 16);
-        assert_eq!(8192 * 2048, 16_777_216);
+        assert_eq!(VOCAB_SIZE * D_MODEL, 8192 * 2048);
+        assert_eq!(VOCAB_SIZE * D_MODEL, 16_777_216);
         Ok(())
     }
 
