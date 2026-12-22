@@ -52,6 +52,8 @@ fn write_run_config(path: &Path, config: &RunConfig) -> AppResult<()> {
 }
 
 fn default_octonion_forward_kernel() -> String {
-    "dense_fp16".to_owned()
+    // Keep the compact octonion representation throughout forward/backward.
+    // dense_fp16 expands every layer into a dense temporary retained for backward.
+    "tiled".to_owned()
 }
 
