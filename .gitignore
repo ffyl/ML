@@ -13,3 +13,4 @@ perf/
 *.sqlite
 *.nsys-rep
 *.bpk
+/reports

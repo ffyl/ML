@@ -582,6 +582,16 @@ fn training_run(
     let mut initial_input_values = Vec::new();
     let mut initial_target_values = Vec::new();
     let mut initial_gradient_l2 = None;
+    #[cfg(feature = "fusion")]
+    let cuda_device = dataset
+        .input
+        .clone()
+        .try_into_primitive::<Cuda>()
+        .expect("CUDA dataset input")
+        .client
+        .device()
+        .clone();
+    #[cfg(not(feature = "fusion"))]
     let cuda_device = dataset
         .input
         .clone()
@@ -1267,6 +1277,15 @@ fn measure_performance(
         device,
     );
     let grad = Tensor::<2>::ones([batch, features], device);
+    #[cfg(feature = "fusion")]
+    let cuda_device = input
+        .clone()
+        .try_into_primitive::<Cuda>()
+        .expect("CUDA input primitive")
+        .client
+        .device()
+        .clone();
+    #[cfg(not(feature = "fusion"))]
     let cuda_device = input
         .clone()
         .try_into_primitive::<Cuda>()
