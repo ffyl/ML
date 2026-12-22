@@ -209,6 +209,7 @@ mod stage7_tests {
         for field in [
             "run_id",
             "start_timestamp_utc",
+            "tie_weights",
             "precision",
             "architecture",
             "adamw_beta_1",
@@ -367,8 +368,9 @@ mod stage7_tests {
             .val()
             .grad(&gradients)
             .ok_or("tied embedding did not receive a gradient")?
-            .into_data()
-            .to_vec::<f32>()?;
+            .try_into_data()
+            .map_err(|error| format!("could not read tied embedding gradient: {error}"))?
+            .try_to_vec::<f32>()?;
 
         // CPU reference: lookup contributes one to every component of rows 1 and 2;
         // the tied output projection contributes the sum of hidden states to each row.
