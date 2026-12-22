@@ -191,7 +191,11 @@ impl OctonionTransformer {
         } else {
             // Model tensors and parameters are FP32. Keep this matmul in FP32:
             // the tied projection must not use the Octonion dense_fp16 path.
-            norm_out.matmul(self.token_embedding.weight.val().transpose())
+            let [batch, seq_len, d_model] = norm_out.dims();
+            norm_out
+                .reshape([batch * seq_len, d_model])
+                .matmul(self.token_embedding.weight.val().transpose())
+                .reshape([batch, seq_len, self.config.vocab_size])
         };
         Ok(logits)
     }
