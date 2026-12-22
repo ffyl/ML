@@ -356,8 +356,10 @@ mod stage7_tests {
         let embedding = burn::nn::EmbeddingConfig::new(4, 3).init(&device);
         let token_ids = Tensor::from_data(TensorData::new(vec![1_i32, 2], [1, 2]), &device);
         let hidden_values = vec![0.5_f32, -1.0, 2.0, 1.5, 0.25, -0.5];
+        // Flatten batch and sequence positions: the projection operates on
+        // [batch * sequence, d_model] before its result is reshaped to logits.
         let hidden = Tensor::from_data(
-            TensorData::new(hidden_values.clone(), [1, 2, 3]),
+            TensorData::new(hidden_values.clone(), [2, 3]),
             &device,
         );
         let embedded = embedding.forward(token_ids);
