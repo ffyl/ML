@@ -823,9 +823,9 @@ fn cuda_backward_kernels_respect_sliced_tensor_strides() {
 }
 
 #[test]
-fn default_octonion_kernel_uses_compact_tiled_path() {
+fn default_octonion_kernel_uses_cublas_gemm() {
     assert_eq!(
         resolve_kernel_str(Err(std::env::VarError::NotPresent)),
-        "tiled"
+        "dense_fp16_cublas"
     );
 }
