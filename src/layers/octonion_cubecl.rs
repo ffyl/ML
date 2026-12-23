@@ -1071,6 +1071,11 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
             i32::try_from(out_features).map_err(|_| OctonionKernelError::DimensionOverflow)?;
 
         let device = input_f16.device().without_autodiff();
+        // Keep the original autodiff tensors for the CubeCL fallback. Some
+        // Burn operations produce storage-tiled layouts that cuBLAS cannot use.
+        let fallback_input = input_f16.clone();
+        let fallback_grad = grad.clone();
+
         // The dense contraction kernel consumes an FP16 dense gradient.
         // Keep the GEMM output FP16 while accumulating products in FP32.
         let output = Tensor::<2>::empty([out_features, in_features], &device).cast(DType::F16);
@@ -1091,9 +1096,14 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
             || !is_contiguous(&grad_cuda, batch, out_features)
             || !is_contiguous(&output_cuda, out_features, in_features)
         {
-            return Err(OctonionKernelError::UnsupportedLayout(
-                "cuBLAS dW GEMM requires contiguous row-major FP16 inputs and FP16 output",
-            ));
+            // Match the non-cuBLAS path: form the FP16 dense gradient with
+            // CubeCL, then run the same octonion contraction kernel.
+            let dense_grad = fallback_grad
+                .cast(DType::F16)
+                .transpose()
+                .matmul(fallback_input);
+            return octonion_dense_contract_dw_f16_cuda(dense_grad, out_groups, in_groups)
+                .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
         }
 
         // Row-major dense_grad[N,K] = grad[B,N]^T * input[B,K].
