@@ -1005,19 +1005,6 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
             .cast(DType::F32));
     }
 
-    // BF16 dW uses BF16 operands and the backend's FP32-accumulating
-    // matmul implementation. The direct cuBLAS BF16->FP32 GEMM path has
-    // produced incorrect results on supported layouts, so keep it disabled
-    // until its output/leading-dimension contract is independently validated.
-    if compute_dtype == DType::BF16 {
-        let dense_grad = grad
-            .cast(DType::BF16)
-            .transpose()
-            .matmul(input_f16);
-        return octonion_dense_contract_dw_bf16_cuda(dense_grad, out_groups, in_groups)
-            .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
-    }
-
     #[cfg(feature = "cublas-gemm")]
     {
         let batch_i32 = i32::try_from(batch).map_err(|_| OctonionKernelError::DimensionOverflow)?;
@@ -1313,6 +1300,15 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
     }
     if grad.dtype() != DType::F32 {
         return Err(OctonionKernelError::UnsupportedDType("grad"));
+    }
+
+    // The direct cuBLAS BF16->FP32 dW path has produced incorrect results
+    // on supported layouts. Use the backend matmul path for BF16 until the
+    // cuBLAS output/leading-dimension contract is independently validated.
+    if compute_dtype == DType::BF16 {
+        let dense_grad = grad.cast(DType::BF16).transpose().matmul(input_f16);
+        return octonion_dense_contract_dw_bf16_cuda(dense_grad, out_groups, in_groups)
+            .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
     }
 
     // BF16 uses low-precision GEMM operands with FP32 accumulation/output
