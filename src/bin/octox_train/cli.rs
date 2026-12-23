@@ -148,3 +148,26 @@ where
     Ok(options)
 }
 
+
+#[cfg(test)]
+mod moe_cli_tests {
+    use super::parse_options_from;
+
+    #[test]
+    fn parses_sparse_moe_settings() {
+        let options = parse_options_from([
+            "--updates", "1", "--moe", "--moe-experts", "4", "--moe-start-layer", "2",
+        ].into_iter().map(str::to_owned)).unwrap();
+        assert!(options.moe_enabled);
+        assert_eq!(options.moe_experts, 4);
+        assert_eq!(options.moe_start_layer, 2);
+    }
+
+    #[test]
+    fn rejects_invalid_moe_expert_count() {
+        let result = parse_options_from([
+            "--updates", "1", "--moe", "--moe-experts", "1",
+        ].into_iter().map(str::to_owned));
+        assert!(result.is_err());
+    }
+}
