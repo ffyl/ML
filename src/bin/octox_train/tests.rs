@@ -95,6 +95,7 @@ mod stage7_tests {
             device: "CUDA FP32".to_owned(),
             initialization: "seeded".to_owned(),
             tie_weights: false,
+            gradient_checkpointing: false,
             resumed_from: None,
             precision: "FP32".to_owned(),
             architecture: "test".to_owned(),
