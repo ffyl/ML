@@ -2179,6 +2179,11 @@ fn launch(
         forward_kernel = string("octonion_forward_kernel")?;
         dw_kernel = string("octonion_dw_kernel")?;
         let saved_matrix_kernel = config.get("matrix_kernel").and_then(|v| v.as_str()).unwrap_or("octonion");
+        if settings.matrix_kernel != saved_matrix_kernel {
+            return Err(format!(
+                "checkpoint uses Matrix kernel '{saved_matrix_kernel}'; select the same Matrix kernel before resuming"
+            ));
+        }
         args.extend(["--matrix-kernel".into(), saved_matrix_kernel.to_owned()]);
     }
     let start_wall = std::time::SystemTime::now();
