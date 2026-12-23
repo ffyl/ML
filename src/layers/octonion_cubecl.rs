@@ -181,7 +181,10 @@ fn octonion_forward_cuda_dense_fp16_cublas_cached(
 
     let dense = octonion_dense_expand_cuda(weights)
         .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
-    let device = device_with_autodiff_context(input.device(), input.gradient_checkpointing_strategy());
+    // cuBLAS writes this output through a raw CubeCL buffer. The enclosing
+    // Octonion autodiff op records the graph, so allocate the temporary on the
+    // concrete non-autodiff device and wrap the result only at the op boundary.
+    let device = input.device().without_autodiff();
     let input_f16 = input.cast(DType::F16);
     let output = Tensor::<2>::empty([batch, out_features], &device);
 
