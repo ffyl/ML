@@ -403,16 +403,18 @@ fn cuda_sparse_moe_gradients_match_actual_expert_routing() {
         true,
     );
 
+    let mut expert_snapshots = Vec::with_capacity(4);
     for (expert_index, active) in activity[0].iter().copied().enumerate() {
         if expert_index == 0 {
             assert_module_gradient_presence(&block.ffn_expand, &gradients, active);
             assert_module_gradient_presence(&block.ffn_contract, &gradients, active);
+            let mut values = snapshot(&block.ffn_expand);
+            values.extend(snapshot(&block.ffn_contract));
+            expert_snapshots.push(values);
         } else {
-            assert_module_gradient_presence(
-                &block.moe_extra_experts[expert_index - 1],
-                &gradients,
-                active,
-            );
+            let expert = &block.moe_extra_experts[expert_index - 1];
+            assert_module_gradient_presence(expert, &gradients, active);
+            expert_snapshots.push(snapshot(expert));
         }
     }
 
@@ -420,4 +422,26 @@ fn cuda_sparse_moe_gradients_match_actual_expert_routing() {
         .inactive_moe_parameter_ids(&activity)
         .expect("derive inactive expert parameter allowlist");
     assert!(!allowed_missing.is_empty());
+
+    let gradients = GradientsParams::from_grads(gradients, &model);
+    let mut optimizer = AdamConfig::new().init();
+    let updated = optimizer.step(1e-3, model, gradients);
+    for (expert_index, active) in activity[0].iter().copied().enumerate() {
+        let block = &updated.blocks[0];
+        let mut after = if expert_index == 0 {
+            let mut values = snapshot(&block.ffn_expand);
+            values.extend(snapshot(&block.ffn_contract));
+            values
+        } else {
+            snapshot(&block.moe_extra_experts[expert_index - 1])
+        };
+        let before = &expert_snapshots[expert_index];
+        assert_eq!(before.len(), after.len());
+        let changed = before.iter().zip(&after).any(|(old, new)| old != new);
+        if active {
+            assert!(changed, "active expert {expert_index} did not update");
+        } else {
+            assert!(!changed, "inactive expert {expert_index} changed without gradients");
+        }
+    }
 }
