@@ -375,11 +375,10 @@ fn cuda_sparse_moe_gradients_match_actual_expert_routing() {
     let model = OctonionTransformer::new(config, &device)
         .expect("build sparse MoE Transformer")
         .train();
-    let tokens = tensor_tokens(
-        (0..4 * 32).map(|i| (i % 1023 + 1) as i64).collect(),
-        [4, 32],
-        &device,
-    );
+    // Two input tokens can activate at most two of the four experts, so the
+    // test always exercises inactive-expert gradient handling regardless of
+    // the randomly initialized router weights.
+    let tokens = tensor_tokens(vec![17, 29], [1, 2], &device);
     let (logits, auxiliary_loss, activity) = model
         .forward_with_aux_loss_and_routing(tokens.clone())
         .expect("MoE forward with routing metadata");
