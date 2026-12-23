@@ -938,7 +938,7 @@ pub fn octonion_backward_dx_cuda(
     Ok(dx)
 }
 
-/// Computes dX using the FP16 dense weights retained by the dense GEMM forward.
+/// Computes dX using FP16 or BF16 dense weights retained by the dense GEMM forward.
 pub fn octonion_backward_dx_dense_fp16_cuda(
     grad: Tensor<2>,
     dense_weights: Tensor<2>,
@@ -995,7 +995,7 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
             || !is_contiguous(&weights_cuda, out_features, in_features)
             || !is_contiguous(&output_cuda, batch, in_features)
         {
-            // Same FP16-input / FP32-output operation as cuBLAS, dispatched
+            // Same low-precision-input / FP32-output operation as cuBLAS, dispatched
             // through CubeCL so it can handle non-contiguous storage layouts.
             return Ok(fallback_grad
                 .cast(compute_dtype)
@@ -1281,8 +1281,8 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
         let fallback_input = input_f16.clone();
         let fallback_grad = grad.clone();
 
-        // The dense contraction kernel consumes an FP16 dense gradient.
-        // Keep the GEMM output FP16 while accumulating products in FP32.
+        // The dense contraction kernel consumes a low-precision dense gradient.
+        // Keep the GEMM output in the selected compute dtype while accumulating in FP32.
         let output = Tensor::<2>::empty([out_features, in_features], (&device, compute_dtype));
         let input_cuda = materialize_cuda_2d(input_f16)?;
         let grad_cuda = materialize_cuda_2d(grad.cast(compute_dtype))?;
@@ -1300,7 +1300,7 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
             || !is_contiguous(&grad_cuda, batch, out_features)
             || !is_contiguous(&output_cuda, out_features, in_features)
         {
-            // Match the non-cuBLAS path: form the FP16 dense gradient with
+            // Match the non-cuBLAS path: form the low-precision dense gradient with
             // CubeCL, then run the same octonion contraction kernel.
             let dense_grad = fallback_grad
                 .cast(compute_dtype)
