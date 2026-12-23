@@ -68,7 +68,7 @@ pub fn octonion_dense_expand_cuda(weights: Tensor<3>) -> Result<Tensor<2>, Dense
     let len = dense_rows
         .checked_mul(dense_cols)
         .ok_or(DenseExpansionError::InvalidShape)?;
-    let output = Tensor::<2>::empty([dense_rows, dense_cols], &device).cast(DType::F16);
+    let output = Tensor::<2>::empty([dense_rows, dense_cols], (&device, DType::F16));
     let output_cuda = materialize_cuda_2d(output.clone())?;
     let count = u32::try_from(len.div_ceil(256)).map_err(|_| DenseExpansionError::InvalidShape)?;
     octonion_dense_expand_kernel::launch(
