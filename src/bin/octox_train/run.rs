@@ -36,7 +36,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
     let octonion_dw_kernel = match std::env::var("OCTOX_OCTONION_DW_KERNEL") {
         Ok(v) => v,
         Err(_) => {
-            let v = default_octonion_forward_kernel();
+            let v = default_octonion_dw_kernel();
             println!("INFO: OCTOX_OCTONION_DW_KERNEL not set, defaulting to {v}");
             v
         }

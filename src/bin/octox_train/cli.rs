@@ -5,7 +5,7 @@ fn usage() -> &'static str {
      [--validation-interval POSITIVE_INTEGER] [--validation-batches N (0=full)] \
      [--batch-size 1..=64] [--lr VALUE] [--warmup-steps N] [--min-lr-ratio 0..=1] \
      [--grad-clip VALUE] [--beta2 VALUE] [--weight-decay VALUE] [--seed U64] \
-     [--no-weight-decay-exclusions] [--tie-weights] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
+     [--no-weight-decay-exclusions] [--tie-weights | --untie-weights] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
 }
 
 fn parse_options() -> AppResult<Options> {
@@ -28,7 +28,7 @@ fn parse_options() -> AppResult<Options> {
         weight_decay: DEFAULT_WEIGHT_DECAY,
         exclude_weight_decay: true,
         allow_resume_lr_change: false,
-        tie_weights: false,
+        tie_weights: true,
         seed: DEFAULT_SEED,
     };
     let mut updates_were_set = false;
@@ -48,6 +48,10 @@ fn parse_options() -> AppResult<Options> {
         }
         if argument == "--tie-weights" {
             options.tie_weights = true;
+            continue;
+        }
+        if argument == "--untie-weights" {
+            options.tie_weights = false;
             continue;
         }
         let value = args
