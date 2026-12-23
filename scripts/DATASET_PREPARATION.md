@@ -11,18 +11,30 @@ Default target proportions (document counts; actual proportions are printed afte
 
 | Slice | Target | Source |
 |---|---:|---|
-| English educational/general knowledge | 42% | `HuggingFaceFW/fineweb-edu` (`sample-10BT`) |
-| Linux shell / system administration | 18% | `NickIBrody/linux-shell-corpus-ru-en`, `mecha-org/linux-command-dataset`, AskUbuntu questions |
-| English conversations | 18% | `OpenAssistant/oasst1` |
-| Russian conversations | 14% | `OpenAssistant/oasst1` |
-| Other languages | 8% | `OpenAssistant/oasst1` |
+| Rust source code | **25%** | `NickIBrody/rust-code-suite` (per-record permissive-license filter) |
+| Rust tasks and explanations | **5%** | `Convence/Rust-Coder` |
+| Other programming languages | **15%** | `codeparrot/github-code` (selected languages and permissive licenses) |
+| Linux, shell and administration | **15%** | Linux shell corpus, Linux command dataset, AskUbuntu |
+| English education/general knowledge | 15% | `HuggingFaceFW/fineweb-edu` |
+| English conversations | 7% | `OpenAssistant/oasst1` |
+| Russian conversations | 6% | `OpenAssistant/oasst1` |
+| Other languages | 2% | `OpenAssistant/oasst1` |
 
-These are starting weights, not a claim that the source corpora have equal quality.
+This makes **30% Rust-specific**, **45% programming overall**, and **60% programming plus Linux**.
+The remaining 25% is general knowledge and conversation, so the model does not become a
+code-only autocomplete engine.
+
+Rust source files are kept only when their per-record license is in this allowlist:
+MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Unlicense, CC0-1.0 or Zlib. The original
+license/provenance metadata must still be reviewed before redistributing a corpus or model.
+The Stack-style GitHub corpora contain code from many repositories and do not have one
+universal license. See the [Rust Code Suite card](https://huggingface.co/datasets/NickIBrody/rust-code-suite),
+[Rust-Coder card](https://huggingface.co/datasets/Convence/Rust-Coder), and
+[GitHub Code card](https://huggingface.co/datasets/codeparrot/github-code).
+
 FineWeb-Edu is ODC-By 1.0 and subject to Common Crawl terms; OpenAssistant OASST1 is
-Apache-2.0; the Linux shell corpus is CC-BY-4.0; the Linux command dataset is Apache-2.0.
-Review each source card and attribution requirements before redistributing a resulting
-corpus or model. The AskUbuntu source card should be checked for its underlying data
-terms. The optional synthetic Russian supplement is CC-BY-4.0.
+Apache-2.0. Linux source licenses vary and must be checked on each dataset card.
+The builder records source IDs and license notes in `corpus_sources.json`.
 
 ## Setup
 
