@@ -2,9 +2,9 @@ fn clip_global_gradient_norm<M: Module>(
     model: &M,
     gradients: &mut Gradients,
     max_norm: f32,
-    allow_missing_sparse_gradients: bool,
+    allowed_missing_parameter_ids: &HashSet<u64>,
 ) -> AppResult<(f32, f32)> {
-    let norm_before = gradient_norm(model, gradients, allow_missing_sparse_gradients)?;
+    let norm_before = gradient_norm(model, gradients, allowed_missing_parameter_ids)?;
     if norm_before > max_norm {
         let scale = max_norm / norm_before;
         model.visit(&mut GradientScaleVisitor { gradients, scale });
