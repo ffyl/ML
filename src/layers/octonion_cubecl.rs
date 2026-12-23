@@ -790,6 +790,11 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
         let in_features_i32 =
             i32::try_from(in_features).map_err(|_| OctonionKernelError::DimensionOverflow)?;
 
+        // Preserve the autodiff tensors for the CubeCL fallback. Some small
+        // training/test shapes are represented with storage-tiled layouts that
+        // cannot be passed directly to cuBLAS.
+        let fallback_grad = grad.clone();
+        let fallback_weights = dense_weights.clone();
         let device = grad.device().without_autodiff();
         let grad_f16 = grad.cast(DType::F16);
         let output = Tensor::<2>::empty([batch, in_features], &device);
@@ -810,9 +815,12 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
             || !is_contiguous(&weights_cuda, out_features, in_features)
             || !is_contiguous(&output_cuda, batch, in_features)
         {
-            return Err(OctonionKernelError::UnsupportedLayout(
-                "cuBLAS dX GEMM requires contiguous row-major FP16 inputs and FP32 output",
-            ));
+            // Same FP16-input / FP32-output operation as cuBLAS, dispatched
+            // through CubeCL so it can handle non-contiguous storage layouts.
+            return Ok(fallback_grad
+                .cast(DType::F16)
+                .matmul(fallback_weights)
+                .cast(DType::F32));
         }
 
         // Row-major dX[B,K] = grad[B,N] * W[N,K]. In column-major form,
