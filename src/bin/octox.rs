@@ -4,7 +4,7 @@ mod trainer;
 
 use std::{
     env, fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -831,7 +831,6 @@ fn checkpoint_manager(
             _ => {}
         }
     }
-    Ok(None)
 }
 
 fn render_inference_playground(
