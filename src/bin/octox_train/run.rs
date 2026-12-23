@@ -155,7 +155,9 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         } else {
             "FP32".to_owned()
         },
-        model_record_version: 2,
+        model_record_version: 3,
+        matrix_kernel: options.matrix_kernel.clone(),
+        lowrank_rank: options.lowrank_rank,
         architecture: if options.moe_enabled {
             format!("decoder-only; shared Octonion attention; Top-1 sparse MoE FFN; {} experts in layers {}..{}; load-balancing coefficient=0.01; {}", options.moe_experts, options.moe_start_layer, LAYERS - 1, if options.tie_weights { "tied FP32 LM projection" } else { "independent dense bias-free LM head" })
         } else if options.tie_weights {
@@ -232,6 +234,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         Device::cuda(0).autodiff()
     };
     device.seed(options.seed);
+    let matrix_kernel = if options.matrix_kernel == "lowrank" { MatrixKernel::LowRank } else { MatrixKernel::Octonion };
     let mut model_config = OctonionTransformerConfig::small();
     model_config.vocab_size = VOCAB_SIZE;
     model_config.d_model = D_MODEL;
@@ -248,17 +251,19 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     let (mut model, mut optimizer) = if let (Some(checkpoint_path), Some(metadata)) =
         (options.resume_from.as_deref(), resume_metadata.as_ref())
     {
-        let model = load_transformer_checkpoint(
+        let model = load_transformer_checkpoint_with_matrix_kernel(
             checkpoint_path.join("model.bpk"),
             model_config,
             &device,
             metadata.run_config.model_record_version,
+            matrix_kernel,
+            options.lowrank_rank,
         )?.train();
         let model = restore_parameter_ids(model, &metadata.parameter_ids)?;
         let optimizer = build_optimizer(&options).load(checkpoint_path.join("optimizer.bpk"))?;
         (model, optimizer)
     } else {
-        let model = OctonionTransformer::new(model_config, &device)?.train();
+        let model = OctonionTransformer::new_with_matrix_kernel(model_config, &device, matrix_kernel, options.lowrank_rank)?.train();
         let optimizer = build_optimizer(&options);
         (model, optimizer)
     };
