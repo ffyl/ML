@@ -31,7 +31,7 @@ fn test_data_dir() -> &'static Path {
                 // Unique, sufficiently long documents keep the fixture deterministic
                 // while exercising the real BPE/token-file/manifest pipeline.
                 source.push_str(&format!(
-                    "Document {index}: alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu.\\n"
+                    "Document {index}: alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu.\n"
                 ));
             }
             std::fs::write(&source_path, source).expect("write Stage 7 fixture source");
@@ -52,7 +52,6 @@ fn test_data_dir() -> &'static Path {
         .as_path()
 }
 
-const SEQUENCE_LENGTH: usize = 128;
 const SEQUENCE_LENGTH: usize = 128;
 const BATCH_SIZE: usize = 8;
 
