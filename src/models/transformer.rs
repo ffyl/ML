@@ -421,6 +421,86 @@ impl OctonionExpert {
     }
 }
 
+
+/// Loads both the original dense checkpoint record and the current MoE-aware record.
+/// Version 1 mirrors the pre-MoE module layout exactly, then copies shared weights into
+/// the current model structure. This keeps old dense checkpoints resumable/inferable.
+pub fn load_transformer_checkpoint(
+    path: impl AsRef<std::path::Path>,
+    config: OctonionTransformerConfig,
+    device: &Device,
+    model_record_version: u32,
+) -> Result<OctonionTransformer, Box<dyn std::error::Error + Send + Sync>> {
+    if model_record_version >= 2 {
+        return Ok(OctonionTransformer::new(config, device)?
+            .try_load_file(path)?
+            .valid());
+    }
+    if config.moe_enabled {
+        return Err("legacy checkpoint records cannot contain MoE experts".into());
+    }
+
+    let fresh = OctonionTransformer::new(config.clone(), device)?;
+    let legacy = LegacyOctonionTransformer {
+        token_embedding: fresh.token_embedding,
+        position_embedding: fresh.position_embedding,
+        blocks: fresh.blocks.into_iter().map(|block| LegacyOctonionTransformerBlock {
+            attention_norm: block.attention_norm,
+            qkv_projection: block.qkv_projection,
+            attention_output: block.attention_output,
+            ffn_norm: block.ffn_norm,
+            ffn_expand: block.ffn_expand,
+            ffn_contract: block.ffn_contract,
+            activation: block.activation,
+        }).collect(),
+        final_norm: fresh.final_norm,
+        lm_head: fresh.lm_head,
+    }.try_load_file(path)?.valid();
+
+    let mut upgraded = OctonionTransformer::new(config, device)?;
+    upgraded.token_embedding = legacy.token_embedding;
+    upgraded.position_embedding = legacy.position_embedding;
+    upgraded.final_norm = legacy.final_norm;
+    upgraded.lm_head = legacy.lm_head;
+    upgraded.blocks = legacy.blocks.into_iter().zip(upgraded.blocks).map(|(old, current)| {
+        OctonionTransformerBlock {
+            attention_norm: old.attention_norm,
+            qkv_projection: old.qkv_projection,
+            attention_output: old.attention_output,
+            ffn_norm: old.ffn_norm,
+            ffn_expand: old.ffn_expand,
+            ffn_contract: old.ffn_contract,
+            activation: old.activation,
+            d_model: current.d_model,
+            n_heads: current.n_heads,
+            head_dim: current.head_dim,
+            moe_router: current.moe_router,
+            moe_extra_experts: current.moe_extra_experts,
+        }
+    }).collect();
+    Ok(upgraded.valid())
+}
+
+#[derive(Module, Debug)]
+struct LegacyOctonionTransformer {
+    token_embedding: Embedding,
+    position_embedding: Embedding,
+    blocks: Vec<LegacyOctonionTransformerBlock>,
+    final_norm: RmsNorm,
+    lm_head: Option<Linear>,
+}
+
+#[derive(Module, Debug)]
+struct LegacyOctonionTransformerBlock {
+    attention_norm: RmsNorm,
+    qkv_projection: OctonionLinearModule,
+    attention_output: OctonionLinearModule,
+    ffn_norm: RmsNorm,
+    ffn_expand: OctonionLinearModule,
+    ffn_contract: OctonionLinearModule,
+    activation: Gelu,
+}
+
 #[cfg(test)]
 mod moe_config_tests {
     use super::OctonionTransformerConfig;
