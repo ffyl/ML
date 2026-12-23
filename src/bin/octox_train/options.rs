@@ -323,15 +323,15 @@ impl ModuleVisitor for GradientNormVisitor<'_> {
 
 struct GradientScaleVisitor<'a> {
     gradients: &'a mut Gradients,
-    scale: f32,
+    scale: Tensor<1>,
 }
 
 impl ModuleVisitor for GradientScaleVisitor<'_> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
         if let Some(gradient) = param.val().grad(self.gradients) {
-            param
-                .val()
-                .grad_replace(self.gradients, gradient.mul_scalar(self.scale));
+            // Reshape the one-element device scalar to a rank-D broadcast shape.
+            let scale = self.scale.clone().reshape([1; D]);
+            param.val().grad_replace(self.gradients, gradient.mul(scale));
         }
     }
 }
