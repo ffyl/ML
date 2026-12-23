@@ -294,7 +294,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         TensorData::new(compact_values, [8, OUT_FEATURES / 8, IN_FEATURES / 8]),
         &burn_device,
     );
-    #[cfg(feature = "fusion")]
     let cuda_device = weights
         .clone()
         .try_into_primitive::<Cuda>()
@@ -302,12 +301,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .client
         .device()
         .clone();
-    #[cfg(not(feature = "fusion"))]
-    let cuda_device = weights
-        .clone()
-        .try_into_primitive::<Cuda>()
-        .expect("CUDA weights")
-        .device;
 
     let expansion_time = time_burn_expand(&weights, &cuda_device);
     let dense_tensor = octonion_dense_expand_cuda(weights.clone())?;
