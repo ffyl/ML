@@ -26,11 +26,18 @@ except ImportError:
     raise
 
 DEFAULT_WEIGHTS = {
-    "linux": 0.18,
-    "english_education": 0.42,
-    "english_conversation": 0.18,
-    "russian_conversation": 0.14,
-    "other_languages": 0.08,
+    "rust_code": 0.25,
+    "rust_instruction": 0.05,
+    "other_code": 0.15,
+    "linux": 0.15,
+    "english_education": 0.15,
+    "english_conversation": 0.07,
+    "russian_conversation": 0.06,
+    "other_languages": 0.02,
+}
+PERMISSIVE_LICENSES = {
+    "mit", "apache-2.0", "bsd-2-clause", "bsd-3-clause",
+    "isc", "unlicense", "cc0-1.0", "zlib",
 }
 LINUX_DOMAINS = (
     "kernel.org", "docs.kernel.org", "wiki.archlinux.org", "archlinux.org",
@@ -149,6 +156,93 @@ def collect_linux(quota: int, seen: set[str], stats: Counter, seed: int, scan_mu
     return collected
 
 
+def collect_rust_code(quota: int, seen: set[str], stats: Counter, seed: int, scan_multiplier: int) -> list[str]:
+    rows = stream("NickIBrody/rust-code-suite", None, "train", seed)
+    result: list[str] = []
+    scanned = 0
+    for row in rows:
+        scanned += 1
+        stats["rust_code.scanned"] += 1
+        if scanned > quota * scan_multiplier or len(result) >= quota:
+            break
+        license_name = str(row.get("license") or "").lower().strip()
+        if license_name not in PERMISSIVE_LICENSES:
+            stats["rust_code.license_rejected"] += 1
+            continue
+        text = clean_text(row.get("text"), min_chars=80, min_words=8)
+        if not text:
+            stats["rust_code.rejected"] += 1
+            continue
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if digest in seen:
+            stats["rust_code.duplicates"] += 1
+            continue
+        seen.add(digest)
+        result.append(text)
+        stats["rust_code.accepted"] += 1
+    return result
+
+
+def collect_rust_instruction(quota: int, seen: set[str], stats: Counter, seed: int, scan_multiplier: int) -> list[str]:
+    rows = stream("Convence/Rust-Coder", None, "train", seed)
+    result: list[str] = []
+    scanned = 0
+    for row in rows:
+        scanned += 1
+        stats["rust_instruction.scanned"] += 1
+        if scanned > quota * scan_multiplier or len(result) >= quota:
+            break
+        instruction = clean_text(row.get("instruction"), min_chars=8, min_words=2)
+        code = clean_text(row.get("code"), min_chars=12, min_words=2)
+        explanation = clean_text(row.get("explanation"), min_chars=20, min_words=4)
+        if not instruction or not code:
+            stats["rust_instruction.rejected"] += 1
+            continue
+        text = f"Rust task: {instruction} Rust code: {code}"
+        if explanation:
+            text += f" Explanation: {explanation}"
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if digest in seen:
+            stats["rust_instruction.duplicates"] += 1
+            continue
+        seen.add(digest)
+        result.append(text)
+        stats["rust_instruction.accepted"] += 1
+    return result
+
+
+def collect_other_code(quota: int, seen: set[str], stats: Counter, seed: int, scan_multiplier: int) -> list[str]:
+    languages = ["Python", "C++", "C", "GO", "JavaScript", "TypeScript", "Shell", "Java"]
+    rows = load_dataset(
+        "codeparrot/github-code", split="train", streaming=True,
+        languages=languages, licenses=sorted(PERMISSIVE_LICENSES),
+    )
+    try:
+        rows = rows.shuffle(seed=seed, buffer_size=10_000)
+    except Exception:
+        pass
+    result: list[str] = []
+    scanned = 0
+    for row in rows:
+        scanned += 1
+        stats["other_code.scanned"] += 1
+        if scanned > quota * scan_multiplier or len(result) >= quota:
+            break
+        code = row.get("code")
+        if not isinstance(code, str) or len(code) < 80 or len(code) > 20_000:
+            stats["other_code.rejected"] += 1
+            continue
+        text = f"Language: {row.get('language', 'code')} File: {row.get('path', '')}\\n{code}"
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if digest in seen:
+            stats["other_code.duplicates"] += 1
+            continue
+        seen.add(digest)
+        result.append(text)
+        stats["other_code.accepted"] += 1
+    return result
+
+
 def extract_oasst(row: dict[str, Any]) -> tuple[str, str]:
     text = clean_text(row.get("text"), min_chars=24, min_words=4)
     lang = str(row.get("lang") or row.get("language") or "").lower()
@@ -210,6 +304,11 @@ def take_records(
 
 def build(args: argparse.Namespace) -> int:
     weights = dict(DEFAULT_WEIGHTS)
+    if args.rust_weight is not None:
+        weights["rust_code"] = args.rust_weight * (5.0 / 6.0)
+        weights["rust_instruction"] = args.rust_weight * (1.0 / 6.0)
+    if args.other_code_weight is not None:
+        weights["other_code"] = args.other_code_weight
     if args.linux_weight is not None:
         weights["linux"] = args.linux_weight
     if args.english_education_weight is not None:
@@ -239,14 +338,36 @@ def build(args: argparse.Namespace) -> int:
     print("Weights: " + ", ".join(f"{k}={weights[k]:.1%}" for k in weights))
 
     # Linux documentation is sampled from FineWeb URLs on official/community Linux domains.
+    if quotas["rust_code"]:
+        print("\n[1/8] Streaming Rust source corpus (permissive licenses only)...")
+        selected["rust_code"] = collect_rust_code(
+            quotas["rust_code"], seen, stats, args.seed, args.scan_multiplier,
+        )
+
+    if quotas["rust_instruction"]:
+        print("\n[2/8] Loading Rust tasks, code and explanations...")
+        selected["rust_instruction"] = collect_rust_instruction(
+            quotas["rust_instruction"], seen, stats, args.seed + 1, args.scan_multiplier,
+        )
+
+    if quotas["other_code"]:
+        print("\n[3/8] Streaming other programming languages...")
+        try:
+            selected["other_code"] = collect_other_code(
+                quotas["other_code"], seen, stats, args.seed + 2, args.scan_multiplier,
+            )
+        except Exception as exc:
+            print(f"Warning: GitHub Code stream unavailable: {exc}", file=sys.stderr)
+            selected["other_code"] = []
+
     if quotas["linux"]:
-        print("\n[1/5] Loading Linux shell, command and AskUbuntu corpora...")
+        print("\n[4/8] Loading Linux shell, command and AskUbuntu corpora...")
         selected["linux"] = collect_linux(
             quotas["linux"], seen, stats, args.seed, args.scan_multiplier,
         )
 
     if quotas["english_education"]:
-        print("\n[2/5] Streaming FineWeb-Edu (English educational/general knowledge)...")
+        print("\n[5/8] Streaming FineWeb-Edu (English educational/general knowledge)...")
         rows = stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", args.seed + 1)
         selected["english_education"] = take_records(
             rows, quotas["english_education"], "english_education", seen,
@@ -254,7 +375,7 @@ def build(args: argparse.Namespace) -> int:
         )
 
     if any(quotas[k] for k in ("english_conversation", "russian_conversation", "other_languages")):
-        print("\n[3/5] Streaming OpenAssistant multilingual conversations...")
+        print("\n[6/8] Streaming OpenAssistant multilingual conversations...")
         rows = stream("OpenAssistant/oasst1", None, "train", args.seed + 2)
         # One pass; route messages into language buckets to avoid downloading the stream repeatedly.
         buckets = {k: [] for k in ("english_conversation", "russian_conversation", "other_languages")}
@@ -298,7 +419,7 @@ def build(args: argparse.Namespace) -> int:
     # Optional bilingual prompt/response supplement, only used if OASST has too few Russian turns.
     ru_missing = max(0, quotas["russian_conversation"] - len(selected.get("russian_conversation", [])))
     if ru_missing and args.ru_supplement:
-        print(f"\n[4/5] Filling up to {ru_missing:,} Russian records from bilingual prompt/response data...")
+        print(f"\n[7/8] Filling up to {ru_missing:,} Russian records from bilingual prompt/response data...")
         try:
             rows = stream("SonexaAI/ru_eng-dataset", None, "train", args.seed + 3)
             fallback: list[str] = []
@@ -324,7 +445,7 @@ def build(args: argparse.Namespace) -> int:
         except Exception as exc:
             print(f"Warning: Russian supplement unavailable: {exc}", file=sys.stderr)
 
-    print("\n[5/5] Writing normalized corpus...")
+    print("\n[8/8] Writing normalized corpus...")
     ordered: list[tuple[str, str]] = []
     for category, documents in selected.items():
         ordered.extend((category, text) for text in documents)
@@ -350,6 +471,9 @@ def build(args: argparse.Namespace) -> int:
         "category_documents": dict(counts),
         "stream_stats": dict(stats),
         "sources": [
+            {"id": "NickIBrody/rust-code-suite", "purpose": "Rust source files; permissive per-file licenses only", "license": "Per-record license metadata"},
+            {"id": "Convence/Rust-Coder", "purpose": "Rust instructions, code and explanations", "license": "Apache-2.0"},
+            {"id": "codeparrot/github-code", "purpose": "Other languages; permissive per-record licenses only", "license": "Per-record license metadata"},
             {"id": "NickIBrody/linux-shell-corpus-ru-en", "purpose": "Bilingual Linux shell assistant dialogues", "license": "CC-BY-4.0"},\n            {"id": "mecha-org/linux-command-dataset", "purpose": "Natural-language Linux command examples", "license": "Apache-2.0"},\n            {"id": "sentence-transformers/askubuntu-questions", "purpose": "AskUbuntu technical questions", "license": "See source dataset card"},
             {"id": "HuggingFaceFW/fineweb-edu", "purpose": "English educational and general knowledge", "license": "ODC-By-1.0; Common Crawl terms apply"},
             {"id": "OpenAssistant/oasst1", "purpose": "English, Russian and other-language conversations", "license": "Apache-2.0"},
@@ -404,6 +528,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-prepare", action="store_true")
     parser.add_argument("--ru-supplement", action="store_true",
                         help="Allow the CC-BY-4.0 synthetic bilingual dataset to fill Russian shortfall.")
+    parser.add_argument("--rust-weight", type=float, help="Combined Rust source and Rust instruction share.")
+    parser.add_argument("--other-code-weight", type=float)
     parser.add_argument("--linux-weight", type=float)
     parser.add_argument("--english-education-weight", type=float)
     parser.add_argument("--english-conversation-weight", type=float)
