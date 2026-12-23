@@ -11,9 +11,13 @@ use std::{
 
 use burn::prelude::Device;
 use crossterm::{
+    cursor::{Hide, MoveTo, Show},
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode,
+    },
 };
 use octox::{
     data::wiki::{BOS_ID, EOS_ID, PAD_ID},
@@ -2230,14 +2234,30 @@ struct TuiGuard;
 impl TuiGuard {
     fn enter() -> Result<Self, String> {
         enable_raw_mode().map_err(|e| e.to_string())?;
-        execute!(io::stdout(), EnterAlternateScreen).map_err(|e| e.to_string())?;
+        if let Err(error) = execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            Clear(ClearType::All),
+            MoveTo(0, 0),
+            Hide
+        ) {
+            let _ = disable_raw_mode();
+            return Err(error.to_string());
+        }
         Ok(Self)
     }
 }
 impl Drop for TuiGuard {
     fn drop(&mut self) {
+        // Restore the user's terminal even when a nested TUI screen returns an error.
+        let _ = execute!(
+            io::stdout(),
+            Show,
+            Clear(ClearType::All),
+            MoveTo(0, 0),
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
     }
 }
 fn tui() -> Result<(), String> {
