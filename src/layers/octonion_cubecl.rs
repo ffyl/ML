@@ -970,7 +970,10 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
     }
     #[cfg(not(feature = "cublas-gemm"))]
     {
-        return Ok(grad.cast(compute_dtype).matmul(dense_weights).cast(DType::F32));
+        return Ok(grad
+            .cast(compute_dtype)
+            .matmul(dense_weights)
+            .cast(DType::F32));
     }
 
     #[cfg(feature = "cublas-gemm")]
@@ -1274,7 +1277,8 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
         } else {
             octonion_dense_contract_dw_f16_cuda(dense_grad, out_groups, in_groups)
         };
-        return contracted.map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
+        return contracted
+            .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
     }
 
     #[cfg(feature = "cublas-gemm")]
@@ -1321,7 +1325,8 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
             } else {
                 octonion_dense_contract_dw_f16_cuda(dense_grad, out_groups, in_groups)
             };
-            return contracted.map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
+            return contracted
+                .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
         }
 
         let cublas_dtype = if compute_dtype == DType::BF16 {

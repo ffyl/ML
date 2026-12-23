@@ -1,14 +1,13 @@
 use burn::prelude::*;
-use octox::layers::octonion_cubecl::resolve_kernel_str;
-use octox::layers::octonion_cubecl::{
-    octonion_backward_dw_cuda, octonion_backward_dw_cuda_tiled, octonion_backward_dx_cuda,
-    octonion_backward_dx_dense_fp16_cuda, octonion_backward_dw_dense_bf16_cuda,
-    octonion_forward_cuda,
-    octonion_forward_cuda_dense_fp16, octonion_forward_cuda_tensor_core,
-    octonion_forward_cuda_tiled,
-};
 #[cfg(feature = "cublas-gemm")]
 use octox::layers::octonion_cubecl::octonion_forward_cuda_dense_bf16_cublas;
+use octox::layers::octonion_cubecl::resolve_kernel_str;
+use octox::layers::octonion_cubecl::{
+    octonion_backward_dw_cuda, octonion_backward_dw_cuda_tiled,
+    octonion_backward_dw_dense_bf16_cuda, octonion_backward_dx_cuda,
+    octonion_backward_dx_dense_fp16_cuda, octonion_forward_cuda, octonion_forward_cuda_dense_fp16,
+    octonion_forward_cuda_tensor_core, octonion_forward_cuda_tiled,
+};
 use octox::layers::octonion_dense::{
     octonion_dense_contract_dw_bf16_cuda, octonion_dense_contract_dw_f16_cuda,
     octonion_dense_expand_bf16_cuda, octonion_dense_expand_cuda,
@@ -842,7 +841,6 @@ fn default_octonion_kernel_uses_cublas_gemm() {
     );
 }
 
-
 #[cfg(feature = "cublas-gemm")]
 #[test]
 fn bf16_dense_cublas_forward_and_backward_match_fp32_reference() {
@@ -887,7 +885,10 @@ fn bf16_dense_cublas_forward_and_backward_match_fp32_reference() {
         weight_values.iter().map(|v| f64::from(*v)).collect(),
     )
     .forward_reference(
-        &input_values.iter().map(|v| f64::from(*v)).collect::<Vec<_>>(),
+        &input_values
+            .iter()
+            .map(|v| f64::from(*v))
+            .collect::<Vec<_>>(),
         batch,
     );
     for (index, (actual, expected)) in output.iter().zip(reference.iter()).enumerate() {
@@ -897,21 +898,18 @@ fn bf16_dense_cublas_forward_and_backward_match_fp32_reference() {
         );
     }
 
-    let dense_bf16 = octonion_dense_expand_bf16_cuda(weights.clone())
-        .expect("BF16 dense expansion");
+    let dense_bf16 =
+        octonion_dense_expand_bf16_cuda(weights.clone()).expect("BF16 dense expansion");
     let dx = octonion_backward_dx_dense_fp16_cuda(grad.clone(), dense_bf16)
         .expect("BF16 dX")
         .into_data()
         .try_to_vec::<f32>()
         .expect("read BF16 dX");
-    let reference_dx = octonion_backward_dx_cuda(
-        grad.clone(),
-        weights.clone(),
-    )
-    .expect("FP32 reference dX")
-    .into_data()
-    .try_to_vec::<f32>()
-    .expect("read reference dX");
+    let reference_dx = octonion_backward_dx_cuda(grad.clone(), weights.clone())
+        .expect("FP32 reference dX")
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read reference dX");
     for (index, (actual, expected)) in dx.iter().zip(reference_dx.iter()).enumerate() {
         assert!(
             (actual - expected).abs() < 0.02,
@@ -920,16 +918,12 @@ fn bf16_dense_cublas_forward_and_backward_match_fp32_reference() {
     }
 
     let input_bf16 = input.clone().cast(burn::tensor::DType::BF16);
-    let compact_dw = octonion_backward_dw_dense_bf16_cuda(
-        input_bf16,
-        grad.clone(),
-        out_groups,
-        in_groups,
-    )
-    .expect("BF16 dW")
-    .into_data()
-    .try_to_vec::<f32>()
-    .expect("read BF16 dW");
+    let compact_dw =
+        octonion_backward_dw_dense_bf16_cuda(input_bf16, grad.clone(), out_groups, in_groups)
+            .expect("BF16 dW")
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("read BF16 dW");
     let reference_dw = octonion_backward_dw_cuda_tiled(input, grad)
         .expect("FP32 reference dW")
         .into_data()
@@ -952,12 +946,8 @@ fn bf16_dense_cublas_forward_and_backward_match_fp32_reference() {
         &device,
     )
     .cast(burn::tensor::DType::BF16);
-    let compact_from_contract = octonion_dense_contract_dw_bf16_cuda(
-        dense_grad,
-        out_groups,
-        in_groups,
-    )
-    .expect("BF16 dense gradient contraction");
+    let compact_from_contract =
+        octonion_dense_contract_dw_bf16_cuda(dense_grad, out_groups, in_groups)
+            .expect("BF16 dense gradient contraction");
     assert_eq!(compact_from_contract.dims(), [8, out_groups, in_groups]);
 }
-
