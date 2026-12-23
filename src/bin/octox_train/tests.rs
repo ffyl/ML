@@ -59,6 +59,9 @@ mod stage7_tests {
             n_layers: 1,
             pad_token_id: 0,
             tie_weights: false,
+            moe_enabled: false,
+            moe_experts: 4,
+            moe_start_layer: 0,
         }
     }
 
@@ -96,9 +99,14 @@ mod stage7_tests {
             initialization: "seeded".to_owned(),
             tie_weights: false,
             gradient_checkpointing: false,
+            moe_enabled: false,
+            moe_experts: 4,
+            moe_start_layer: 0,
+            moe_aux_loss_coefficient: 0.0,
             resumed_from: None,
             precision: "FP32".to_owned(),
             architecture: "test".to_owned(),
+            model_record_version: 2,
             octonion_forward_kernel: "baseline".to_owned(),
             octonion_dw_kernel: "baseline".to_owned(),
             adamw_beta_1: 0.9,
