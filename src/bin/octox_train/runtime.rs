@@ -1,31 +1,3 @@
-fn gradient_norm<M: Module>(
-    model: &M,
-    gradients: &Gradients,
-    allowed_missing_parameter_ids: &HashSet<u64>,
-) -> AppResult<f32> {
-    let mut visitor = GradientNormVisitor {
-        gradients,
-        allowed_missing_parameter_ids,
-        squared_norm: None,
-        missing: 0,
-    };
-    model.visit(&mut visitor);
-    if visitor.missing != 0 {
-        return Err(format!(
-            "{} trainable parameters outside inactive MoE experts did not receive gradients",
-            visitor.missing
-        )
-        .into());
-    }
-    if visitor.squared_norm.is_none() {
-        return Err("no trainable parameters received gradients".into());
-    }
-    let squared_norm = visitor
-        .squared_norm
-        .ok_or("model has no floating-point parameters")?;
-    Ok(read_float_scalar(squared_norm.sqrt())?)
-}
-
 fn command_output(arguments: &[&str]) -> Result<String, String> {
     let output = Command::new("nvidia-smi")
         .args(arguments)
