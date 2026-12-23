@@ -135,6 +135,10 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         },
         tie_weights: options.tie_weights,
         gradient_checkpointing: options.gradient_checkpointing,
+        moe_enabled: options.moe_enabled,
+        moe_experts: options.moe_experts,
+        moe_start_layer: options.moe_start_layer,
+        moe_aux_loss_coefficient: 0.01,
         resumed_from: options
             .resume_from
             .as_ref()
@@ -223,6 +227,9 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     model_config.n_layers = LAYERS;
     model_config.pad_token_id = PAD_ID as usize;
     model_config.tie_weights = options.tie_weights;
+    model_config.moe_enabled = options.moe_enabled;
+    model_config.moe_experts = options.moe_experts;
+    model_config.moe_start_layer = options.moe_start_layer;
     model_config.validate()?;
     let (mut model, mut optimizer) = if let (Some(checkpoint_path), Some(metadata)) =
         (options.resume_from.as_deref(), resume_metadata.as_ref())
@@ -281,9 +288,10 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         .next()
         .ok_or("training split produced no warmup batch at sampler position")?;
     let initial_model = model.valid();
-    let warmup_logits = initial_model.forward(warmup.clone())?;
+    let (warmup_logits, warmup_router_loss) = initial_model.forward_with_aux_loss(warmup.clone())?;
     let initial_train_loss = f64::from(read_float_scalar(
-        initial_model.next_token_loss(warmup_logits, warmup)?,
+        initial_model.next_token_loss(warmup_logits, warmup)?
+            + warmup_router_loss.mul_scalar(config.moe_aux_loss_coefficient),
     )?);
     if !initial_train_loss.is_finite() || !parameters_are_finite(&model)? {
         return Err("initial model or initial training loss is non-finite".into());
@@ -388,7 +396,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         "Starting updates {}..={} (batches_per_epoch={batches_per_epoch}, epochs_target={:?}): \
          vocab={VOCAB_SIZE}, d_model={D_MODEL}, layers={LAYERS}, batch={}, \
          seq={SEQUENCE_LENGTH}, validation_batches={} (0=full), octonion_forward_kernel={}, \
-         octonion_dw_kernel={}, AdamW lr={} wd={} seed={} run_id={}",
+         octonion_dw_kernel={}, MoE={} experts={} start_layer={} AdamW lr={} wd={} seed={} run_id={}",
         completed_updates + 1,
         options.updates,
         options.epochs,
@@ -396,6 +404,9 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         options.validation_batches,
         octonion_forward_kernel,
         octonion_dw_kernel,
+        options.moe_enabled,
+        options.moe_experts,
+        options.moe_start_layer,
         options.learning_rate,
         options.weight_decay,
         options.seed,
@@ -415,10 +426,11 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
             return Err(format!("training batch at step {step} contains no targets").into());
         }
         let forward_started = Instant::now();
-        let logits = model.forward(tokens.clone())?;
+        let (logits, router_auxiliary_loss) = model.forward_with_aux_loss(tokens.clone())?;
         let forward_seconds = forward_started.elapsed().as_secs_f64();
         let loss_started = Instant::now();
-        let loss = model.next_token_loss(logits, tokens)?;
+        let loss = model.next_token_loss(logits, tokens)?
+            + router_auxiliary_loss.mul_scalar(config.moe_aux_loss_coefficient);
         // Do not read the loss back to the host yet. The scalar read synchronizes
         // the CUDA stream; enqueue backward and the gradient-norm reduction first
         // so their work can overlap the host-side gap that the loss read creates.
