@@ -206,7 +206,8 @@ pub fn octonion_dense_contract_dw_f32_cuda(
     in_groups: usize,
 ) -> Result<Tensor<3>, DenseExpansionError> {
     let [rows, cols] = dense_grad.dims();
-    if out_groups == 0 || in_groups == 0
+    if out_groups == 0
+        || in_groups == 0
         || out_groups.checked_mul(8) != Some(rows)
         || in_groups.checked_mul(8) != Some(cols)
     {
@@ -218,13 +219,14 @@ pub fn octonion_dense_contract_dw_f32_cuda(
     let device = dense_grad.device().without_autodiff();
     let dense_grad = materialize_cuda_2d(dense_grad.without_autodiff())?;
     check_tiled("storage-tiled dense gradient is unsupported")?;
-    let out_len = 8usize.checked_mul(out_groups)
+    let out_len = 8usize
+        .checked_mul(out_groups)
         .and_then(|v| v.checked_mul(in_groups))
         .ok_or(DenseExpansionError::InvalidShape)?;
     let output = Tensor::<3>::empty([8, out_groups, in_groups], &device);
     let output_cuda = materialize_cuda_3d(output.clone())?;
-    let cube_count = u32::try_from(out_len.div_ceil(256))
-        .map_err(|_| DenseExpansionError::InvalidShape)?;
+    let cube_count =
+        u32::try_from(out_len.div_ceil(256)).map_err(|_| DenseExpansionError::InvalidShape)?;
     octonion_dense_contract_dw_f32_kernel::launch(
         &dense_grad.client,
         CubeCount::Static(cube_count, 1, 1),
@@ -254,8 +256,14 @@ fn octonion_dense_contract_dw_f32_kernel(
         let out_group = rem / in_groups as usize;
         let in_group = rem % in_groups as usize;
         let sign_mask = match m as u32 {
-            0 => 0u32, 1 => 106u32, 2 => 198u32, 3 => 172u32,
-            4 => 30u32, 5 => 116u32, 6 => 216u32, _ => 178u32,
+            0 => 0u32,
+            1 => 106u32,
+            2 => 198u32,
+            3 => 172u32,
+            4 => 30u32,
+            5 => 116u32,
+            6 => 216u32,
+            _ => 178u32,
         };
         let mut sum = 0.0f32;
         for j in 0..8usize {
@@ -263,7 +271,11 @@ fn octonion_dense_contract_dw_f32_kernel(
             let row = out_group * 8 + output_component;
             let col = in_group * 8 + j;
             let value = dense_grad[row * dense_grad.stride(0) + col * dense_grad.stride(1)];
-            if (sign_mask >> j as u32) & 1 == 0 { sum += value; } else { sum -= value; }
+            if (sign_mask >> j as u32) & 1 == 0 {
+                sum += value;
+            } else {
+                sum -= value;
+            }
         }
         let output_offset = m * compact_grad.stride(0)
             + out_group * compact_grad.stride(1)

@@ -23,8 +23,9 @@ use cubecl_cuda::CudaServer;
 use half::f16;
 
 use super::octonion_dense::{
-    octonion_dense_contract_dw_bf16_cuda, octonion_dense_contract_dw_f16_cuda, octonion_dense_contract_dw_f32_cuda,
-    octonion_dense_expand_bf16_cuda, octonion_dense_expand_cuda,
+    octonion_dense_contract_dw_bf16_cuda, octonion_dense_contract_dw_f16_cuda,
+    octonion_dense_contract_dw_f32_cuda, octonion_dense_expand_bf16_cuda,
+    octonion_dense_expand_cuda,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -365,22 +366,32 @@ fn octonion_forward_cuda_dense_bf16_cublas_cached(
         && output_strides[0] >= out_features
         && output_strides[1] == 1;
     if input_cuda.dtype != DType::BF16 {
-        return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS input dtype is not BF16"));
+        return Err(OctonionKernelError::UnsupportedLayout(
+            "BF16 cuBLAS input dtype is not BF16",
+        ));
     }
     if dense_cuda.dtype != DType::BF16 {
-        return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS expanded-weight dtype is not BF16"));
+        return Err(OctonionKernelError::UnsupportedLayout(
+            "BF16 cuBLAS expanded-weight dtype is not BF16",
+        ));
     }
     if output_cuda.dtype != DType::F32 {
-        return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS output dtype is not FP32"));
+        return Err(OctonionKernelError::UnsupportedLayout(
+            "BF16 cuBLAS output dtype is not FP32",
+        ));
     }
     if !input_contiguous {
-        return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS input is not contiguous row-major"));
+        return Err(OctonionKernelError::UnsupportedLayout(
+            "BF16 cuBLAS input is not contiguous row-major",
+        ));
     }
     if !dense_contiguous {
-        return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS expanded weights are not contiguous row-major"));
+        return Err(OctonionKernelError::UnsupportedLayout(
+            "BF16 cuBLAS expanded weights are not contiguous row-major",
+        ));
     }
-    let output_leading_dim = i32::try_from(output_strides[0])
-        .map_err(|_| OctonionKernelError::DimensionOverflow)?;
+    let output_leading_dim =
+        i32::try_from(output_strides[0]).map_err(|_| OctonionKernelError::DimensionOverflow)?;
     if !output_row_major {
         return Err(OctonionKernelError::UnsupportedLayoutDetails(format!(
             "BF16 cuBLAS output layout mismatch: shape={:?}, strides={:?}, dtype={:?}, expected shape=[{}, {}], strides=[ld >= {}, 1]",
@@ -1328,7 +1339,11 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
 
         // The dense contraction kernel consumes a low-precision dense gradient.
         // Keep the GEMM output in the selected compute dtype while accumulating in FP32.
-        let output_dtype = if compute_dtype == DType::BF16 { DType::F32 } else { compute_dtype };
+        let output_dtype = if compute_dtype == DType::BF16 {
+            DType::F32
+        } else {
+            compute_dtype
+        };
         let output = Tensor::<2>::empty([out_features, in_features], (&device, output_dtype));
         let input_cuda = materialize_cuda_2d(input_f16)?;
         let grad_cuda = materialize_cuda_2d(grad.cast(compute_dtype))?;
