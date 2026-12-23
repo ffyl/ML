@@ -808,7 +808,7 @@ fn sparkline(values: &[f64], width: usize) -> String {
 fn render_training_monitor(frame: &mut Frame, pid: u32, run_dir: Option<&Path>, started: Instant, total_steps: usize, steps_per_epoch: usize, done: bool, error: Option<&str>) {
     let area = frame.area();
     let chunks = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(8), Constraint::Length(5), Constraint::Min(5), Constraint::Length(2)]).split(area);
+        .constraints([Constraint::Length(3), Constraint::Length(9), Constraint::Length(5), Constraint::Min(5), Constraint::Length(2)]).split(area);
     let (metrics, losses) = run_dir.map(live_metrics).unwrap_or_default();
     let avg = if losses.is_empty() { None } else {
         let tail = &losses[losses.len().saturating_sub(100)..];
@@ -883,8 +883,10 @@ fn read_active_training() -> Option<ActiveTraining> {
 fn process_is_running(pid: u32) -> bool {
     let stat_path = Path::new("/proc").join(pid.to_string()).join("stat");
     let Ok(stat) = fs::read_to_string(stat_path) else { return false; };
-    stat.rsplit_once(')').and_then(|(_, tail)| tail.split_whitespace().next())
-        .is_some_and(|state| state != "Z" && state != "X")
+    let active_state = stat.rsplit_once(')').and_then(|(_, tail)| tail.split_whitespace().next())
+        .is_some_and(|state| state != "Z" && state != "X");
+    let command_line = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("cmdline")).unwrap_or_default();
+    active_state && command_line.contains("--cli-internal")
 }
 
 fn attach_active_training(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<bool, String> {
@@ -933,7 +935,11 @@ fn launch(settings: &Settings, terminal: &mut Terminal<CrosstermBackend<io::Stdo
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         .map_err(|e|format!("failed to launch detached trainer (setsid): {e}"))?;
     let session = ActiveTraining { pid: child.id(), output: settings.output.clone(), total_steps, steps_per_epoch };
-    save_active_training(&session)?;
+    if let Err(error) = save_active_training(&session) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     training_monitor(terminal,&mut child,Path::new(&settings.output),start_wall,total_steps,steps_per_epoch)?;
     if child.try_wait().map_err(|e|e.to_string())?.is_none() {
         return Err("Detached from training monitor; training continues in the background.".into());
