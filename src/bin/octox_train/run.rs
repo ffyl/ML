@@ -467,11 +467,20 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
                 options.grad_clip,
                 &allowed_missing_parameter_ids,
             )?;
+        // Read loss and both clipping metrics together. The clipping scale is
+        // computed and applied on-device, so this is the only scalar readback
+        // required by the training hot path.
+        let metric_values = read_float_values(Tensor::cat(
+            vec![loss_for_value, gradient_norm_before_clip, gradient_norm_after_clip],
+            0,
+        ))?;
+        if metric_values.len() != 3 {
+            return Err("training metric readback returned an unexpected number of values".into());
+        }
+        let loss_value = metric_values[0];
+        let gradient_norm_before_clip = metric_values[1];
+        let gradient_norm_after_clip = metric_values[2];
         let grad_norm_seconds = grad_norm_started.elapsed().as_secs_f64();
-        // gradient_norm() has already synchronized the device to obtain its
-        // scalar. Reading loss after that synchronization avoids an additional
-        // blocking CUDA event wait on the hot path.
-        let loss_value = read_float_scalar(loss_for_value)?;
         let loss_seconds =
             (loss_started.elapsed().as_secs_f64() - backward_seconds - grad_norm_seconds).max(0.0);
         if !loss_value.is_finite() {
