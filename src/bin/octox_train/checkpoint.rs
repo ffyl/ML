@@ -274,3 +274,50 @@ fn validate_resume_config(
     Ok(())
 }
 
+
+
+const KEEP_LATEST_CHECKPOINTS: usize = 2;
+
+/// Keep the newest resumable checkpoints and the best validation checkpoint.
+/// This runs only after a new checkpoint has been fully published.
+fn retain_checkpoint_directories(
+    output_dir: &Path,
+    keep_latest: usize,
+    best_step: Option<usize>,
+) -> AppResult<Vec<usize>> {
+    let mut steps = fs::read_dir(output_dir)?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_dir() {
+                return None;
+            }
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let step = name.strip_prefix("checkpoint-")?.parse::<usize>().ok()?;
+            Some(step)
+        })
+        .collect::<Vec<_>>();
+    steps.sort_unstable();
+
+    let mut retained = std::collections::BTreeSet::new();
+    for step in steps.iter().rev().take(keep_latest) {
+        retained.insert(*step);
+    }
+    if let Some(best_step) = best_step {
+        if steps.binary_search(&best_step).is_ok() {
+            retained.insert(best_step);
+        }
+    }
+
+    for step in &steps {
+        if !retained.contains(step) {
+            let path = output_dir.join(format!("checkpoint-{step:06}"));
+            fs::remove_dir_all(&path).map_err(|error| {
+                format!("could not remove obsolete checkpoint {}: {error}", path.display())
+            })?;
+        }
+    }
+
+    Ok(retained.into_iter().collect())
+}

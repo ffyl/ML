@@ -628,6 +628,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         } else {
             None
         };
+        let mut best_checkpoint_improved = false;
         let evaluation = evaluation.map(|evaluation| {
             if evaluation.loss > best_validation_loss * 2.0 {
                 divergence_streak = divergence_streak.saturating_add(1);
@@ -637,6 +638,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
             if evaluation.loss < best_validation_loss {
                 best_validation_loss = evaluation.loss;
                 best_validation_step = step;
+                best_checkpoint_improved = true;
             }
             validation_history.push(ValidationRecord {
                 step,
@@ -670,7 +672,8 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         let save_checkpoint = step % 500 == 0
             || step == options.updates
             || step % batches_per_epoch == 0
-            || divergence_streak >= 2;
+            || divergence_streak >= 2
+            || best_checkpoint_improved;
         if save_checkpoint {
             checkpoint_if_missing(
                 &options.output_dir,
@@ -686,6 +689,13 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
             }
             if let Some(run) = active_run.as_mut() {
                 run.latest_checkpoint_step = Some(step);
+            }
+            if let Err(error) = retain_checkpoint_directories(
+                &options.output_dir,
+                KEEP_LATEST_CHECKPOINTS,
+                Some(best_validation_step),
+            ) {
+                eprintln!("WARNING: checkpoint retention cleanup failed: {error}");
             }
         }
 
@@ -772,7 +782,10 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     let inventory_steps = {
         checkpoint_steps.sort_unstable();
         checkpoint_steps.dedup();
-        checkpoint_steps.clone()
+        checkpoint_steps
+            .into_iter()
+            .filter(|step| options.output_dir.join(format!("checkpoint-{step:06}")).is_dir())
+            .collect::<Vec<_>>()
     };
     let inventory = checkpoint_inventory(
         &options.output_dir,
@@ -822,6 +835,10 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         "max_observed_cuda_process_memory_mib": max_cuda_process_memory_mib,
         "initial_model_checkpoint_identity": initial_model_checkpoint_identity,
         "checkpoint_inventory": inventory,
+        "checkpoint_retention": {
+            "keep_latest": KEEP_LATEST_CHECKPOINTS,
+            "keep_best_validation": true
+        },
         "generation_comparison_json": "generation_comparison.json",
         "generation_human_report": "generation_report.md",
         "run_config": "run.json",

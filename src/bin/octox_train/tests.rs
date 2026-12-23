@@ -184,6 +184,45 @@ mod stage7_tests {
     }
 
     #[test]
+    fn checkpoint_retention_keeps_latest_two_and_best_validation_checkpoint() -> AppResult<()> {
+        let root = temp_dir();
+        fs::create_dir_all(&root)?;
+        for step in [0, 100, 200, 300, 400] {
+            fs::create_dir(root.join(format!("checkpoint-{step:06}")))?;
+        }
+        fs::create_dir(root.join(".checkpoint-000500.tmp-123"))?;
+
+        let retained = retain_checkpoint_directories(&root, 2, Some(100))?;
+        assert_eq!(retained, vec![100, 300, 400]);
+        assert!(root.join("checkpoint-000100").is_dir());
+        assert!(root.join("checkpoint-000300").is_dir());
+        assert!(root.join("checkpoint-000400").is_dir());
+        assert!(!root.join("checkpoint-000000").exists());
+        assert!(!root.join("checkpoint-000200").exists());
+        assert!(root.join(".checkpoint-000500.tmp-123").is_dir());
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_retention_keeps_latest_when_best_is_missing() -> AppResult<()> {
+        let root = temp_dir();
+        fs::create_dir_all(&root)?;
+        for step in [0, 100, 200, 300] {
+            fs::create_dir(root.join(format!("checkpoint-{step:06}")))?;
+        }
+
+        let retained = retain_checkpoint_directories(&root, 2, Some(999))?;
+        assert_eq!(retained, vec![200, 300]);
+        assert!(!root.join("checkpoint-000000").exists());
+        assert!(!root.join("checkpoint-000100").exists());
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn output_directory_allocation_never_overwrites_existing_runs() -> AppResult<()> {
         let parent = temp_dir();
         let base = parent.join("pilot");
