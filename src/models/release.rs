@@ -180,9 +180,9 @@ pub fn load_release_package(
         moe_start_layer: manifest.run.moe_start_layer,
     };
     model_config.validate()?;
-    let model = OctonionTransformer::new(model_config, device)?
-        .try_load_file(&model_path)?
-        .valid();
+    let model = super::transformer::load_transformer_checkpoint(
+        &model_path, model_config, device, manifest.run.model_record_version,
+    )?;
     let model_parameter_tensor_count = validate_finite_parameters(&model)?;
     Ok(LoadedRelease {
         model,
