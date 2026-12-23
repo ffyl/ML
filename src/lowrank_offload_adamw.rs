@@ -135,8 +135,9 @@ impl CpuAdamW {
         Ok(())
     }
 
-    /// Computes global L2 gradient norm across all parameters that received a gradient.
-    pub fn global_grad_norm(&self) -> f64 {
+    /// Computes global L2 gradient norm across all parameters that received a gradient
+    /// using the exact original single-threaded scalar loop (for comparison and diagnostics).
+    pub fn global_grad_norm_sequential(&self) -> f64 {
         let mut sq_sum = 0.0_f64;
         for p in &self.params {
             if !p.has_grad {
@@ -150,14 +151,68 @@ impl CpuAdamW {
         sq_sum.sqrt()
     }
 
-    /// Clips gradients in-place by global L2 norm. Returns `(norm_before, norm_after)`.
-    pub fn clip_global_grad_norm(&mut self, max_norm: f32) -> Result<(f64, f64), OffloadError> {
+    /// Computes global L2 gradient norm across all parameters that received a gradient
+    /// using the shared thread pool (chunked) and optional AVX2 SIMD with deterministic
+    /// f64 reduction order.
+    pub fn global_grad_norm_with_threads(&self, threads: usize, use_simd: bool) -> f64 {
+        let mut chunks: Vec<(SendConstPtr, usize)> = Vec::new();
+        let mut total_elems = 0usize;
+        for p in &self.params {
+            if !p.has_grad {
+                continue;
+            }
+            total_elems += p.grad.len();
+            for c in p.grad.chunks(CPU_OFFLOAD_CHUNK_ELEMS) {
+                chunks.push((SendConstPtr(c.as_ptr()), c.len()));
+            }
+        }
+        if chunks.is_empty() {
+            return 0.0;
+        }
+        let eff_threads = if total_elems < CPU_OFFLOAD_MIN_PARALLEL_ELEMS {
+            1
+        } else {
+            threads.max(1)
+        };
+        let mut partials = vec![0.0_f64; chunks.len()];
+        let partials_ptr = SendF64Ptr(partials.as_mut_ptr());
+        parallel_for_chunks(chunks.len(), eff_threads, |idx| {
+            let (ptr, len) = chunks[idx];
+            let slice = unsafe { std::slice::from_raw_parts(ptr.0, len) };
+            let sum = grad_sq_sum_chunk(slice, use_simd);
+            unsafe {
+                let out = partials_ptr;
+                *out.0.add(idx) = sum;
+            }
+        });
+        // Deterministic f64 reduction in chunk index order.
+        let mut sq_sum = 0.0_f64;
+        for s in partials {
+            sq_sum += s;
+        }
+        sq_sum.sqrt()
+    }
+
+    /// Computes global L2 gradient norm across all parameters that received a gradient.
+    pub fn global_grad_norm(&self) -> f64 {
+        if cpu_adamw_sequential_env() {
+            self.global_grad_norm_sequential()
+        } else {
+            self.global_grad_norm_with_threads(active_cpu_threads(), cpu_adamw_simd_enabled())
+        }
+    }
+
+    /// Clips gradients in-place using the exact sequential scalar path (for diagnostics).
+    pub fn clip_global_grad_norm_sequential(
+        &mut self,
+        max_norm: f32,
+    ) -> Result<(f64, f64), OffloadError> {
         if !max_norm.is_finite() || max_norm <= 0.0 {
             return Err(OffloadError::InvalidParameter(
                 "gradient clipping max_norm must be finite and positive".to_owned(),
             ));
         }
-        let norm_before = self.global_grad_norm();
+        let norm_before = self.global_grad_norm_sequential();
         if !norm_before.is_finite() {
             return Ok((norm_before, norm_before));
         }
@@ -178,9 +233,67 @@ impl CpuAdamW {
         }
     }
 
-    /// Applies one AdamW step to parameter `idx`, updating `values` in RAM in-place.
-    /// Parameters that did not receive a gradient (e.g. inactive MoE experts) are skipped.
-    pub fn step_param(
+    /// Clips gradients in-place by global L2 norm using the specified thread count and SIMD flag.
+    pub fn clip_global_grad_norm_with_threads(
+        &mut self,
+        max_norm: f32,
+        threads: usize,
+        use_simd: bool,
+    ) -> Result<(f64, f64), OffloadError> {
+        if !max_norm.is_finite() || max_norm <= 0.0 {
+            return Err(OffloadError::InvalidParameter(
+                "gradient clipping max_norm must be finite and positive".to_owned(),
+            ));
+        }
+        let norm_before = self.global_grad_norm_with_threads(threads, use_simd);
+        if !norm_before.is_finite() {
+            return Ok((norm_before, norm_before));
+        }
+        let max_norm_f64 = f64::from(max_norm);
+        if norm_before > max_norm_f64 && norm_before > 0.0 {
+            let scale = (max_norm_f64 / norm_before) as f32;
+            let mut chunks: Vec<(SendMutPtr, usize)> = Vec::new();
+            let mut total_elems = 0usize;
+            for p in &mut self.params {
+                if !p.has_grad {
+                    continue;
+                }
+                total_elems += p.grad.len();
+                for c in p.grad.chunks_mut(CPU_OFFLOAD_CHUNK_ELEMS) {
+                    chunks.push((SendMutPtr(c.as_mut_ptr()), c.len()));
+                }
+            }
+            let eff_threads = if total_elems < CPU_OFFLOAD_MIN_PARALLEL_ELEMS {
+                1
+            } else {
+                threads.max(1)
+            };
+            parallel_for_chunks(chunks.len(), eff_threads, |idx| {
+                let (ptr, len) = chunks[idx];
+                let slice = unsafe { std::slice::from_raw_parts_mut(ptr.0, len) };
+                scale_grad_chunk(slice, scale, use_simd);
+            });
+            Ok((norm_before, norm_before * f64::from(scale)))
+        } else {
+            Ok((norm_before, norm_before))
+        }
+    }
+
+    /// Clips gradients in-place by global L2 norm. Returns `(norm_before, norm_after)`.
+    pub fn clip_global_grad_norm(&mut self, max_norm: f32) -> Result<(f64, f64), OffloadError> {
+        if cpu_adamw_sequential_env() {
+            self.clip_global_grad_norm_sequential(max_norm)
+        } else {
+            self.clip_global_grad_norm_with_threads(
+                max_norm,
+                active_cpu_threads(),
+                cpu_adamw_simd_enabled(),
+            )
+        }
+    }
+
+    /// Applies one AdamW step to parameter `idx` using the exact sequential scalar loop.
+    pub fn step_param_sequential(
         &mut self,
         idx: usize,
         lr: f64,
@@ -235,6 +348,264 @@ impl CpuAdamW {
             values[i] = decayed - (f64::from(raw_delta) * lr) as f32;
         }
         Ok(true)
+    }
+
+    /// Applies one AdamW step to parameter `idx`, updating `values` in RAM in-place.
+    /// Parameters that did not receive a gradient (e.g. inactive MoE experts) are skipped.
+    pub fn step_param(
+        &mut self,
+        idx: usize,
+        lr: f64,
+        values: &mut [f32],
+    ) -> Result<bool, OffloadError> {
+        if cpu_adamw_sequential_env() {
+            return self.step_param_sequential(idx, lr, values);
+        }
+        let threads = active_cpu_threads();
+        let use_simd = cpu_adamw_simd_enabled();
+        let param = self
+            .params
+            .get_mut(idx)
+            .ok_or_else(|| OffloadError::InvalidParameter(format!("unknown param index {idx}")))?;
+        if !param.has_grad {
+            return Ok(false);
+        }
+        if values.len() != param.m.len() {
+            return Err(OffloadError::InvalidParameter(format!(
+                "parameter length mismatch for {}: expected {}, got {}",
+                param.name,
+                param.m.len(),
+                values.len()
+            )));
+        }
+
+        let beta_1 = self.config.beta_1;
+        let beta_2 = self.config.beta_2;
+        let factor_1 = 1.0 - beta_1;
+        let factor_2 = 1.0 - beta_2;
+        let eps = self.config.epsilon;
+
+        param.time += 1;
+        let t = i32::try_from(param.time).unwrap_or(i32::MAX);
+        let sp = AdamWStepParams {
+            beta_1,
+            beta_2,
+            factor_1,
+            factor_2,
+            eps,
+            bias_corr_1: 1.0 - beta_1.powi(t),
+            bias_corr_2: 1.0 - beta_2.powi(t),
+            decay_rate: lr * f64::from(param.weight_decay),
+            decay_mul: 1.0 - lr * f64::from(param.weight_decay),
+            lr,
+            zero_grad_after: false,
+        };
+
+        let len = values.len();
+        if threads <= 1 || len < CPU_OFFLOAD_MIN_PARALLEL_ELEMS {
+            adamw_update_chunk(&mut param.m, &mut param.v, &mut param.grad, values, sp, use_simd);
+            return Ok(true);
+        }
+
+        let num_chunks = len.div_ceil(CPU_OFFLOAD_CHUNK_ELEMS);
+        let m_ptr = SendMutPtr(param.m.as_mut_ptr());
+        let v_ptr = SendMutPtr(param.v.as_mut_ptr());
+        let g_ptr = SendMutPtr(param.grad.as_mut_ptr());
+        let p_ptr = SendMutPtr(values.as_mut_ptr());
+        parallel_for_chunks(num_chunks, threads, |c_idx| {
+            let start = c_idx * CPU_OFFLOAD_CHUNK_ELEMS;
+            let clen = (len - start).min(CPU_OFFLOAD_CHUNK_ELEMS);
+            let mp = m_ptr;
+            let vp = v_ptr;
+            let gp = g_ptr;
+            let pp = p_ptr;
+            unsafe {
+                let m = std::slice::from_raw_parts_mut(mp.0.add(start), clen);
+                let v = std::slice::from_raw_parts_mut(vp.0.add(start), clen);
+                let g = std::slice::from_raw_parts_mut(gp.0.add(start), clen);
+                let p = std::slice::from_raw_parts_mut(pp.0.add(start), clen);
+                adamw_update_chunk(m, v, g, p, sp, use_simd);
+            }
+        });
+        Ok(true)
+    }
+
+    /// Applies one AdamW step across a batch of disjoint parameters using the exact
+    /// sequential scalar loop. Optionally clears gradients right after updating each param.
+    pub fn step_params_batch_sequential(
+        &mut self,
+        updates: &mut [(usize, &mut [f32])],
+        lr: f64,
+        zero_grad_after: bool,
+    ) -> Result<(), OffloadError> {
+        for (idx, values) in updates.iter_mut() {
+            self.step_param_sequential(*idx, lr, values)?;
+            if zero_grad_after {
+                let p = &mut self.params[*idx];
+                if p.has_grad {
+                    p.grad.fill(0.0);
+                    p.has_grad = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies one AdamW step across a batch of disjoint parameters in a single dispatch
+    /// on the shared thread pool, splitting large parameters into cache-friendly chunks.
+    ///
+    /// Returns an error if any index is invalid, repeated, or has a mismatched length.
+    /// When `zero_grad_after` is true, gradients are zeroed inside the same cache-hot pass.
+    pub fn step_params_batch_with_threads(
+        &mut self,
+        updates: &mut [(usize, &mut [f32])],
+        lr: f64,
+        zero_grad_after: bool,
+        threads: usize,
+        use_simd: bool,
+    ) -> Result<(), OffloadError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+
+        // Validate indices, uniqueness, and lengths before mutating any state or launching workers.
+        let mut seen = vec![false; self.params.len()];
+        for (idx, values) in updates.iter() {
+            let param = self.params.get(*idx).ok_or_else(|| {
+                OffloadError::InvalidParameter(format!("unknown param index {idx}"))
+            })?;
+            if seen[*idx] {
+                return Err(OffloadError::InvalidParameter(format!(
+                    "duplicate param index {idx} in step_params_batch"
+                )));
+            }
+            seen[*idx] = true;
+            if values.len() != param.m.len() {
+                return Err(OffloadError::InvalidParameter(format!(
+                    "parameter length mismatch for {}: expected {}, got {}",
+                    param.name,
+                    param.m.len(),
+                    values.len()
+                )));
+            }
+        }
+
+        let beta_1 = self.config.beta_1;
+        let beta_2 = self.config.beta_2;
+        let factor_1 = 1.0 - beta_1;
+        let factor_2 = 1.0 - beta_2;
+        let eps = self.config.epsilon;
+
+        struct AdamWChunkTask {
+            m_ptr: SendMutPtr,
+            v_ptr: SendMutPtr,
+            g_ptr: SendMutPtr,
+            p_ptr: SendMutPtr,
+            len: usize,
+            sp: AdamWStepParams,
+        }
+
+        let mut tasks: Vec<AdamWChunkTask> = Vec::with_capacity(updates.len() * 4);
+        let mut total_elems = 0usize;
+        let mut updated_indices: Vec<usize> = Vec::with_capacity(updates.len());
+
+        // Advance `param.time` exactly once per parameter with `has_grad`, matching sequential order.
+        for (idx, values) in updates.iter_mut() {
+            let param = &mut self.params[*idx];
+            if !param.has_grad {
+                continue;
+            }
+            param.time += 1;
+            let t = i32::try_from(param.time).unwrap_or(i32::MAX);
+            let decay_rate = lr * f64::from(param.weight_decay);
+            let sp = AdamWStepParams {
+                beta_1,
+                beta_2,
+                factor_1,
+                factor_2,
+                eps,
+                bias_corr_1: 1.0 - beta_1.powi(t),
+                bias_corr_2: 1.0 - beta_2.powi(t),
+                decay_rate,
+                decay_mul: 1.0 - decay_rate,
+                lr,
+                zero_grad_after,
+            };
+
+            let len = values.len();
+            total_elems += len;
+            updated_indices.push(*idx);
+
+            let m_base = param.m.as_mut_ptr();
+            let v_base = param.v.as_mut_ptr();
+            let g_base = param.grad.as_mut_ptr();
+            let p_base = values.as_mut_ptr();
+
+            let mut offset = 0usize;
+            while offset < len {
+                let clen = (len - offset).min(CPU_OFFLOAD_CHUNK_ELEMS);
+                unsafe {
+                    tasks.push(AdamWChunkTask {
+                        m_ptr: SendMutPtr(m_base.add(offset)),
+                        v_ptr: SendMutPtr(v_base.add(offset)),
+                        g_ptr: SendMutPtr(g_base.add(offset)),
+                        p_ptr: SendMutPtr(p_base.add(offset)),
+                        len: clen,
+                        sp,
+                    });
+                }
+                offset += clen;
+            }
+        }
+
+        if tasks.is_empty() {
+            return Ok(());
+        }
+
+        let eff_threads = if total_elems < CPU_OFFLOAD_MIN_PARALLEL_ELEMS {
+            1
+        } else {
+            threads.max(1)
+        };
+
+        parallel_for_chunks(tasks.len(), eff_threads, |t_idx| {
+            let task = &tasks[t_idx];
+            unsafe {
+                let m = std::slice::from_raw_parts_mut(task.m_ptr.0, task.len);
+                let v = std::slice::from_raw_parts_mut(task.v_ptr.0, task.len);
+                let g = std::slice::from_raw_parts_mut(task.g_ptr.0, task.len);
+                let p = std::slice::from_raw_parts_mut(task.p_ptr.0, task.len);
+                adamw_update_chunk(m, v, g, p, task.sp, use_simd);
+            }
+        });
+
+        if zero_grad_after {
+            for idx in updated_indices {
+                self.params[idx].has_grad = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies one AdamW step across a batch of disjoint parameters using the configured
+    /// execution mode (sequential fallback or shared thread pool + SIMD).
+    pub fn step_params_batch(
+        &mut self,
+        updates: &mut [(usize, &mut [f32])],
+        lr: f64,
+        zero_grad_after: bool,
+    ) -> Result<(), OffloadError> {
+        if cpu_adamw_sequential_env() {
+            self.step_params_batch_sequential(updates, lr, zero_grad_after)
+        } else {
+            self.step_params_batch_with_threads(
+                updates,
+                lr,
+                zero_grad_after,
+                active_cpu_threads(),
+                cpu_adamw_simd_enabled(),
+            )
+        }
     }
 
     pub fn save_to_writer(&self, w: &mut impl Write) -> std::io::Result<()> {

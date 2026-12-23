@@ -98,6 +98,10 @@ impl LowRankResidencyManager {
         self.host.get_mut(&id).ok_or(ResidencyError::MissingFactor(id))
     }
 
+    pub fn host_factors_iter_mut(&mut self) -> impl Iterator<Item = (&FactorId, &mut HostFactor)> {
+        self.host.iter_mut()
+    }
+
     pub fn factor_ids(&self) -> Vec<FactorId> {
         let mut ids: Vec<FactorId> = self.host.keys().copied().collect();
         ids.sort_unstable();
@@ -189,6 +193,7 @@ impl LowRankResidencyManager {
 }
 
 include!("lowrank_offload_cuda.rs");
+include!("lowrank_offload_cpu.rs");
 include!("lowrank_offload_adamw.rs");
 include!("lowrank_offload_runtime.rs");
 
@@ -787,6 +792,437 @@ mod tests {
         assert!(prof.d2h_count > 0);
         assert!(prof.h2d_bytes > 0);
         assert!(prof.d2h_bytes > 0);
+    }
+
+    fn make_synthetic_adamw_case() -> (CpuAdamW, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        // Shapes exercise chunk splits (>32768), exact AVX2 multiples, unaligned tails,
+        // zero weight decay, nonzero weight decay, and an inactive param (has_grad = false).
+        let specs: [(&str, usize, f32, bool); 5] = [
+            ("embed", 100_003, 0.1, true),
+            ("norm_no_wd", 2048, 0.0, true),
+            ("factor_a", 65_541, 0.1, true),
+            ("factor_b", 32_768, 0.05, true),
+            ("inactive_expert", 40_000, 0.1, false),
+        ];
+        let mut opt = CpuAdamW::new(CpuAdamWConfig {
+            beta_1: 0.9,
+            beta_2: 0.95,
+            epsilon: 1e-5,
+        });
+        let mut params = Vec::new();
+        let mut grads = Vec::new();
+        for (i, (name, len, wd, active)) in specs.into_iter().enumerate() {
+            let idx = opt.register_param(name, vec![len], wd);
+            assert_eq!(idx, i);
+            let p: Vec<f32> = (0..len)
+                .map(|j| (((j * 17 + i * 31) % 997) as f32 / 997.0 - 0.5) * 0.4)
+                .collect();
+            let g: Vec<f32> = (0..len)
+                .map(|j| (((j * 29 + i * 13) % 883) as f32 / 883.0 - 0.5) * 0.25)
+                .collect();
+            params.push(p);
+            grads.push(if active { g } else { Vec::new() });
+        }
+        (opt, params, grads)
+    }
+
+    #[test]
+    fn cpu_adamw_parallel_and_simd_match_sequential_exact_state() {
+        let (base_opt, base_params, grads) = make_synthetic_adamw_case();
+        let lr = 3e-3_f64;
+
+        // Reference sequential run over 4 steps (exercises time=1..=4, bias correction, decay, zero_grad).
+        let mut ref_opt = base_opt.clone();
+        let mut ref_params = base_params.clone();
+        for step in 0..4u32 {
+            for (i, g) in grads.iter().enumerate() {
+                if !g.is_empty() {
+                    let scaled: Vec<f32> = g.iter().map(|&v| v * (1.0 + step as f32 * 0.1)).collect();
+                    ref_opt.accumulate_grad(i, &scaled).unwrap();
+                }
+            }
+            let mut batch: Vec<(usize, &mut [f32])> =
+                ref_params.iter_mut().enumerate().map(|(i, v)| (i, v.as_mut_slice())).collect();
+            ref_opt.step_params_batch_sequential(&mut batch, lr, true).unwrap();
+        }
+
+        for threads in [1usize, 2, 4, 6, 12] {
+            for use_simd in [false, true] {
+                let mut test_opt = base_opt.clone();
+                let mut test_params = base_params.clone();
+                for step in 0..4u32 {
+                    for (i, g) in grads.iter().enumerate() {
+                        if !g.is_empty() {
+                            let scaled: Vec<f32> =
+                                g.iter().map(|&v| v * (1.0 + step as f32 * 0.1)).collect();
+                            test_opt.accumulate_grad(i, &scaled).unwrap();
+                        }
+                    }
+                    let mut batch: Vec<(usize, &mut [f32])> = test_params
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(i, v)| (i, v.as_mut_slice()))
+                        .collect();
+                    test_opt
+                        .step_params_batch_with_threads(&mut batch, lr, true, threads, use_simd)
+                        .unwrap();
+                }
+
+                for i in 0..ref_params.len() {
+                    assert_eq!(
+                        test_opt.params[i].time, ref_opt.params[i].time,
+                        "time mismatch param={i} threads={threads} simd={use_simd}"
+                    );
+                    assert_eq!(
+                        test_opt.params[i].has_grad, false,
+                        "has_grad should be cleared param={i} threads={threads} simd={use_simd}"
+                    );
+                    assert!(
+                        test_opt.params[i].grad.iter().all(|&x| x == 0.0),
+                        "grad should be zeroed param={i} threads={threads} simd={use_simd}"
+                    );
+                    let max_p_diff = ref_params[i]
+                        .iter()
+                        .zip(&test_params[i])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    let max_m_diff = ref_opt.params[i]
+                        .m
+                        .iter()
+                        .zip(&test_opt.params[i].m)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    let max_v_diff = ref_opt.params[i]
+                        .v
+                        .iter()
+                        .zip(&test_opt.params[i].v)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(
+                        max_p_diff <= 1e-7,
+                        "param diff {max_p_diff:e} param={i} threads={threads} simd={use_simd}"
+                    );
+                    assert!(
+                        max_m_diff <= 1e-7,
+                        "m diff {max_m_diff:e} param={i} threads={threads} simd={use_simd}"
+                    );
+                    assert!(
+                        max_v_diff <= 1e-7,
+                        "v diff {max_v_diff:e} param={i} threads={threads} simd={use_simd}"
+                    );
+                }
+                // Inactive param must remain untouched (time == 0).
+                assert_eq!(test_opt.params[4].time, 0);
+                assert_eq!(test_params[4], base_params[4]);
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_grad_norm_and_clip_parallel_match_sequential() {
+        let (base_opt, _params, grads) = make_synthetic_adamw_case();
+        let mut opt_ref = base_opt.clone();
+        for (i, g) in grads.iter().enumerate() {
+            if !g.is_empty() {
+                opt_ref.accumulate_grad(i, g).unwrap();
+            }
+        }
+        let ref_norm = opt_ref.global_grad_norm_sequential();
+        let max_norm = (ref_norm * 0.5) as f32;
+        let (ref_before, ref_after) = opt_ref.clip_global_grad_norm_sequential(max_norm).unwrap();
+        assert!(ref_after <= f64::from(max_norm) * (1.0 + 1e-6));
+
+        for threads in [1usize, 2, 4, 6, 12] {
+            for use_simd in [false, true] {
+                let mut opt = base_opt.clone();
+                for (i, g) in grads.iter().enumerate() {
+                    if !g.is_empty() {
+                        opt.accumulate_grad(i, g).unwrap();
+                    }
+                }
+                let got_norm = opt.global_grad_norm_with_threads(threads, use_simd);
+                let rel_err = (got_norm - ref_norm).abs() / ref_norm.max(1e-12);
+                assert!(
+                    rel_err < 1e-12,
+                    "norm rel_err={rel_err:e} threads={threads} simd={use_simd}"
+                );
+                let (before, after) = opt
+                    .clip_global_grad_norm_with_threads(max_norm, threads, use_simd)
+                    .unwrap();
+                assert!((before - ref_before).abs() / ref_before.max(1e-12) < 1e-12);
+                assert!((after - ref_after).abs() / ref_after.max(1e-12) < 1e-12);
+                for i in 0..opt.params.len() {
+                    let max_g_diff = opt_ref.params[i]
+                        .grad
+                        .iter()
+                        .zip(&opt.params[i].grad)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(
+                        max_g_diff <= 1e-7,
+                        "clipped grad diff={max_g_diff:e} param={i} threads={threads} simd={use_simd}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_adamw_batch_rejects_duplicate_indices_without_mutating_state() {
+        let mut opt = CpuAdamW::new(CpuAdamWConfig::default());
+        let i0 = opt.register_param("w0", vec![16], 0.1);
+        opt.accumulate_grad(i0, &[1.0; 16]).unwrap();
+        let mut a = vec![2.0_f32; 16];
+        let mut b = vec![2.0_f32; 16];
+        let mut batch = vec![(i0, a.as_mut_slice()), (i0, b.as_mut_slice())];
+        let err = opt.step_params_batch_with_threads(&mut batch, 0.01, true, 4, true);
+        assert!(err.is_err());
+        assert_eq!(opt.params[i0].time, 0);
+        assert!(opt.params[i0].has_grad);
+        assert_eq!(a, vec![2.0_f32; 16]);
+    }
+
+    #[test]
+    fn cpu_adamw_parallel_checkpoint_resume_matches_uninterrupted() {
+        let (base_opt, base_params, grads) = make_synthetic_adamw_case();
+        let lr = 3e-3_f64;
+
+        let mut opt_unint = base_opt.clone();
+        let mut p_unint = base_params.clone();
+        for _step in 0..4 {
+            for (i, g) in grads.iter().enumerate() {
+                if !g.is_empty() {
+                    opt_unint.accumulate_grad(i, g).unwrap();
+                }
+            }
+            let mut batch: Vec<(usize, &mut [f32])> = p_unint
+                .iter_mut()
+                .enumerate()
+                .map(|(i, v)| (i, v.as_mut_slice()))
+                .collect();
+            opt_unint.step_params_batch_sequential(&mut batch, lr, true).unwrap();
+        }
+
+        let mut opt_res = base_opt;
+        let mut p_res = base_params;
+        for step in 0..4 {
+            for (i, g) in grads.iter().enumerate() {
+                if !g.is_empty() {
+                    opt_res.accumulate_grad(i, g).unwrap();
+                }
+            }
+            let mut batch: Vec<(usize, &mut [f32])> = p_res
+                .iter_mut()
+                .enumerate()
+                .map(|(i, v)| (i, v.as_mut_slice()))
+                .collect();
+            opt_res.step_params_batch_with_threads(&mut batch, lr, true, 6, true).unwrap();
+            if step == 1 {
+                let mut bytes = Vec::new();
+                opt_res.save_to_writer(&mut bytes).unwrap();
+                opt_res = CpuAdamW::load_from_reader(&mut bytes.as_slice()).unwrap();
+            }
+        }
+
+        for i in 0..p_unint.len() {
+            assert_eq!(opt_res.params[i].time, opt_unint.params[i].time);
+            assert_close(&p_res[i], &p_unint[i], 1e-7);
+            assert_close(&opt_res.params[i].m, &opt_unint.params[i].m, 1e-7);
+            assert_close(&opt_res.params[i].v, &opt_unint.params[i].v, 1e-7);
+        }
+    }
+
+    #[test]
+    fn cpu_adamw_parallel_gradient_accumulation_matches_summed_grads() {
+        let (base_opt, base_params, grads) = make_synthetic_adamw_case();
+        let lr = 2e-3_f64;
+
+        let mut opt_acc = base_opt.clone();
+        let mut p_acc = base_params.clone();
+        let mut opt_sum = base_opt;
+        let mut p_sum = base_params;
+
+        for (i, g) in grads.iter().enumerate() {
+            if g.is_empty() {
+                continue;
+            }
+            let g1: Vec<f32> = g.iter().map(|&x| x * 0.4).collect();
+            let g2: Vec<f32> = g.iter().map(|&x| x * 0.6).collect();
+            opt_acc.accumulate_grad(i, &g1).unwrap();
+            opt_acc.accumulate_grad(i, &g2).unwrap();
+            let gs: Vec<f32> = g1.iter().zip(&g2).map(|(a, b)| a + b).collect();
+            opt_sum.accumulate_grad(i, &gs).unwrap();
+        }
+
+        opt_acc.clip_global_grad_norm_with_threads(1.0, 6, true).unwrap();
+        opt_sum.clip_global_grad_norm_sequential(1.0).unwrap();
+
+        let mut b_acc: Vec<(usize, &mut [f32])> =
+            p_acc.iter_mut().enumerate().map(|(i, v)| (i, v.as_mut_slice())).collect();
+        let mut b_sum: Vec<(usize, &mut [f32])> =
+            p_sum.iter_mut().enumerate().map(|(i, v)| (i, v.as_mut_slice())).collect();
+        opt_acc.step_params_batch_with_threads(&mut b_acc, lr, true, 6, true).unwrap();
+        opt_sum.step_params_batch_sequential(&mut b_sum, lr, true).unwrap();
+
+        for i in 0..p_sum.len() {
+            assert_close(&p_acc[i], &p_sum[i], 1e-7);
+            assert_close(&opt_acc.params[i].m, &opt_sum.params[i].m, 1e-7);
+            assert_close(&opt_acc.params[i].v, &opt_sum.params[i].v, 1e-7);
+        }
+    }
+
+    #[test]
+    #[ignore = "standalone CPU AdamW microbenchmark on real OctoX parameter sizes"]
+    fn bench_cpu_adamw_real_octox_sizes() {
+        // Real OctoX --tie-weights --matrix-kernel lowrank --rank 64 dimensions:
+        // vocab=8192, d_model=2048, seq=128, d_ff=8192, n_layers=4 (~25.4M params, ~97 MiB).
+        let mut specs: Vec<(String, usize, f32)> = vec![
+            ("token_embedding".to_owned(), 8192 * 2048, 0.1),
+            ("position_embedding".to_owned(), 128 * 2048, 0.1),
+            ("final_norm".to_owned(), 2048, 0.0),
+        ];
+        for l in 0..4 {
+            specs.push((format!("b{l}.attn_norm"), 2048, 0.0));
+            specs.push((format!("b{l}.ffn_norm"), 2048, 0.0));
+            specs.push((format!("b{l}.qkv.a"), 2048 * 64, 0.1));
+            specs.push((format!("b{l}.qkv.b"), 64 * 6144, 0.1));
+            specs.push((format!("b{l}.out.a"), 2048 * 64, 0.1));
+            specs.push((format!("b{l}.out.b"), 64 * 2048, 0.1));
+            specs.push((format!("b{l}.ffn_exp.a"), 2048 * 64, 0.1));
+            specs.push((format!("b{l}.ffn_exp.b"), 64 * 8192, 0.1));
+            specs.push((format!("b{l}.ffn_ctr.a"), 8192 * 64, 0.1));
+            specs.push((format!("b{l}.ffn_ctr.b"), 64 * 2048, 0.1));
+        }
+
+        let total_elems: usize = specs.iter().map(|s| s.1).sum();
+        println!(
+            "OctoX LowRank CPU AdamW microbench: {} params, {:.2}M f32 ({:.2} MiB weights, {:.2} MiB p+m+v+g)",
+            specs.len(),
+            total_elems as f64 / 1e6,
+            (total_elems * 4) as f64 / (1024.0 * 1024.0),
+            (total_elems * 16) as f64 / (1024.0 * 1024.0),
+        );
+
+        let mut base_opt = CpuAdamW::new(CpuAdamWConfig::default());
+        let mut base_params = Vec::with_capacity(specs.len());
+        let mut base_grads = Vec::with_capacity(specs.len());
+        for (idx, (name, len, wd)) in specs.iter().enumerate() {
+            base_opt.register_param(name.clone(), vec![*len], *wd);
+            let p: Vec<f32> = (0..*len)
+                .map(|j| (((j.wrapping_mul(2654435761) ^ idx) & 0x3ff) as f32 / 1024.0 - 0.5) * 0.1)
+                .collect();
+            let g: Vec<f32> = (0..*len)
+                .map(|j| (((j.wrapping_mul(1597334677) ^ idx) & 0x3ff) as f32 / 1024.0 - 0.5) * 0.05)
+                .collect();
+            base_params.push(p);
+            base_grads.push(g);
+        }
+
+        let warmup = 10usize;
+        let measured = 40usize;
+        let lr = 3e-3_f64;
+
+        let configs: Vec<(&str, bool, usize, bool)> = vec![
+            ("seq-scalar", true, 1, false),
+            ("1t-avx2", false, 1, true),
+            ("2t-avx2", false, 2, true),
+            ("4t-avx2", false, 4, true),
+            ("6t-avx2", false, 6, true),
+            ("12t-avx2", false, 12, true),
+            ("6t-scalar", false, 6, false),
+        ];
+
+        let mut ref_norm = 0.0_f64;
+        let mut ref_p0_sample = Vec::new();
+        let mut seq_gn_ms = 0.0_f64;
+        let mut seq_opt_ms = 0.0_f64;
+
+        println!(
+            "{:<12} {:>10} {:>10} {:>10} {:>9} {:>9} {:>12} {:>12}",
+            "mode", "norm_ms", "clip_ms", "adamw_ms", "gn_spdp", "opt_spdp", "norm_rel_e", "max_p_diff"
+        );
+
+        for (label, is_seq, threads, simd) in configs {
+            let mut opt = base_opt.clone();
+            let mut params = base_params.clone();
+            let mut sum_gn = 0.0_f64;
+            let mut sum_clip = 0.0_f64;
+            let mut sum_opt = 0.0_f64;
+            let mut last_norm = 0.0_f64;
+
+            for iter in 0..(warmup + measured) {
+                // Re-populate gradients without clearing via step (`zero_grad_after=false`).
+                for (i, g) in base_grads.iter().enumerate() {
+                    opt.params[i].grad.copy_from_slice(g);
+                    opt.params[i].has_grad = true;
+                }
+                let t0 = std::time::Instant::now();
+                last_norm = if is_seq {
+                    opt.global_grad_norm_sequential()
+                } else {
+                    opt.global_grad_norm_with_threads(threads, simd)
+                };
+                let t_gn = t0.elapsed().as_secs_f64() * 1000.0;
+
+                let max_norm = (last_norm * 0.5) as f32;
+                let t1 = std::time::Instant::now();
+                let _ = if is_seq {
+                    opt.clip_global_grad_norm_sequential(max_norm).unwrap()
+                } else {
+                    opt.clip_global_grad_norm_with_threads(max_norm, threads, simd).unwrap()
+                };
+                let t_clip = t1.elapsed().as_secs_f64() * 1000.0;
+
+                let t2 = std::time::Instant::now();
+                let mut batch: Vec<(usize, &mut [f32])> = params
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, v)| (i, v.as_mut_slice()))
+                    .collect();
+                if is_seq {
+                    opt.step_params_batch_sequential(&mut batch, lr, true).unwrap();
+                } else {
+                    opt.step_params_batch_with_threads(&mut batch, lr, true, threads, simd).unwrap();
+                }
+                let t_opt = t2.elapsed().as_secs_f64() * 1000.0;
+
+                if iter >= warmup {
+                    sum_gn += t_gn;
+                    sum_clip += t_clip;
+                    sum_opt += t_opt;
+                }
+            }
+
+            let gn_ms = sum_gn / measured as f64;
+            let clip_ms = sum_clip / measured as f64;
+            let opt_ms = sum_opt / measured as f64;
+
+            if is_seq {
+                ref_norm = last_norm;
+                ref_p0_sample = params[0].iter().step_by(1024).copied().collect();
+                seq_gn_ms = gn_ms;
+                seq_opt_ms = opt_ms;
+            }
+            let norm_rel = (last_norm - ref_norm).abs() / ref_norm.max(1e-12);
+            let max_p_diff = params[0]
+                .iter()
+                .step_by(1024)
+                .zip(&ref_p0_sample)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+
+            println!(
+                "{:<12} {:>10.3} {:>10.3} {:>10.3} {:>8.2}x {:>8.2}x {:>12.3e} {:>12.3e}",
+                label,
+                gn_ms,
+                clip_ms,
+                opt_ms,
+                seq_gn_ms / gn_ms.max(1e-9),
+                seq_opt_ms / opt_ms.max(1e-9),
+                norm_rel,
+                max_p_diff,
+            );
+        }
     }
 
     fn cuda_test_lock() -> &'static std::sync::Mutex<()> {

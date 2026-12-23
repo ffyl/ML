@@ -1572,40 +1572,52 @@ impl OffloadedLowRankModel {
         if let Some(cuda) = self.cuda.as_mut() {
             cuda.drain_transfers()?;
         }
-        optimizer.step_param(
+        // Collect disjoint mutable references to all master parameters and dispatch
+        // a single batched parallel+SIMD AdamW pass with fused gradient zeroing.
+        let mut factor_opt_idx: HashMap<FactorId, usize> =
+            HashMap::with_capacity(self.blocks.len() * 8);
+        let mut updates: Vec<(usize, &mut [f32])> =
+            Vec::with_capacity(4 + self.blocks.len() * 10);
+
+        updates.push((
             self.token_embedding_opt_idx,
-            lr,
             &mut self.token_embedding.values,
-        )?;
-        optimizer.step_param(
+        ));
+        updates.push((
             self.position_embedding_opt_idx,
-            lr,
             &mut self.position_embedding.values,
-        )?;
-        optimizer.step_param(self.final_norm_opt_idx, lr, &mut self.final_norm.values)?;
+        ));
+        updates.push((self.final_norm_opt_idx, &mut self.final_norm.values));
         if let Some((head, idx)) = &mut self.lm_head {
-            optimizer.step_param(*idx, lr, &mut head.values)?;
+            updates.push((*idx, &mut head.values));
         }
         for block in &mut self.blocks {
-            optimizer.step_param(
+            updates.push((
                 block.attention_norm_opt_idx,
-                lr,
                 &mut block.attention_norm.values,
-            )?;
-            optimizer.step_param(block.ffn_norm_opt_idx, lr, &mut block.ffn_norm.values)?;
+            ));
+            updates.push((block.ffn_norm_opt_idx, &mut block.ffn_norm.values));
             for lr_ids in [
                 block.qkv_projection,
                 block.attention_output,
                 block.ffn_expand,
                 block.ffn_contract,
             ] {
-                let a = self.factors.residency.host_factor_mut(lr_ids.a_id)?;
-                optimizer.step_param(lr_ids.a_opt_idx, lr, a.values_mut())?;
-                let b = self.factors.residency.host_factor_mut(lr_ids.b_id)?;
-                optimizer.step_param(lr_ids.b_opt_idx, lr, b.values_mut())?;
+                factor_opt_idx.insert(lr_ids.a_id, lr_ids.a_opt_idx);
+                factor_opt_idx.insert(lr_ids.b_id, lr_ids.b_opt_idx);
             }
         }
-        optimizer.zero_grad();
+        for (factor_id, factor) in self.factors.residency.host_factors_iter_mut() {
+            let opt_idx = factor_opt_idx.get(factor_id).copied().ok_or_else(|| {
+                OffloadError::InvalidParameter(format!(
+                    "missing optimizer index for factor {}",
+                    factor_id.0
+                ))
+            })?;
+            updates.push((opt_idx, factor.values_mut()));
+        }
+
+        optimizer.step_params_batch(&mut updates, lr, true)?;
         self.factors.invalidate_all();
         Ok(())
     }
