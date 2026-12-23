@@ -23,6 +23,8 @@ struct Options {
     moe_enabled: bool,
     moe_experts: usize,
     moe_start_layer: usize,
+    matrix_kernel: String,
+    lowrank_rank: usize,
     seed: u64,
 }
 
@@ -87,6 +89,10 @@ struct RunConfig {
     octonion_forward_kernel: String,
     #[serde(default = "default_octonion_dw_kernel")]
     octonion_dw_kernel: String,
+    #[serde(default = "default_matrix_kernel")]
+    matrix_kernel: String,
+    #[serde(default = "default_lowrank_rank")]
+    lowrank_rank: usize,
     #[serde(default)]
     adamw_beta_1: f32,
     #[serde(default = "default_beta_2")]
@@ -340,3 +346,5 @@ impl ModuleVisitor for GradientScaleVisitor<'_> {
 fn default_moe_experts() -> usize { 4 }
 
 fn default_model_record_version() -> u32 { 1 }
+fn default_matrix_kernel() -> String { "octonion".to_owned() }
+fn default_lowrank_rank() -> usize { 64 }
