@@ -264,25 +264,7 @@ pub fn octonion_forward_cuda_autodiff(
     input: Tensor<2>,
     weights: Tensor<3>,
 ) -> Result<Tensor<2>, OctonionKernelError> {
-    let input_strategy = input.gradient_checkpointing_strategy();
-    let weights_strategy = weights.gradient_checkpointing_strategy();
-
-    let strategy = match (input_strategy, weights_strategy) {
-        (None, None) => return octonion_forward_selected(input, weights),
-        (Some(input), Some(weights)) if input != weights => {
-            return Err(OctonionKernelError::AutodiffStrategyMismatch);
-        }
-        (Some(strategy), _) | (_, Some(strategy)) => strategy,
-    };
-
-    match strategy {
-        GradientCheckpointingStrategy::Disabled => {
-            octonion_forward_cuda_autodiff_impl::<NoCheckpointing>(input, weights, strategy)
-        }
-        GradientCheckpointingStrategy::Balanced => {
-            octonion_forward_cuda_autodiff_impl::<BalancedCheckpointing>(input, weights, strategy)
-        }
-    }
+    crate::layers::octonion_extension::octonion_forward_fusion(input, weights)
 }
 
 fn octonion_forward_cuda_autodiff_impl<C>(
