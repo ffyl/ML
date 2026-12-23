@@ -114,6 +114,9 @@ fn greedy_generation_is_repeatable_and_never_emits_pad_or_eos() {
         n_layers: 1,
         pad_token_id: manifest.special_tokens.pad as usize,
         tie_weights: false,
+        moe_enabled: false,
+        moe_experts: 4,
+        moe_start_layer: 0,
     };
     let model = OctonionTransformer::new(config, &device).expect("create inference model");
     let first = greedy_generate(
