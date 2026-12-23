@@ -226,7 +226,7 @@ def collect_rust_instruction(quota: int, seen: set[str], stats: Counter, seed: i
 def collect_other_code(quota: int, seen: set[str], stats: Counter, seed: int, scan_multiplier: int) -> list[str]:
     languages = ["Python", "C++", "C", "GO", "JavaScript", "TypeScript", "Shell", "Java"]
     rows = load_dataset(
-        "codeparrot/github-code", split="train", streaming=True,
+        "codeparrot/github-code", split="train", streaming=True, trust_remote_code=True,
         languages=languages, licenses=sorted(PERMISSIVE_LICENSES),
     )
     try:
@@ -349,7 +349,7 @@ def build(args: argparse.Namespace) -> int:
     print(f"Target documents: {args.max_docs:,}; output: {output}")
     print("Weights: " + ", ".join(f"{k}={weights[k]:.1%}" for k in weights))
 
-    # Linux documentation is sampled from FineWeb URLs on official/community Linux domains.
+    # Collect code-heavy slices first, then Linux and general-language material.
     if quotas["rust_code"]:
         print("\n[1/8] Streaming Rust source corpus (permissive licenses only)...")
         selected["rust_code"] = collect_rust_code(
