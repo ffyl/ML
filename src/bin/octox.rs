@@ -573,14 +573,14 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
             let parameters = model_parameter_count(&d, settings.tied);
             vec![
                 Line::from(format!("Trainable params  {}", fmt(parameters))),
-                Line::from(format!("Weights FP32      {}", human_bytes(parameters.saturating_mul(4)))),
-                Line::from(format!("Weights FP16      {}", human_bytes(parameters.saturating_mul(2)))),
+                Line::from(format!("FP32 model weights {}", human_bytes(parameters.saturating_mul(4)))),
+                Line::from(format!("FP16 equivalent   {}", human_bytes(parameters.saturating_mul(2)))),
                 Line::from(format!("D model / FFN     {} / {}", trainer::D_MODEL, trainer::D_FF)),
                 Line::from(format!("Layers / Heads    {} / {}", trainer::LAYERS, trainer::HEADS)),
                 Line::from(format!("Vocabulary        {}", fmt(d.vocab))),
                 Line::from(format!("Context           {}", fmt(d.seq))),
                 Line::from(format!("LM embeddings     {}", if settings.tied { "TIED" } else { "UNTIED" })),
-                Line::from("Weights only; excludes optimizer and activations."),
+                Line::from("Training is FP32; excludes optimizer and activations."),
             ]
         }
         Err(_) => vec![Line::from("Model estimate unavailable until dataset manifest is valid.")],
