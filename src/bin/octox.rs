@@ -702,7 +702,7 @@ fn render_checkpoint_manager(
         Paragraph::new(vec![
             Line::from(Span::styled(message, Style::default().fg(Color::Yellow))),
             Line::from(Span::styled(
-                "↑/↓ Select  D Delete  R Refresh  Esc Back",
+                "↑/↓ Select  Enter/R Resume  D Delete  F Refresh  Esc Back",
                 Style::default().fg(Color::DarkGray),
             )),
         ])
@@ -714,7 +714,7 @@ fn render_checkpoint_manager(
 fn checkpoint_manager(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     output_dir: &Path,
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     let mut selected = 0usize;
     let mut message = "Best checkpoint is protected from manual deletion.".to_string();
     let mut entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
@@ -734,10 +734,24 @@ fn checkpoint_manager(
             continue;
         }
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => break,
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(None),
+            KeyCode::Enter | KeyCode::Char('r') | KeyCode::Char('R')
+                if !entries.is_empty() =>
+            {
+                let item = &entries[selected.min(entries.len() - 1)];
+                let path = output_dir.join(&item.name);
+                let missing = ["checkpoint.json", "model.bpk", "optimizer.bpk"]
+                    .iter()
+                    .find(|filename| !path.join(filename).is_file());
+                if let Some(filename) = missing {
+                    message = format!("{} is not resumable: missing {filename}.", item.name);
+                } else {
+                    return Ok(Some(path));
+                }
+            }
             KeyCode::Up => selected = selected.saturating_sub(1),
             KeyCode::Down => selected = (selected + 1).min(entries.len().saturating_sub(1)),
-            KeyCode::Char('r') | KeyCode::Char('R') => {
+            KeyCode::Char('f') | KeyCode::Char('F') => {
                 entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
                 selected = selected.min(entries.len().saturating_sub(1));
                 message = "Checkpoint list refreshed.".into();
@@ -1900,6 +1914,7 @@ fn attached_training_monitor(
 fn launch(
     settings: &Settings,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    resume_from: Option<&Path>,
 ) -> Result<(), String> {
     if let Some(active) = read_active_training() {
         if process_is_running(active.pid) {
@@ -1929,7 +1944,24 @@ fn launch(
     {
         return Err("MoE requires 2..=16 experts and a valid first layer".into());
     }
-    let steps_per_epoch = d.windows.div_ceil(settings.batch as u64) as usize;
+    let resume_config = if let Some(checkpoint_path) = resume_from {
+        let run_path = checkpoint_path
+            .parent()
+            .ok_or("checkpoint directory has no parent run directory")?
+            .join("run.json");
+        let raw = fs::read(&run_path)
+            .map_err(|e| format!("cannot read source run configuration {}: {e}", run_path.display()))?;
+        Some(serde_json::from_slice::<serde_json::Value>(&raw)
+            .map_err(|e| format!("invalid source run configuration: {e}"))?)
+    } else {
+        None
+    };
+    let batch_size = resume_config.as_ref()
+        .and_then(|v| v.get("batch_size"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(settings.batch);
+    let steps_per_epoch = d.windows.div_ceil(batch_size as u64) as usize;
     let total_steps = steps_per_epoch * settings.epochs;
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let mut args = vec![
@@ -1968,11 +2000,70 @@ fn launch(
             settings.moe_start_layer.to_string(),
         ]);
     }
+    let mut forward_kernel = settings.kernel.clone();
+    let mut dw_kernel = "dense_fp16".to_string();
+    if let Some(config) = resume_config.as_ref() {
+        let string = |key: &str| config.get(key).and_then(|v| v.as_str())
+            .map(str::to_owned).ok_or_else(|| format!("checkpoint run.json is missing {key}"));
+        let number = |key: &str| config.get(key).and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("checkpoint run.json is missing numeric {key}"));
+        let float = |key: &str| config.get(key).and_then(|v| v.as_f64())
+            .ok_or_else(|| format!("checkpoint run.json is missing numeric {key}"));
+        let boolean = |key: &str| config.get(key).and_then(|v| v.as_bool())
+            .ok_or_else(|| format!("checkpoint run.json is missing boolean {key}"));
+        let saved_validation_batches = string("validation_batches")?;
+        let validation_batches = if saved_validation_batches.starts_with("full validation") {
+            0
+        } else {
+            saved_validation_batches.split_whitespace().next()
+                .ok_or("invalid saved validation_batches")?.parse::<usize>()
+                .map_err(|_| "invalid saved validation_batches")?
+        };
+        args.extend([
+            "--resume-from".into(), resume_from.unwrap().display().to_string(),
+            "--stage".into(), string("stage")?,
+            "--batch-size".into(), batch_size.to_string(),
+            "--lr".into(), float("learning_rate")?.to_string(),
+            "--warmup-steps".into(), number("warmup_steps")?.to_string(),
+            "--min-lr-ratio".into(), float("min_lr_ratio")?.to_string(),
+            "--validation-interval".into(), number("validation_interval_updates")?.to_string(),
+            "--validation-batches".into(), validation_batches.to_string(),
+            "--seed".into(), number("seed")?.to_string(),
+            "--beta2".into(), float("adamw_beta_2")?.to_string(),
+            "--weight-decay".into(), float("weight_decay")?.to_string(),
+        ]);
+        if let Some(clipping) = config.get("gradient_clipping").and_then(|v| v.as_str()) {
+            if let Some(value) = clipping.strip_prefix("global_norm:") {
+                args.extend(["--grad-clip".into(), value.to_string()]);
+            }
+        }
+        if !boolean("exclude_weight_decay_from_embeddings_norms_and_lm_head")? {
+            args.push("--no-weight-decay-exclusions".into());
+        }
+        if boolean("tie_weights")? {
+            args.push("--tie-weights".into());
+        } else {
+            args.push("--untie-weights".into());
+        }
+        if boolean("gradient_checkpointing")? {
+            args.extend(["--gradient-checkpointing".into(), "balanced".into()]);
+        }
+        if boolean("moe_enabled")? {
+            args.extend([
+                "--moe".into(),
+                "--moe-experts".into(), number("moe_experts")?.to_string(),
+                "--moe-start-layer".into(), number("moe_start_layer")?.to_string(),
+            ]);
+        }
+        forward_kernel = string("octonion_forward_kernel")?;
+        dw_kernel = string("octonion_dw_kernel")?;
+    }
     let start_wall = std::time::SystemTime::now();
     let mut child = Command::new("setsid")
         .arg(exe)
         .args(args)
-        .env("OCTOX_OCTONION_FORWARD_KERNEL", &settings.kernel)
+        .env("OCTOX_OCTONION_FORWARD_KERNEL", &forward_kernel)
+        .env("OCTOX_OCTONION_DW_KERNEL", &dw_kernel)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2071,12 +2162,20 @@ fn tui() -> Result<(), String> {
                 }
             }
             KeyCode::Char('c') | KeyCode::Char('C') => {
-                checkpoint_manager(&mut terminal, Path::new(&settings.output))?;
-                message = "Returned from Checkpoint Manager.".into();
+                match checkpoint_manager(&mut terminal, Path::new(&settings.output))? {
+                    Some(checkpoint_path) => {
+                        save(&settings);
+                        match launch(&settings, &mut terminal, Some(&checkpoint_path)) {
+                            Ok(()) => message = format!("Resumed training from {} successfully.", checkpoint_path.display()),
+                            Err(error) => message = format!("Resume failed: {error}"),
+                        }
+                    }
+                    None => message = "Returned from Checkpoint Manager.".into(),
+                }
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 save(&settings);
-                match launch(&settings, &mut terminal) {
+                match launch(&settings, &mut terminal, None) {
                     Ok(()) => message = "Training completed successfully.".into(),
                     Err(error) => message = error,
                 }
