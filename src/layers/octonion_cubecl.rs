@@ -341,6 +341,7 @@ where
     let dense_weights = dense_weights
         .map(|tensor| {
             tensor
+                .without_autodiff()
                 .try_into_primitive::<Cuda>()
                 .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))
         })
@@ -348,12 +349,14 @@ where
     let input_f16 = input_f16
         .map(|tensor| {
             tensor
+                .without_autodiff()
                 .try_into_primitive::<Cuda>()
                 .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))
         })
         .transpose()?;
     let output = output
-        .try_into_primitive::<Cuda>()
+        .without_autodiff()
+                .try_into_primitive::<Cuda>()
         .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
 
     let prep = OctonionBackward
@@ -450,7 +453,8 @@ impl Backward<Cuda, 2> for OctonionBackward {
                 };
                 result
                     .unwrap_or_else(|error| panic!("Octonion dX CUDA backward failed: {error}"))
-                    .try_into_primitive::<Cuda>()
+                    .without_autodiff()
+                .try_into_primitive::<Cuda>()
                     .unwrap_or_else(|error| {
                         panic!("cannot extract Octonion dX CUDA primitive: {error:?}")
                     })
@@ -479,7 +483,8 @@ impl Backward<Cuda, 2> for OctonionBackward {
                 };
                 result
                     .unwrap_or_else(|error| panic!("Octonion dW CUDA backward failed: {error}"))
-                    .try_into_primitive::<Cuda>()
+                    .without_autodiff()
+                .try_into_primitive::<Cuda>()
                     .unwrap_or_else(|error| {
                         panic!("cannot extract Octonion dW CUDA primitive: {error:?}")
                     })
@@ -1332,7 +1337,8 @@ fn device_with_autodiff_context(
 fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
     let primitive = tensor
         .without_autodiff()
-        .try_into_primitive::<Cuda>()
+        .without_autodiff()
+                .try_into_primitive::<Cuda>()
         .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
     Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
 }
@@ -1340,7 +1346,8 @@ fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTen
 pub fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
     let primitive = tensor
         .without_autodiff()
-        .try_into_primitive::<Cuda>()
+        .without_autodiff()
+                .try_into_primitive::<Cuda>()
         .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
     Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
 }
@@ -1396,7 +1403,8 @@ mod tests {
         let device = Device::cuda(0);
         let output = BurnTensor::<1>::empty([32 * 8 * 2], &device);
         let output = output
-            .try_into_primitive::<Cuda>()
+            .without_autodiff()
+                .try_into_primitive::<Cuda>()
             .expect("CUDA output primitive");
 
         plane_shuffle_probe::launch(
