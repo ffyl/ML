@@ -1072,7 +1072,7 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
             || !is_contiguous(&output_cuda, out_features, in_features)
         {
             return Err(OctonionKernelError::UnsupportedLayout(
-                "cuBLAS dW GEMM requires contiguous row-major FP16 inputs and FP32 output",
+                "cuBLAS dW GEMM requires contiguous row-major FP16 inputs and FP16 output",
             ));
         }
 
@@ -1110,7 +1110,7 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
                             out_features_i32,
                             &beta as *const f32 as *const std::ffi::c_void,
                             output_ptr as usize as *mut std::ffi::c_void,
-                            cudarc::cublas::sys::cudaDataType::CUDA_R_32F,
+                            cudarc::cublas::sys::cudaDataType::CUDA_R_16F,
                             in_features_i32,
                             cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                             cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
