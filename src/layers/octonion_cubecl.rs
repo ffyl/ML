@@ -1034,6 +1034,15 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
                 .cast(DType::F32));
         }
 
+        let output_leading_dim = i32::try_from(output_cuda.meta.strides()[0])
+            .map_err(|_| OctonionKernelError::DimensionOverflow)?;
+        let output_cublas_dtype = if output_dtype == DType::F32 {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_32F
+        } else if compute_dtype == DType::BF16 {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_16BF
+        } else {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_16F
+        };
         let cublas_dtype = if compute_dtype == DType::BF16 {
             cudarc::cublas::sys::cudaDataType::CUDA_R_16BF
         } else {
@@ -1075,8 +1084,8 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
                             out_features_i32,
                             &beta as *const f32 as *const std::ffi::c_void,
                             output_ptr as usize as *mut std::ffi::c_void,
-                            cudarc::cublas::sys::cudaDataType::CUDA_R_32F,
-                            in_features_i32,
+                            output_cublas_dtype,
+                            output_leading_dim,
                             cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                             cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                         )
@@ -1315,7 +1324,8 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
 
         // The dense contraction kernel consumes a low-precision dense gradient.
         // Keep the GEMM output in the selected compute dtype while accumulating in FP32.
-        let output = Tensor::<2>::empty([out_features, in_features], &device);
+        let output_dtype = if compute_dtype == DType::BF16 { DType::F32 } else { compute_dtype };
+        let output = Tensor::<2>::empty([out_features, in_features], (&device, output_dtype));
         let input_cuda = materialize_cuda_2d(input_f16)?;
         let grad_cuda = materialize_cuda_2d(grad.cast(compute_dtype))?;
         let output_cuda = materialize_cuda_2d(output.clone())?;
@@ -1327,10 +1337,13 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
         };
         if input_cuda.dtype != compute_dtype
             || grad_cuda.dtype != compute_dtype
-            || output_cuda.dtype != DType::F32
+            || output_cuda.dtype != output_dtype
             || !is_contiguous(&input_cuda, batch, in_features)
             || !is_contiguous(&grad_cuda, batch, out_features)
-            || !is_contiguous(&output_cuda, out_features, in_features)
+            || output_cuda.meta.shape()[0] != out_features
+            || output_cuda.meta.shape()[1] != in_features
+            || output_cuda.meta.strides()[1] != 1
+            || output_cuda.meta.strides()[0] < in_features
         {
             // Match the non-cuBLAS path: form the low-precision dense gradient with
             // CubeCL, then run the same octonion contraction kernel.
