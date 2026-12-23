@@ -20,9 +20,11 @@ Default target proportions (document counts; actual proportions are printed afte
 | Russian conversations | 6% | `OpenAssistant/oasst1` |
 | Other languages | 2% | `OpenAssistant/oasst1` |
 
-This makes **30% Rust-specific**, **45% programming overall**, and **60% programming plus Linux**.
-The remaining 25% is general knowledge and conversation, so the model does not become a
-code-only autocomplete engine.
+The configured weights sum to 90 and are normalized by the builder. The resulting target
+mixture is therefore approximately **33.3% Rust-specific**, **50% programming overall**,
+and **66.7% programming plus Linux**. The remaining 33.3% is general knowledge and
+conversation, so the model does not become a code-only autocomplete engine. Actual
+proportions can differ when a source cannot supply its quota.
 
 Rust source files are kept only when their per-record license is in this allowlist:
 MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Unlicense, CC0-1.0 or Zlib. The original
