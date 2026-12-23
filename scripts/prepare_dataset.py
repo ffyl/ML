@@ -41,16 +41,16 @@ LINUX_DOMAINS = (
 WS = re.compile(r"\s+")
 
 
-def clean_text(value: Any) -> str:
+def clean_text(value: Any, min_chars: int = 120, min_words: int = 20) -> str:
     if not isinstance(value, str):
         return ""
     text = value.replace("\x00", " ").replace("\x9d", " ")
     text = WS.sub(" ", text).strip()
-    if len(text) < 120 or len(text) > 20_000:
+    if len(text) < min_chars or len(text) > 20_000:
         return ""
     # Reject navigation fragments, boilerplate and mostly non-text records.
     words = text.split()
-    if len(words) < 20:
+    if len(words) < min_words:
         return ""
     printable = sum(ch.isprintable() for ch in text)
     if printable / max(1, len(text)) < 0.98:
@@ -81,14 +81,14 @@ def extract_fineweb(row: dict[str, Any]) -> str:
 
 
 def extract_oasst(row: dict[str, Any]) -> tuple[str, str]:
-    text = clean_text(row.get("text"))
+    text = clean_text(row.get("text"), min_chars=24, min_words=4)
     lang = str(row.get("lang") or row.get("language") or "").lower()
     return text, lang
 
 
 def extract_pair(row: dict[str, Any]) -> str:
-    prompt = clean_text(row.get("prompt") or row.get("question") or row.get("q"))
-    answer = clean_text(row.get("response") or row.get("answer") or row.get("a"))
+    prompt = clean_text(row.get("prompt") or row.get("question") or row.get("q"), min_chars=8, min_words=2)
+    answer = clean_text(row.get("response") or row.get("answer") or row.get("a"), min_chars=8, min_words=2)
     if prompt and answer:
         return clean_text(f"User: {prompt} Assistant: {answer}")
     return ""
