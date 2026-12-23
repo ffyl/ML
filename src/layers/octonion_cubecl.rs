@@ -1616,8 +1616,9 @@ mod tests {
             .without_autodiff()
             .try_into_primitive::<Cuda>()
             .expect("CUDA output primitive");
-        // CUDA is Fusion-wrapped in Burn 0.22.1. Resolve the pending tensor to
-        // the underlying CubeBackend primitive before launching a raw CubeCL kernel.
+        // Keep the Fusion primitive for Burn's readback API, while resolving
+        // the same tensor to its underlying CubeBackend allocation for the raw kernel.
+        let output_readback = output.clone();
         let output = output
             .client
             .clone()
@@ -1630,7 +1631,7 @@ mod tests {
             output.clone().into_tensor_arg(),
         );
 
-        let actual = BurnTensor::<1>::from_primitive::<Cuda>(output)
+        let actual = BurnTensor::<1>::from_primitive::<Cuda>(output_readback)
             .into_data()
             .try_to_vec::<f32>()
             .expect("read shuffle probe");
