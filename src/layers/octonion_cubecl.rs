@@ -1043,6 +1043,15 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
         } else {
             cudarc::cublas::sys::cudaDataType::CUDA_R_16F
         };
+        let output_leading_dim = i32::try_from(output_cuda.meta.strides()[0])
+            .map_err(|_| OctonionKernelError::DimensionOverflow)?;
+        let output_cublas_dtype = if output_dtype == DType::F32 {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_32F
+        } else if compute_dtype == DType::BF16 {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_16BF
+        } else {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_16F
+        };
         let cublas_dtype = if compute_dtype == DType::BF16 {
             cudarc::cublas::sys::cudaDataType::CUDA_R_16BF
         } else {
@@ -1400,8 +1409,8 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
                             out_features_i32,
                             &beta as *const f32 as *const std::ffi::c_void,
                             output_ptr as usize as *mut std::ffi::c_void,
-                            cudarc::cublas::sys::cudaDataType::CUDA_R_32F,
-                            in_features_i32,
+                            output_cublas_dtype,
+                            output_leading_dim,
                             cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                             cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                         )
