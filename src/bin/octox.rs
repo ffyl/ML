@@ -1961,6 +1961,9 @@ fn launch(
         .and_then(|v| v.as_u64())
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(settings.batch);
+    if !(1..=64).contains(&batch_size) {
+        return Err(format!("checkpoint batch size must be 1..=64, got {batch_size}"));
+    }
     let steps_per_epoch = d.windows.div_ceil(batch_size as u64) as usize;
     let completed_updates = resume_from
         .and_then(|path| fs::read(path.join("checkpoint.json")).ok())
@@ -1983,7 +1986,7 @@ fn launch(
         "--output-dir".into(),
         settings.output.clone(),
         "--epochs".into(),
-        settings.epochs.to_string(),
+        target_epochs.to_string(),
         "--batch-size".into(),
         settings.batch.to_string(),
         "--lr".into(),
