@@ -48,11 +48,13 @@ fn default_cublas_autodiff_backward_matches_fp32_reference_on_rectangular_shapes
         TensorData::new(input_values, [batch, in_features]),
         &device,
     )
+    .autodiff()
     .require_grad();
     let weights = Tensor::<3>::from_data(
         TensorData::new(weight_values, [8, out_groups, in_groups]),
         &device,
     )
+    .autodiff()
     .require_grad();
     let upstream = Tensor::<2>::from_data(
         TensorData::new(upstream_values, [batch, out_features]),
