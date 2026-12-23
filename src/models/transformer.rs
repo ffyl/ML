@@ -4,7 +4,9 @@ use burn::nn::{
     Embedding, EmbeddingConfig, Gelu, Initializer, Linear, LinearConfig, RmsNorm, RmsNormConfig,
     attention::generate_autoregressive_mask, loss::CrossEntropyLoss,
 };
+use burn::module::{ModuleVisitor, Param};
 use burn::prelude::*;
+use std::collections::HashSet;
 use burn::tensor::{IndexingUpdateOp, Int, TensorData, activation::softmax};
 
 use crate::layers::octonion_module::{OctonionLinearModule, OctonionLinearModuleError};
@@ -201,6 +203,15 @@ impl OctonionTransformer {
         &self,
         token_ids: Tensor<2, Int>,
     ) -> Result<(Tensor<3>, Tensor<1>), OctonionTransformerError> {
+        let (logits, auxiliary_loss, _) = self.forward_with_aux_loss_and_routing(token_ids)?;
+        Ok((logits, auxiliary_loss))
+    }
+
+    /// Training variant that also reports which experts received tokens in each MoE layer.
+    pub fn forward_with_aux_loss_and_routing(
+        &self,
+        token_ids: Tensor<2, Int>,
+    ) -> Result<(Tensor<3>, Tensor<1>, Vec<Vec<bool>>), OctonionTransformerError> {
         let [batch, seq_len] = token_ids.dims();
         if batch == 0 || seq_len == 0 || seq_len > self.config.seq_len {
             return Err(OctonionTransformerError::InvalidInput(
@@ -215,11 +226,13 @@ impl OctonionTransformer {
             self.token_embedding.forward(token_ids) + self.position_embedding.forward(position_ids);
         let causal_mask = generate_autoregressive_mask(batch, seq_len, &device);
         let mut auxiliary_loss = Tensor::<1>::zeros([1], &device);
+        let mut active_experts_by_layer = Vec::with_capacity(self.blocks.len());
         for block in &self.blocks {
-            let (next_hidden, block_auxiliary_loss) =
+            let (next_hidden, block_auxiliary_loss, active_experts) =
                 block.forward_with_aux_loss(hidden, causal_mask.clone())?;
             hidden = next_hidden;
             auxiliary_loss = auxiliary_loss + block_auxiliary_loss;
+            active_experts_by_layer.push(active_experts);
         }
 
         let norm_out = self.final_norm.forward(hidden);
@@ -234,10 +247,54 @@ impl OctonionTransformer {
                 .matmul(self.token_embedding.weight.val().transpose())
                 .reshape([batch, seq_len, self.config.vocab_size])
         };
-        Ok((logits, auxiliary_loss))
+        Ok((logits, auxiliary_loss, active_experts_by_layer))
     }
 
-    pub fn next_token_loss(
+    /// Parameter IDs belonging only to experts that were not selected in this forward pass.
+    /// Missing gradients are permitted for these IDs and for no other model parameter.
+    pub fn inactive_moe_parameter_ids(
+        &self,
+        active_experts_by_layer: &[Vec<bool>],
+    ) -> Result<HashSet<u64>, OctonionTransformerError> {
+        if active_experts_by_layer.len() != self.blocks.len() {
+            return Err(OctonionTransformerError::InvalidInput(
+                "MoE activity metadata does not match the Transformer layer count",
+            ));
+        }
+        let mut inactive_ids = HashSet::new();
+        for (block, active) in self.blocks.iter().zip(active_experts_by_layer) {
+            if block.moe_router.is_none() {
+                if !active.is_empty() {
+                    return Err(OctonionTransformerError::InvalidInput(
+                        "dense layer unexpectedly reported MoE expert activity",
+                    ));
+                }
+                continue;
+            }
+            let expert_count = block.moe_extra_experts.len() + 1;
+            if active.len() != expert_count {
+                return Err(OctonionTransformerError::InvalidInput(
+                    "MoE activity metadata has an invalid expert count",
+                ));
+            }
+            for (expert_index, is_active) in active.iter().copied().enumerate() {
+                if is_active {
+                    continue;
+                }
+                let mut collector = ParameterIdCollector::default();
+                if expert_index == 0 {
+                    block.ffn_expand.visit(&mut collector);
+                    block.ffn_contract.visit(&mut collector);
+                } else {
+                    block.moe_extra_experts[expert_index - 1].visit(&mut collector);
+                }
+                inactive_ids.extend(collector.ids);
+            }
+        }
+        Ok(inactive_ids)
+    }
+
+    pub fn next_token_loss,
         &self,
         logits: Tensor<3>,
         token_ids: Tensor<2, Int>,
@@ -335,7 +392,7 @@ impl OctonionTransformerBlock {
         &self,
         hidden: Tensor<3>,
         causal_mask: Tensor<3, burn::tensor::Bool>,
-    ) -> Result<(Tensor<3>, Tensor<1>), OctonionTransformerError> {
+    ) -> Result<(Tensor<3>, Tensor<1>, Vec<bool>), OctonionTransformerError> {
         let [batch, seq_len, d_model] = hidden.dims();
         let normalized = self.attention_norm.forward(hidden.clone());
         let qkv = self
@@ -374,7 +431,7 @@ impl OctonionTransformerBlock {
 
         let normalized = self.ffn_norm.forward(hidden.clone());
         let flat = normalized.reshape([batch * seq_len, self.d_model]);
-        let (contracted, auxiliary_loss) = if self.moe_router.is_some() {
+        let (contracted, auxiliary_loss, active_experts) = if self.moe_router.is_some() {
             self.forward_sparse_moe(flat)?
         } else {
             let expanded = self
@@ -385,18 +442,19 @@ impl OctonionTransformerBlock {
             let contracted = self
                 .ffn_contract
                 .forward(activated.reshape([batch * seq_len, 4 * self.d_model]))?;
-            (contracted, Tensor::<1>::zeros([1], &hidden.device()))
+            (contracted, Tensor::<1>::zeros([1], &hidden.device()), Vec::new())
         };
         Ok((
             hidden + contracted.reshape([batch, seq_len, self.d_model]),
             auxiliary_loss,
+            active_experts,
         ))
     }
 
     fn forward_sparse_moe(
         &self,
         flat: Tensor<2>,
-    ) -> Result<(Tensor<2>, Tensor<1>), OctonionTransformerError> {
+    ) -> Result<(Tensor<2>, Tensor<1>, Vec<bool>), OctonionTransformerError> {
         let [tokens, width] = flat.dims();
         let router = self
             .moe_router
@@ -425,6 +483,7 @@ impl OctonionTransformerBlock {
             }
             expert_token_indices[route as usize].push(token_index as i32);
         }
+        let active_experts = expert_token_indices.iter().map(|indices| !indices.is_empty()).collect();
         let mut output = Tensor::<2>::zeros([tokens, width], &device);
         let mut balance_loss = Tensor::<1>::zeros([1], &device);
         // Compact all expert index lists after a single router readback.
@@ -459,7 +518,18 @@ impl OctonionTransformerBlock {
             let fraction = count as f32 / tokens as f32;
             balance_loss = balance_loss + mean_probability.mul_scalar(fraction * experts as f32);
         }
-        Ok((output, balance_loss))
+        Ok((output, balance_loss, active_experts))
+    }
+}
+
+#[derive(Default)]
+struct ParameterIdCollector {
+    ids: Vec<u64>,
+}
+
+impl ModuleVisitor for ParameterIdCollector {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        self.ids.push(param.id.val());
     }
 }
 
