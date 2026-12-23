@@ -15,7 +15,7 @@ use burn_autodiff::{
     Autodiff, NodeId,
     checkpoint::{
         base::Checkpointer,
-        strategy::{BalancedCheckpointing, CheckpointStrategy, NoCheckpointing},
+        strategy::{BalancedCheckpointing, CheckpointStrategy},
     },
     grads::Gradients,
     ops::{Backward, Ops, OpsKind, binary},
@@ -264,7 +264,11 @@ pub fn octonion_forward_cuda_autodiff(
     input: Tensor<2>,
     weights: Tensor<3>,
 ) -> Result<Tensor<2>, OctonionKernelError> {
-    crate::layers::octonion_extension::octonion_forward_fusion(input, weights)
+    octonion_forward_cuda_autodiff_impl::<BalancedCheckpointing>(
+        input,
+        weights,
+        GradientCheckpointingStrategy::Balanced,
+    )
 }
 
 fn octonion_forward_cuda_autodiff_impl<C>(
