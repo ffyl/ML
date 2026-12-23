@@ -26,6 +26,10 @@ struct Options {
     matrix_kernel: String,
     lowrank_rank: usize,
     lowrank_cpu_offload: bool,
+    d_model: usize,
+    n_heads: usize,
+    d_ff: usize,
+    n_layers: usize,
     seed: u64,
 }
 

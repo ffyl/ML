@@ -110,10 +110,10 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         epoch_shuffle: "SplitMix64 + Fisher-Yates; run seed mixed with epoch".to_owned(),
         seed: options.seed,
         vocab_size: VOCAB_SIZE,
-        d_model: D_MODEL,
-        heads: HEADS,
-        d_ff: D_FF,
-        layers: LAYERS,
+        d_model: options.d_model,
+        heads: options.n_heads,
+        d_ff: options.d_ff,
+        layers: options.n_layers,
         sequence_length: SEQUENCE_LENGTH,
         batch_size: options.batch_size,
         max_updates: options.updates,
@@ -255,11 +255,11 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     let matrix_kernel = if options.matrix_kernel == "lowrank" { MatrixKernel::LowRank } else { MatrixKernel::Octonion };
     let mut model_config = OctonionTransformerConfig::small();
     model_config.vocab_size = VOCAB_SIZE;
-    model_config.d_model = D_MODEL;
-    model_config.n_heads = HEADS;
+    model_config.d_model = options.d_model;
+    model_config.n_heads = options.n_heads;
     model_config.seq_len = SEQUENCE_LENGTH;
-    model_config.d_ff = D_FF;
-    model_config.n_layers = LAYERS;
+    model_config.d_ff = options.d_ff;
+    model_config.n_layers = options.n_layers;
     model_config.pad_token_id = PAD_ID as usize;
     model_config.tie_weights = options.tie_weights;
     model_config.moe_enabled = options.moe_enabled;

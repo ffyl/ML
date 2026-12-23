@@ -260,6 +260,7 @@ pub struct PinnedHostBuffer {
     pub done_event: CudaEventHandle,
     pub start_event: Option<CudaEventHandle>,
     pub in_flight: bool,
+    pub borrowed: bool,
     pub valid_elems: usize,
 }
 
@@ -297,6 +298,7 @@ impl PinnedHostBuffer {
             done_event,
             start_event,
             in_flight: false,
+            borrowed: false,
             valid_elems: 0,
         })
     }
@@ -452,6 +454,9 @@ impl DoubleBufferedTransferPool {
         let mut chosen = None;
         for offset in 0..n {
             let idx = (self.next_cursor + offset) % n;
+            if self.slots[idx].borrowed {
+                continue;
+            }
             let ready = if !self.slots[idx].in_flight {
                 true
             } else {
@@ -479,16 +484,32 @@ impl DoubleBufferedTransferPool {
         let idx = match chosen {
             Some(i) => i,
             None => {
-                let i = self.next_cursor;
-                let gpu_ms = self.slots[i].wait_ready(profile)?;
-                if let Some(ms) = gpu_ms {
-                    if self.is_h2d {
-                        profile.h2d_gpu_ms += ms;
-                    } else {
-                        profile.d2h_gpu_ms += ms;
+                // Prefer waiting on an unborrowed in-flight slot; if every slot is
+                // currently borrowed by a live PendingD2H (e.g. deep models with many
+                // layers), grow the pool so live handles are never aliased or overwritten.
+                let mut wait_idx = None;
+                for offset in 0..n {
+                    let i = (self.next_cursor + offset) % n;
+                    if !self.slots[i].borrowed {
+                        wait_idx = Some(i);
+                        break;
                     }
                 }
-                i
+                if let Some(i) = wait_idx {
+                    let gpu_ms = self.slots[i].wait_ready(profile)?;
+                    if let Some(ms) = gpu_ms {
+                        if self.is_h2d {
+                            profile.h2d_gpu_ms += ms;
+                        } else {
+                            profile.d2h_gpu_ms += ms;
+                        }
+                    }
+                    i
+                } else {
+                    let new_idx = self.slots.len();
+                    self.slots.push(PinnedHostBuffer::new(min_elems, self.timed)?);
+                    new_idx
+                }
             }
         };
         self.slots[idx].ensure_capacity(min_elems, profile)?;
@@ -496,7 +517,7 @@ impl DoubleBufferedTransferPool {
         if total > profile.peak_pinned_bytes {
             profile.peak_pinned_bytes = total;
         }
-        self.next_cursor = (idx + 1) % n;
+        self.next_cursor = (idx + 1) % self.slots.len();
         Ok(idx)
     }
 
@@ -793,6 +814,7 @@ impl OffloadCudaContext {
         match res {
             Ok(Ok(())) => {
                 slot.in_flight = true;
+                slot.borrowed = true;
                 self.profile.record_d2h(byte_len as u64);
                 Ok(PendingD2H {
                     slot_idx,
@@ -848,6 +870,7 @@ impl OffloadCudaContext {
         }
         let slice = &slot.as_slice()[..pending.elems];
         let out = f(slice);
+        slot.borrowed = false;
         drop(pending._gpu_guard);
         Ok(out)
     }
