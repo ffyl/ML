@@ -20,7 +20,16 @@ from typing import Any, Iterable
 from urllib.parse import urlparse
 
 try:
-    from datasets import load_dataset
+    from datasets import __version__ as datasets_version
+from datasets import load_dataset
+from packaging.version import Version
+
+if sys.version_info >= (3, 14) and Version(datasets_version) < Version("4.4.0"):
+    raise SystemExit(
+        f"Python {sys.version.split()[0]} requires datasets>=4.4.0; "
+        f"found datasets {datasets_version}. Run: "
+        "python -m pip install --upgrade 'datasets>=4.4.0,<5.0.0'"
+    )
 except ImportError:
     print("Missing dependency. Install with: python -m pip install -r scripts/requirements-dataset.txt", file=sys.stderr)
     raise
