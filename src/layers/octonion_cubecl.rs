@@ -281,7 +281,7 @@ fn octonion_forward_cuda_dense_fp16_cublas_cached(
                         &beta as *const f32 as *const std::ffi::c_void,
                         output_ptr as usize as *mut std::ffi::c_void,
                         cudarc::cublas::sys::cudaDataType::CUDA_R_32F,
-                        out_features_i32,
+                        output_leading_dim,
                         cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                         cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                     )
@@ -357,7 +357,15 @@ fn octonion_forward_cuda_dense_bf16_cublas_cached(
     };
     let input_contiguous = is_contiguous(&input_cuda, batch, in_features);
     let dense_contiguous = is_contiguous(&dense_cuda, out_features, in_features);
-    let output_contiguous = is_contiguous(&output_cuda, batch, out_features);
+    let output_strides = output_cuda.meta.strides();
+    // CubeCL may pad the physical row width (e.g. [4, 24] with strides [32, 1]).
+    // cuBLAS supports this directly through its output leading dimension.
+    let output_row_major = output_cuda.meta.shape()[0] == batch
+        && output_cuda.meta.shape()[1] == out_features
+        && output_strides[0] >= out_features
+        && output_strides[1] == 1;
+    let output_leading_dim = i32::try_from(output_strides[0])
+        .map_err(|_| OctonionKernelError::DimensionOverflow)?;
     if input_cuda.dtype != DType::BF16 {
         return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS input dtype is not BF16"));
     }
@@ -373,11 +381,11 @@ fn octonion_forward_cuda_dense_bf16_cublas_cached(
     if !dense_contiguous {
         return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS expanded weights are not contiguous row-major"));
     }
-    if !output_contiguous {
+    if !output_row_major {
         return Err(OctonionKernelError::UnsupportedLayoutDetails(format!(
-            "BF16 cuBLAS output layout mismatch: shape={:?}, strides={:?}, dtype={:?}, expected shape=[{}, {}], expected strides=[{}, 1]",
+            "BF16 cuBLAS output layout mismatch: shape={:?}, strides={:?}, dtype={:?}, expected shape=[{}, {}], strides=[ld >= {}, 1]",
             output_cuda.meta.shape(),
-            output_cuda.meta.strides(),
+            output_strides,
             output_cuda.dtype,
             batch,
             out_features,
