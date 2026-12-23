@@ -48,7 +48,22 @@ LINUX_DOMAINS = (
 WS = re.compile(r"\s+")
 
 
-def clean_text(value: Any, min_chars: int = 120, min_words: int = 20) -> str:
+def clean_code(value: Any, min_chars: int = 80) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.replace("\\r\\n", "\\n").replace("\\r", "\\n").replace("\\x00", " ")
+    text = "\\n".join(line.rstrip() for line in text.split("\\n")).strip()
+    if len(text) < min_chars or len(text) > 20_000:
+        return ""
+    if sum(ch.isprintable() or ch in "\\n\\t" for ch in text) / max(1, len(text)) < 0.98:
+        return ""
+    nonempty = [line for line in text.splitlines() if line.strip()]
+    if len(nonempty) < 3:
+        return ""
+    return text
+
+
+def clean_text(value: Any, min_chars: int = 120, min_words: int = 20):
     if not isinstance(value, str):
         return ""
     text = value.replace("\x00", " ").replace("\x9d", " ")
@@ -76,7 +91,7 @@ def stream(dataset: str, config: str | None, split: str, seed: int):
     kwargs: dict[str, Any] = {"split": split, "streaming": True}
     if config:
         kwargs["name"] = config
-    ds = load_dataset(dataset, **kwargs)
+    ds = load_dataset(dataset, config, **kwargs) if config else load_dataset(dataset, **kwargs)
     try:
         return ds.shuffle(seed=seed, buffer_size=10_000)
     except Exception:
@@ -169,7 +184,7 @@ def collect_rust_code(quota: int, seen: set[str], stats: Counter, seed: int, sca
         if license_name not in PERMISSIVE_LICENSES:
             stats["rust_code.license_rejected"] += 1
             continue
-        text = clean_text(row.get("text"), min_chars=80, min_words=8)
+        text = clean_code(row.get("text"), min_chars=80)
         if not text:
             stats["rust_code.rejected"] += 1
             continue
@@ -193,7 +208,7 @@ def collect_rust_instruction(quota: int, seen: set[str], stats: Counter, seed: i
         if scanned > quota * scan_multiplier or len(result) >= quota:
             break
         instruction = clean_text(row.get("instruction"), min_chars=8, min_words=2)
-        code = clean_text(row.get("code"), min_chars=12, min_words=2)
+        code = clean_code(row.get("code"), min_chars=12)
         explanation = clean_text(row.get("explanation"), min_chars=20, min_words=4)
         if not instruction or not code:
             stats["rust_instruction.rejected"] += 1
@@ -228,8 +243,8 @@ def collect_other_code(quota: int, seen: set[str], stats: Counter, seed: int, sc
         stats["other_code.scanned"] += 1
         if scanned > quota * scan_multiplier or len(result) >= quota:
             break
-        code = row.get("code")
-        if not isinstance(code, str) or len(code) < 80 or len(code) > 20_000:
+        code = clean_code(row.get("code"), min_chars=80)
+        if not code:
             stats["other_code.rejected"] += 1
             continue
         text = f"Language: {row.get('language', 'code')} File: {row.get('path', '')}\\n{code}"
