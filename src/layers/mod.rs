@@ -1,3 +1,4 @@
+pub mod lowrank_module;
 pub mod octonion_cubecl;
 pub mod octonion_dense;
 pub mod octonion_linear;

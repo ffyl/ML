@@ -5,7 +5,7 @@ fn usage() -> &'static str {
      [--validation-interval POSITIVE_INTEGER] [--validation-batches N (0=full)] \
      [--batch-size 1..=64] [--lr VALUE] [--warmup-steps N] [--min-lr-ratio 0..=1] \
      [--grad-clip VALUE] [--beta2 VALUE] [--weight-decay VALUE] [--seed U64] \
-     [--no-weight-decay-exclusions] [--tie-weights | --untie-weights] [--gradient-checkpointing balanced] [--moe] [--moe-experts 2..=16] [--moe-start-layer N] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
+     [--no-weight-decay-exclusions] [--tie-weights | --untie-weights] [--gradient-checkpointing balanced] [--moe] [--moe-experts 2..=16] [--moe-start-layer N] [--matrix-kernel octonion|lowrank] [--lowrank-rank N] [--d-model N] [--n-heads N] [--d-ff N] [--n-layers N] [--lowrank-cpu-offload] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
 }
 
 fn parse_options() -> AppResult<Options> {
@@ -40,6 +40,13 @@ where
         moe_enabled: false,
         moe_experts: 4,
         moe_start_layer: 2,
+        matrix_kernel: "octonion".to_owned(),
+        lowrank_rank: 64,
+        lowrank_cpu_offload: false,
+        d_model: D_MODEL,
+        n_heads: HEADS,
+        d_ff: D_FF,
+        n_layers: LAYERS,
         seed: DEFAULT_SEED,
     };
     let mut updates_were_set = false;
@@ -66,6 +73,10 @@ where
         }
         if argument == "--untie-weights" {
             options.tie_weights = false;
+            continue;
+        }
+        if argument == "--lowrank-cpu-offload" {
+            options.lowrank_cpu_offload = true;
             continue;
         }
         if argument == "--gradient-checkpointing" {
@@ -101,6 +112,12 @@ where
             "--seed" => options.seed = value.parse()?,
             "--moe-experts" => options.moe_experts = value.parse()?,
             "--moe-start-layer" => options.moe_start_layer = value.parse()?,
+            "--matrix-kernel" => options.matrix_kernel = value,
+            "--lowrank-rank" => options.lowrank_rank = value.parse()?,
+            "--d-model" => options.d_model = value.parse()?,
+            "--n-heads" => options.n_heads = value.parse()?,
+            "--d-ff" => options.d_ff = value.parse()?,
+            "--n-layers" => options.n_layers = value.parse()?,
             _ => return Err(format!("unknown option: {argument}\n{}", usage()).into()),
         }
     }
@@ -120,6 +137,18 @@ where
         && (options.updates == 0 || (options.updates > MAX_UPDATES && !is_resume_smoke_step))
     {
         return Err(format!("updates must be in 1..={MAX_UPDATES}").into());
+    }
+    if options.matrix_kernel != "octonion" && options.matrix_kernel != "lowrank" {
+        return Err("matrix kernel must be octonion or lowrank".into());
+    }
+    if options.d_model == 0 || options.d_ff == 0 || options.n_heads == 0 || options.n_layers == 0 {
+        return Err("d_model, d_ff, n_heads, and n_layers must be positive".into());
+    }
+    if options.lowrank_rank == 0 || options.lowrank_rank > options.d_model.min(options.d_ff) {
+        return Err("LowRank rank must be in 1..=min(d_model, d_ff)".into());
+    }
+    if options.lowrank_cpu_offload && options.matrix_kernel != "lowrank" {
+        return Err("--lowrank-cpu-offload requires --matrix-kernel lowrank".into());
     }
     if options.moe_enabled && !(2..=16).contains(&options.moe_experts) {
         return Err("MoE expert count must be in 2..=16".into());
@@ -164,10 +193,49 @@ mod moe_cli_tests {
     }
 
     #[test]
+    fn parses_lowrank_matrix_kernel() {
+        let options = parse_options_from([
+            "--updates", "1", "--matrix-kernel", "lowrank",
+        ].into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(options.matrix_kernel, "lowrank");
+        assert_eq!(options.lowrank_rank, 64);
+    }
+
+    #[test]
+    fn rejects_unknown_matrix_kernel() {
+        let result = parse_options_from([
+            "--updates", "1", "--matrix-kernel", "dense",
+        ].into_iter().map(str::to_owned));
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn rejects_invalid_moe_expert_count() {
         let result = parse_options_from([
             "--updates", "1", "--moe", "--moe-experts", "1",
         ].into_iter().map(str::to_owned));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn parses_lowrank_cpu_offload_flag() {
+        let options = parse_options_from([
+            "--updates", "1", "--matrix-kernel", "lowrank", "--lowrank-cpu-offload",
+        ].into_iter().map(str::to_owned)).unwrap();
+        assert!(options.lowrank_cpu_offload);
+        assert_eq!(options.matrix_kernel, "lowrank");
+    }
+
+    #[test]
+    fn rejects_lowrank_cpu_offload_with_incompatible_options() {
+        let with_octonion = parse_options_from([
+            "--updates", "1", "--matrix-kernel", "octonion", "--lowrank-cpu-offload",
+        ].into_iter().map(str::to_owned));
+        assert!(with_octonion.is_err());
+
+        let with_moe = parse_options_from([
+            "--updates", "1", "--matrix-kernel", "lowrank", "--lowrank-cpu-offload", "--moe",
+        ].into_iter().map(str::to_owned));
+        assert!(with_moe.is_err());
     }
 }

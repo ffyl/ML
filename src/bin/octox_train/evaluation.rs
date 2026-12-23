@@ -40,6 +40,57 @@ fn evaluate_batches(
     Ok((aggregate.mean()?, aggregate.target_count(), batch_count))
 }
 
+fn evaluate_offload(
+    model: &mut OffloadedLowRankModel,
+    validation: &octox::data::wiki::TokenizedDataset,
+    device: &Device,
+    max_batches: usize,
+) -> AppResult<Evaluation> {
+    let started = Instant::now();
+    let (mut batches, full_split) = if max_batches == 0 {
+        (
+            validation.batches_for_epoch(
+                SEQUENCE_LENGTH,
+                VALIDATION_BATCH_SIZE,
+                VALIDATION_SAMPLE_SEED,
+                0,
+                device,
+            )?,
+            true,
+        )
+    } else {
+        (
+            validation.sampled_batches(
+                SEQUENCE_LENGTH,
+                VALIDATION_BATCH_SIZE,
+                VALIDATION_SAMPLE_SEED,
+                max_batches,
+                device,
+            )?,
+            false,
+        )
+    };
+    let mut aggregate = TokenWeightedLoss::default();
+    let mut batch_count = 0usize;
+    while let Some((tokens, count)) = batches.next_with_target_count() {
+        if count == 0 {
+            return Err("validation batch contains no non-PAD targets".into());
+        }
+        let logits = model.forward_eval(tokens.clone(), device)?;
+        let loss = model.next_token_loss(logits, tokens, device)?;
+        let loss = read_float_scalar(loss)?;
+        aggregate.add_batch_mean(f64::from(loss), count)?;
+        batch_count += 1;
+    }
+    Ok(Evaluation {
+        loss: aggregate.mean()?,
+        valid_targets: aggregate.target_count(),
+        batches: batch_count,
+        full_split,
+        duration_seconds: started.elapsed().as_secs_f64(),
+    })
+}
+
 fn evaluate(
     model: &OctonionTransformer,
     validation: &octox::data::wiki::TokenizedDataset,

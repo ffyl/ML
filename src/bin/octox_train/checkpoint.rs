@@ -158,6 +158,110 @@ fn checkpoint_if_missing(
     )
 }
 
+fn checkpoint_filenames(run_config: &RunConfig) -> (&'static str, &'static str) {
+    if run_config.lowrank_cpu_offload {
+        ("model.bin", "optimizer.bin")
+    } else {
+        ("model.bpk", "optimizer.bpk")
+    }
+}
+
+fn checkpoint_offload(
+    output_dir: &Path,
+    step: usize,
+    model: &OffloadedLowRankModel,
+    optimizer: &CpuAdamW,
+    run_config: &RunConfig,
+    dataset: &DatasetIdentity,
+    batches_per_epoch: usize,
+) -> AppResult<()> {
+    let path = output_dir.join(format!("checkpoint-{step:06}"));
+    if path.exists() {
+        return Err(format!("refusing to overwrite checkpoint: {}", path.display()).into());
+    }
+    let staging_path = output_dir.join(format!(".checkpoint-{step:06}.tmp-{}", std::process::id()));
+    if staging_path.exists() {
+        return Err(format!(
+            "refusing to overwrite checkpoint staging directory: {}",
+            staging_path.display()
+        )
+        .into());
+    }
+    fs::create_dir(&staging_path)?;
+    let (model_file, opt_file) = checkpoint_filenames(run_config);
+    model
+        .save_checkpoint(staging_path.join(model_file))
+        .map_err(|error| format!("save offloaded model checkpoint at step {step}: {error}"))?;
+    optimizer
+        .save_file(staging_path.join(opt_file))
+        .map_err(|error| format!("save CPU AdamW checkpoint at step {step}: {error}"))?;
+    let model_sha256 = sha256_file(&staging_path.join(model_file))?;
+    let optimizer_sha256 = sha256_file(&staging_path.join(opt_file))?;
+    let parameter_ids: Vec<u64> = (0..optimizer.params.len() as u64).collect();
+    let metadata = CheckpointMetadata {
+        format_version: 1,
+        completed_updates: step,
+        sampler_position: sampler_position(step, batches_per_epoch)?,
+        run_config: run_config.clone(),
+        dataset: dataset.clone(),
+        parameter_ids,
+        runtime_rng_state: "LowRank CPU offload: master weights and CpuAdamW optimizer state serialized directly from CPU RAM independent of VRAM residency.".to_owned(),
+        checkpoint_identity: format!("{}#step-{step:06}", run_config.run_id),
+        model_sha256,
+        optimizer_sha256,
+    };
+    {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(staging_path.join("checkpoint.json"))?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, &metadata)?;
+        writer.flush()?;
+    }
+    for filename in [model_file, opt_file, "checkpoint.json"] {
+        let file = staging_path.join(filename);
+        if !file.is_file() || fs::metadata(&file)?.len() == 0 {
+            return Err(format!("checkpoint step {step} is missing a non-empty {filename}").into());
+        }
+    }
+    fs::rename(&staging_path, &path)?;
+    for filename in [model_file, opt_file, "checkpoint.json"] {
+        if !path.join(filename).is_file() {
+            return Err(format!("checkpoint step {step} was published without {filename}").into());
+        }
+    }
+    Ok(())
+}
+
+fn checkpoint_offload_if_missing(
+    output_dir: &Path,
+    step: usize,
+    model: &OffloadedLowRankModel,
+    optimizer: &CpuAdamW,
+    run_config: &RunConfig,
+    dataset: &DatasetIdentity,
+    batches_per_epoch: usize,
+) -> AppResult<()> {
+    let path = output_dir.join(format!("checkpoint-{step:06}"));
+    if path.exists() {
+        let metadata = read_checkpoint_metadata(&path)?;
+        if metadata.completed_updates != step {
+            return Err(format!("checkpoint metadata step mismatch at {}", path.display()).into());
+        }
+        return Ok(());
+    }
+    checkpoint_offload(
+        output_dir,
+        step,
+        model,
+        optimizer,
+        run_config,
+        dataset,
+        batches_per_epoch,
+    )
+}
+
 fn read_checkpoint_metadata(path: &Path) -> AppResult<CheckpointMetadata> {
     let metadata: CheckpointMetadata =
         serde_json::from_slice(&fs::read(path.join("checkpoint.json")).map_err(|error| {
@@ -173,7 +277,8 @@ fn read_checkpoint_metadata(path: &Path) -> AppResult<CheckpointMetadata> {
         )
         .into());
     }
-    for filename in ["model.bpk", "optimizer.bpk"] {
+    let (model_file, opt_file) = checkpoint_filenames(&metadata.run_config);
+    for filename in [model_file, opt_file] {
         let file_path = path.join(filename);
         if !file_path.is_file() || fs::metadata(&file_path)?.len() == 0 {
             return Err(format!(
@@ -184,12 +289,12 @@ fn read_checkpoint_metadata(path: &Path) -> AppResult<CheckpointMetadata> {
         }
     }
     if !metadata.model_sha256.is_empty()
-        && metadata.model_sha256 != sha256_file(&path.join("model.bpk"))?
+        && metadata.model_sha256 != sha256_file(&path.join(model_file))?
     {
         return Err("checkpoint model SHA-256 does not match its metadata".into());
     }
     if !metadata.optimizer_sha256.is_empty()
-        && metadata.optimizer_sha256 != sha256_file(&path.join("optimizer.bpk"))?
+        && metadata.optimizer_sha256 != sha256_file(&path.join(opt_file))?
     {
         return Err("checkpoint optimizer SHA-256 does not match its metadata".into());
     }
@@ -214,8 +319,9 @@ fn checkpoint_inventory(
         {
             return Err(format!("checkpoint metadata verification failed at step {step}").into());
         }
-        let model_path = path.join("model.bpk");
-        let optimizer_path = path.join("optimizer.bpk");
+        let (model_file, opt_file) = checkpoint_filenames(&metadata.run_config);
+        let model_path = path.join(model_file);
+        let optimizer_path = path.join(opt_file);
         inventory.push(CheckpointInventoryItem {
             step,
             checkpoint_identity: metadata.checkpoint_identity,
@@ -249,7 +355,9 @@ fn validate_resume_config(
     comparable.resumed_from = current.resumed_from.clone();
     comparable.precision = current.precision.clone();
     comparable.architecture = current.architecture.clone();
-    // The loader upgrades version-1 dense records into the current module layout.
+    comparable.matrix_kernel = current.matrix_kernel.clone();
+    comparable.lowrank_rank = current.lowrank_rank;
+    // The loader upgrades legacy Octonion records into the current module layout.
     comparable.model_record_version = current.model_record_version;
     comparable.adamw_beta_1 = current.adamw_beta_1;
     comparable.adamw_beta_2 = current.adamw_beta_2;

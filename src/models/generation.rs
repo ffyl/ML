@@ -51,6 +51,10 @@ pub struct InferenceRunConfig {
     pub moe_experts: usize,
     #[serde(default)]
     pub moe_start_layer: usize,
+    #[serde(default = "default_inference_matrix_kernel")]
+    pub matrix_kernel: String,
+    #[serde(default = "default_inference_lowrank_rank")]
+    pub lowrank_rank: usize,
     #[serde(default)]
     pub moe_aux_loss_coefficient: f32,
     #[serde(default = "default_model_record_version")]
@@ -192,11 +196,18 @@ pub fn load_inference_checkpoint(
         moe_start_layer: run.moe_start_layer,
     };
     model_config.validate()?;
-    let model = super::transformer::load_transformer_checkpoint(
+    let matrix_kernel = if run.matrix_kernel == "lowrank" {
+        super::transformer::MatrixKernel::LowRank
+    } else {
+        super::transformer::MatrixKernel::Octonion
+    };
+    let model = super::transformer::load_transformer_checkpoint_with_matrix_kernel(
         &model_path,
         model_config,
         device,
         run.model_record_version,
+        matrix_kernel,
+        run.lowrank_rank,
     )?;
     let model_parameter_tensor_count = validate_finite_parameters(&model)?;
     let model_digest = Sha256::digest(fs::read(&model_path)?);
@@ -372,4 +383,11 @@ fn default_moe_experts() -> usize {
 
 fn default_model_record_version() -> u32 {
     1
+}
+
+fn default_inference_matrix_kernel() -> String {
+    "octonion".to_owned()
+}
+fn default_inference_lowrank_rank() -> usize {
+    64
 }
