@@ -16,6 +16,7 @@ use burn::{
 };
 use octox::{
     data::wiki::{DatasetSplit, PAD_ID, SPLIT_SEED, VOCAB_SIZE, load_dataset, load_manifest},
+    lowrank_offload::{CpuAdamW, OffloadedLowRankModel, min_block_vram_budget_bytes},
     models::transformer::{
         MatrixKernel, OctonionTransformer, OctonionTransformerConfig,
         load_transformer_checkpoint_with_matrix_kernel,
@@ -61,6 +62,7 @@ include!("octox_train/metrics.rs");
 include!("octox_train/checkpoint.rs");
 include!("octox_train/evaluation.rs");
 include!("octox_train/batching.rs");
+include!("octox_train/offload_run.rs");
 include!("octox_train/run.rs");
 
 fn main() {

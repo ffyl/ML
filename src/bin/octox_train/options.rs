@@ -25,6 +25,7 @@ struct Options {
     moe_start_layer: usize,
     matrix_kernel: String,
     lowrank_rank: usize,
+    lowrank_cpu_offload: bool,
     seed: u64,
 }
 
@@ -93,6 +94,8 @@ struct RunConfig {
     matrix_kernel: String,
     #[serde(default = "default_lowrank_rank")]
     lowrank_rank: usize,
+    #[serde(default)]
+    lowrank_cpu_offload: bool,
     #[serde(default)]
     adamw_beta_1: f32,
     #[serde(default = "default_beta_2")]

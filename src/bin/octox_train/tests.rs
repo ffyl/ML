@@ -111,6 +111,7 @@ mod stage7_tests {
             octonion_dw_kernel: "baseline".to_owned(),
             matrix_kernel: "octonion".to_owned(),
             lowrank_rank: 64,
+            lowrank_cpu_offload: false,
             adamw_beta_1: 0.9,
             adamw_beta_2: 0.999,
             adamw_epsilon: 1e-5,
@@ -452,6 +453,63 @@ mod stage7_tests {
         assert!(validate_resume_config(&saved, &current, false).is_err());
         saved.tie_weights = true;
         assert!(validate_resume_config(&saved, &current, false).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn resume_configuration_rejects_lowrank_cpu_offload_changes() -> AppResult<()> {
+        let mut saved = test_run_config(2026, 8);
+        saved.matrix_kernel = "lowrank".to_owned();
+        let mut current = saved.clone();
+        current.lowrank_cpu_offload = true;
+        assert!(validate_resume_config(&saved, &current, false).is_err());
+        saved.lowrank_cpu_offload = true;
+        assert!(validate_resume_config(&saved, &current, false).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn offload_checkpoint_roundtrips_metadata_and_sha256() -> AppResult<()> {
+        let _guard = CUDA_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = Device::cuda(0).autodiff();
+        device.seed(44_044);
+        let model_config = OctonionTransformerConfig {
+            n_layers: 2,
+            ..small_config()
+        };
+        let rank = 4;
+        let budget = min_block_vram_budget_bytes(&model_config, rank);
+        let (model, optimizer) = OffloadedLowRankModel::new_initialized(
+            model_config.clone(),
+            rank,
+            &device,
+            budget,
+            0.95,
+            0.1,
+            true,
+        )?;
+        let mut run_config = test_run_config(44_044, 4);
+        run_config.matrix_kernel = "lowrank".to_owned();
+        run_config.lowrank_rank = rank;
+        run_config.lowrank_cpu_offload = true;
+        let dataset = test_dataset_identity();
+        let root = temp_dir();
+        fs::create_dir_all(&root)?;
+        checkpoint_offload(&root, 2, &model, &optimizer, &run_config, &dataset, 4)?;
+        let ckpt_dir = root.join("checkpoint-000002");
+        assert!(ckpt_dir.join("model.bin").is_file());
+        assert!(ckpt_dir.join("optimizer.bin").is_file());
+        assert!(!ckpt_dir.join("model.bpk").exists());
+        let meta = read_checkpoint_metadata(&ckpt_dir)?;
+        assert_eq!(meta.completed_updates, 2);
+        assert!(meta.run_config.lowrank_cpu_offload);
+        let inv = checkpoint_inventory(&root, &[2], &dataset, &run_config.run_id, 4)?;
+        assert_eq!(inv.len(), 1);
+        assert!(inv[0].model_size_bytes > 0);
+        assert!(inv[0].optimizer_size_bytes > 0);
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 

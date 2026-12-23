@@ -5,7 +5,7 @@ fn usage() -> &'static str {
      [--validation-interval POSITIVE_INTEGER] [--validation-batches N (0=full)] \
      [--batch-size 1..=64] [--lr VALUE] [--warmup-steps N] [--min-lr-ratio 0..=1] \
      [--grad-clip VALUE] [--beta2 VALUE] [--weight-decay VALUE] [--seed U64] \
-     [--no-weight-decay-exclusions] [--tie-weights | --untie-weights] [--gradient-checkpointing balanced] [--moe] [--moe-experts 2..=16] [--moe-start-layer N] [--matrix-kernel octonion|lowrank] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
+     [--no-weight-decay-exclusions] [--tie-weights | --untie-weights] [--gradient-checkpointing balanced] [--moe] [--moe-experts 2..=16] [--moe-start-layer N] [--matrix-kernel octonion|lowrank] [--lowrank-cpu-offload] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
 }
 
 fn parse_options() -> AppResult<Options> {
@@ -42,6 +42,7 @@ where
         moe_start_layer: 2,
         matrix_kernel: "octonion".to_owned(),
         lowrank_rank: 64,
+        lowrank_cpu_offload: false,
         seed: DEFAULT_SEED,
     };
     let mut updates_were_set = false;
@@ -68,6 +69,10 @@ where
         }
         if argument == "--untie-weights" {
             options.tie_weights = false;
+            continue;
+        }
+        if argument == "--lowrank-cpu-offload" {
+            options.lowrank_cpu_offload = true;
             continue;
         }
         if argument == "--gradient-checkpointing" {
@@ -129,6 +134,15 @@ where
     }
     if options.lowrank_rank == 0 || options.lowrank_rank > D_MODEL.min(D_FF) {
         return Err("LowRank rank must be in 1..=min(d_model, d_ff)".into());
+    }
+    if options.lowrank_cpu_offload && options.matrix_kernel != "lowrank" {
+        return Err("--lowrank-cpu-offload requires --matrix-kernel lowrank".into());
+    }
+    if options.lowrank_cpu_offload && options.moe_enabled {
+        return Err(
+            "--lowrank-cpu-offload currently supports dense FFN only (incompatible with --moe)"
+                .into(),
+        );
     }
     if options.moe_enabled && !(2..=16).contains(&options.moe_experts) {
         return Err("MoE expert count must be in 2..=16".into());
@@ -195,5 +209,27 @@ mod moe_cli_tests {
             "--updates", "1", "--moe", "--moe-experts", "1",
         ].into_iter().map(str::to_owned));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn parses_lowrank_cpu_offload_flag() {
+        let options = parse_options_from([
+            "--updates", "1", "--matrix-kernel", "lowrank", "--lowrank-cpu-offload",
+        ].into_iter().map(str::to_owned)).unwrap();
+        assert!(options.lowrank_cpu_offload);
+        assert_eq!(options.matrix_kernel, "lowrank");
+    }
+
+    #[test]
+    fn rejects_lowrank_cpu_offload_with_incompatible_options() {
+        let with_octonion = parse_options_from([
+            "--updates", "1", "--matrix-kernel", "octonion", "--lowrank-cpu-offload",
+        ].into_iter().map(str::to_owned));
+        assert!(with_octonion.is_err());
+
+        let with_moe = parse_options_from([
+            "--updates", "1", "--matrix-kernel", "lowrank", "--lowrank-cpu-offload", "--moe",
+        ].into_iter().map(str::to_owned));
+        assert!(with_moe.is_err());
     }
 }

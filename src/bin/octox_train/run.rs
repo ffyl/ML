@@ -117,7 +117,11 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         sequence_length: SEQUENCE_LENGTH,
         batch_size: options.batch_size,
         max_updates: options.updates,
-        optimizer: "Burn AdamW".to_owned(),
+        optimizer: if options.lowrank_cpu_offload {
+            "CpuAdamW (CPU RAM master state)".to_owned()
+        } else {
+            "Burn AdamW".to_owned()
+        },
         learning_rate: options.learning_rate,
         warmup_steps: options.warmup_steps,
         min_lr_ratio: options.min_lr_ratio,
@@ -156,7 +160,9 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
             .resume_from
             .as_ref()
             .map(|path| path.display().to_string()),
-        precision: if options.matrix_kernel == "lowrank" {
+        precision: if options.lowrank_cpu_offload {
+            "FP32 CPU-RAM master LowRank factors/AdamW state; bounded LRU GPU factor cache; FP32 GEMM accumulation/output".to_owned()
+        } else if options.matrix_kernel == "lowrank" {
             "FP32 LowRank factors and FP32 GEMM accumulation/output".to_owned()
         } else if octonion_forward_kernel.contains("bf16") || octonion_dw_kernel == "dense_bf16" {
             "FP32 master weights/optimizer; BF16 Octonion GEMM operands; FP32 GEMM accumulation/output".to_owned()
@@ -166,6 +172,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         model_record_version: 3,
         matrix_kernel: options.matrix_kernel.clone(),
         lowrank_rank: options.lowrank_rank,
+        lowrank_cpu_offload: options.lowrank_cpu_offload,
         architecture: {
             let matrix_name = if options.matrix_kernel == "lowrank" { "LowRank" } else { "Octonion" };
             format!(
@@ -259,6 +266,29 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     model_config.moe_experts = options.moe_experts;
     model_config.moe_start_layer = if options.moe_enabled { options.moe_start_layer } else { 0 };
     model_config.validate()?;
+    let start_position = resume_metadata
+        .as_ref()
+        .map(|metadata| metadata.sampler_position.clone())
+        .unwrap_or(SamplerPosition {
+            next_epoch: 0,
+            next_batch_index: 0,
+        });
+    if options.lowrank_cpu_offload {
+        return run_offload_training(
+            active_run,
+            &options,
+            &config,
+            &dataset_identity,
+            &train,
+            &validation,
+            batches_per_epoch,
+            completed_updates,
+            start_position,
+            resume_metadata.as_ref(),
+            &device,
+            model_config,
+        );
+    }
     let (mut model, mut optimizer) = if let (Some(checkpoint_path), Some(metadata)) =
         (options.resume_from.as_deref(), resume_metadata.as_ref())
     {
@@ -278,13 +308,6 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         let optimizer = build_optimizer(&options);
         (model, optimizer)
     };
-    let start_position = resume_metadata
-        .as_ref()
-        .map(|metadata| metadata.sampler_position.clone())
-        .unwrap_or(SamplerPosition {
-            next_epoch: 0,
-            next_batch_index: 0,
-        });
     write_run_config(&options.output_dir.join("run.json"), &config)?;
 
     let csv_file = OpenOptions::new()
