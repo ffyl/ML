@@ -1217,9 +1217,6 @@ pub fn octonion_backward_dw_cuda_tiled(
     Ok(dw)
 }
 
-/// Computes compact dW by FP16 dense GEMM followed by the exact octonion
-/// contraction. The result and optimizer-facing gradients remain FP32.
-
 /// BF16 variant of the dense octonion weight-gradient path.
 pub fn octonion_backward_dw_dense_bf16_cuda(
     input_bf16: Tensor<2>,
@@ -1230,6 +1227,8 @@ pub fn octonion_backward_dw_dense_bf16_cuda(
     octonion_backward_dw_dense_fp16_cuda(input_bf16, grad, out_groups, in_groups)
 }
 
+/// Computes compact dW using FP16 or BF16 dense GEMM, then exact octonion contraction.
+/// The result and optimizer-facing gradients remain FP32.
 pub fn octonion_backward_dw_dense_fp16_cuda(
     input_f16: Tensor<2>,
     grad: Tensor<2>,
