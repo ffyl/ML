@@ -13,8 +13,11 @@ in `reference/python/lm_octonion.py`. For basis elements `e_a`, `e_b`, the struc
 coefficient `C[a,b,c]` is in `{−1, 0, +1}` and each pair `(a,b)` has exactly one nonzero
 output component.
 
-The trainable weight tensor is laid out as `[8, out_groups, in_groups]`. Each pair of
-input/output groups has one 8-component octonion weight rather than a free 8×8 block.
+For a compact mathematical label, the equivalent matrix can be written as
+`W = [w_ij]`. Here `W` denotes the dense-equivalent linear operator, not the raw
+trainable storage. The trainable weight tensor is laid out as
+`[8, out_groups, in_groups]`. Each pair of input/output groups has one 8-component
+octonion weight rather than a free 8×8 block.
 For input `x[n,i,b]` and weights `w[a,j,i]`, the output is
 
 ```text
