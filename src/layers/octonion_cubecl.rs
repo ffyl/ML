@@ -1536,7 +1536,7 @@ pub fn device_with_autodiff_context(
     }
 }
 
-fn materialize_cuda_3d(
+pub fn materialize_cuda_3d(
     tensor: Tensor<3>,
 ) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
     let primitive = tensor
