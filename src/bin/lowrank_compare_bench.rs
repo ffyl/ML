@@ -38,7 +38,10 @@ struct Stats {
 
 impl Stats {
     fn from_samples(mut samples: Vec<Duration>) -> Self {
-        assert!(!samples.is_empty(), "benchmark requires at least one sample");
+        assert!(
+            !samples.is_empty(),
+            "benchmark requires at least one sample"
+        );
         samples.sort_unstable();
         let at = |q: f64| -> Duration {
             let index = ((samples.len() - 1) as f64 * q).round() as usize;
@@ -161,7 +164,10 @@ fn make_octonion_step<'a>(
     let mut optimizer = AdamConfig::new().init();
     move || {
         let current = model.take().expect("Octonion model");
-        let output = current.layer.forward(input.clone()).expect("Octonion forward");
+        let output = current
+            .layer
+            .forward(input.clone())
+            .expect("Octonion forward");
         let loss = (output - target.clone())
             .square()
             .sum()
@@ -193,16 +199,15 @@ fn make_lowrank_step<'a>(
 fn main() {
     // Force the Octonion path to use BF16 GEMM operands (FP32 accumulation/output).
     // Set this before the kernel selector is initialized for the first time.
-    unsafe { std::env::set_var("OCTOX_OCTONION_FORWARD_KERNEL", "dense_bf16"); }
+    unsafe {
+        std::env::set_var("OCTOX_OCTONION_FORWARD_KERNEL", "dense_bf16");
+    }
 
     let device = Device::cuda(0).autodiff();
     let rows = BATCH * SEQ_LEN;
     let input_values = seeded_values(0x5eed_2026, rows * IN_FEATURES, 0.5);
     let target_values = seeded_values(0x7ea_c4e7, rows * OUT_FEATURES, 0.2);
-    let input = Tensor::<2>::from_data(
-        TensorData::new(input_values, [rows, IN_FEATURES]),
-        &device,
-    );
+    let input = Tensor::<2>::from_data(TensorData::new(input_values, [rows, IN_FEATURES]), &device);
     let target = Tensor::<2>::from_data(
         TensorData::new(target_values, [rows, OUT_FEATURES]),
         &device,
@@ -238,14 +243,28 @@ fn main() {
         "Parameters: Octonion={octonion_params}, LowRank(r={LOWRANK_RANK})={lowrank_params} ({:+.2}%)",
         (lowrank_params as f64 / octonion_params as f64 - 1.0) * 100.0
     );
-    println!("Statistics: median / p10 / p90 / min / max; implementations are measured in alternating order.");
+    println!(
+        "Statistics: median / p10 / p90 / min / max; implementations are measured in alternating order."
+    );
 
     let (oct_forward, low_forward) = benchmark_pair(
         "Octonion",
         "LowRank",
         "forward",
-        || drop(black_box(octonion.layer.forward(input.clone()).expect("Octonion forward"))),
-        || drop(black_box(lowrank_bf16_forward(&lowrank.layer, input.clone()))),
+        || {
+            drop(black_box(
+                octonion
+                    .layer
+                    .forward(input.clone())
+                    .expect("Octonion forward"),
+            ))
+        },
+        || {
+            drop(black_box(lowrank_bf16_forward(
+                &lowrank.layer,
+                input.clone(),
+            )))
+        },
         &cuda_device,
     );
 

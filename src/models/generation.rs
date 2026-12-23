@@ -385,5 +385,9 @@ fn default_model_record_version() -> u32 {
     1
 }
 
-fn default_inference_matrix_kernel() -> String { "octonion".to_owned() }
-fn default_inference_lowrank_rank() -> usize { 64 }
+fn default_inference_matrix_kernel() -> String {
+    "octonion".to_owned()
+}
+fn default_inference_lowrank_rank() -> usize {
+    64
+}

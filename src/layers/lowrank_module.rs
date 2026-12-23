@@ -17,7 +17,10 @@ impl fmt::Display for LowRankLinearError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidDimensions => write!(f, "LowRankLinear dimensions must be positive"),
-            Self::InvalidRank => write!(f, "LowRankLinear rank must be in 1..=min(in_features, out_features)"),
+            Self::InvalidRank => write!(
+                f,
+                "LowRankLinear rank must be in 1..=min(in_features, out_features)"
+            ),
             Self::InvalidScale => write!(f, "LowRankLinear std_scale must be finite and positive"),
             Self::InvalidParameterShape => write!(f, "LowRankLinear parameter shapes are invalid"),
         }

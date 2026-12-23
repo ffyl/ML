@@ -114,7 +114,9 @@ fn data_info(path: &str) -> Result<DataInfo, String> {
     }
     Ok(d)
 }
-fn settings_lowrank_parameter_count(input: u64, output: u64) -> u64 { 64 * (input + output) }
+fn settings_lowrank_parameter_count(input: u64, output: u64) -> u64 {
+    64 * (input + output)
+}
 
 fn model_parameter_count(data: &DataInfo, tied_embeddings: bool, settings: &Settings) -> u64 {
     let d_model = trainer::D_MODEL as u64;
@@ -216,7 +218,11 @@ fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> 
                     .get("gradient_checkpointing")
                     .and_then(|v| v.as_bool())
                     == Some(settings.checkpoint)
-                && config.get("matrix_kernel").and_then(|v| v.as_str()).unwrap_or("octonion") == settings.matrix_kernel.as_str()
+                && config
+                    .get("matrix_kernel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("octonion")
+                    == settings.matrix_kernel.as_str()
                 && config
                     .get("octonion_forward_kernel")
                     .and_then(|v| v.as_str())
@@ -327,7 +333,13 @@ fn toggle(settings: &mut Settings, selected: usize) {
                 _ => "dense_fp16_cublas".into(),
             }
         }
-        10 => settings.matrix_kernel = if settings.matrix_kernel == "octonion" { "lowrank".into() } else { "octonion".into() },
+        10 => {
+            settings.matrix_kernel = if settings.matrix_kernel == "octonion" {
+                "lowrank".into()
+            } else {
+                "octonion".into()
+            }
+        }
         11 => settings.tied = !settings.tied,
         12 => settings.checkpoint = !settings.checkpoint,
         13 => settings.moe = !settings.moe,
@@ -2182,7 +2194,10 @@ fn launch(
         }
         forward_kernel = string("octonion_forward_kernel")?;
         dw_kernel = string("octonion_dw_kernel")?;
-        let saved_matrix_kernel = config.get("matrix_kernel").and_then(|v| v.as_str()).unwrap_or("octonion");
+        let saved_matrix_kernel = config
+            .get("matrix_kernel")
+            .and_then(|v| v.as_str())
+            .unwrap_or("octonion");
         if settings.matrix_kernel != saved_matrix_kernel {
             return Err(format!(
                 "checkpoint uses Matrix kernel '{saved_matrix_kernel}'; select the same Matrix kernel before resuming"
