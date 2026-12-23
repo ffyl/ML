@@ -336,7 +336,7 @@ fn setting_rows(s: &Settings) -> Vec<(&'static str, String)> {
             },
         ),
         ("Random seed", s.seed.to_string()),
-        ("Forward kernel", s.kernel.clone()),
+        ("Forward kernel / precision", s.kernel.clone()),
         ("Tied embeddings", if s.tied { "ON" } else { "OFF" }.into()),
         (
             "Activation checkpointing",
