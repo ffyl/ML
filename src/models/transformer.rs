@@ -562,77 +562,140 @@ impl OctonionExpert {
     }
 }
 
-/// Loads both the original dense checkpoint record and the current MoE-aware record.
-/// Version 1 mirrors the pre-MoE module layout exactly, then copies shared weights into
-/// the current model structure. This keeps old dense checkpoints resumable/inferable.
+/// Loads legacy Octonion checkpoints and the current matrix-kernel-aware record.
 pub fn load_transformer_checkpoint(
     path: impl AsRef<std::path::Path>,
     config: OctonionTransformerConfig,
     device: &Device,
     model_record_version: u32,
 ) -> Result<OctonionTransformer, Box<dyn std::error::Error + Send + Sync>> {
-    if model_record_version == 2 {
-        return Ok(OctonionTransformer::new(config, device)?
-            .try_load_file(path)?
-            .valid());
+    load_transformer_checkpoint_with_matrix_kernel(
+        path, config, device, model_record_version, MatrixKernel::Octonion, 64,
+    )
+}
+
+pub fn load_transformer_checkpoint_with_matrix_kernel(
+    path: impl AsRef<std::path::Path>,
+    config: OctonionTransformerConfig,
+    device: &Device,
+    model_record_version: u32,
+    matrix_kernel: MatrixKernel,
+    lowrank_rank: usize,
+) -> Result<OctonionTransformer, Box<dyn std::error::Error + Send + Sync>> {
+    if model_record_version == 3 {
+        return Ok(OctonionTransformer::new_with_matrix_kernel(
+            config, device, matrix_kernel, lowrank_rank,
+        )?.try_load_file(path)?.valid());
     }
-    if model_record_version != 1 {
-        return Err(
-            format!("unsupported model checkpoint record version {model_record_version}").into(),
-        );
+    if matrix_kernel != MatrixKernel::Octonion {
+        return Err("legacy Octonion checkpoints cannot be resumed with the LowRank matrix kernel; start a new run".into());
     }
-    if config.moe_enabled {
+    if model_record_version != 1 && model_record_version != 2 {
+        return Err(format!("unsupported model checkpoint record version {model_record_version}").into());
+    }
+    if model_record_version == 1 && config.moe_enabled {
         return Err("legacy checkpoint records cannot contain MoE experts".into());
     }
 
-    let fresh = OctonionTransformer::new(config.clone(), device)?;
-    let legacy = LegacyOctonionTransformer {
-        token_embedding: fresh.token_embedding,
-        position_embedding: fresh.position_embedding,
-        blocks: fresh
-            .blocks
-            .into_iter()
-            .map(|block| LegacyOctonionTransformerBlock {
+    let fresh = OctonionTransformer::new_with_matrix_kernel(
+        config.clone(), device, MatrixKernel::Octonion, lowrank_rank,
+    )?;
+    let legacy = if model_record_version == 1 {
+        let legacy = LegacyOctonionTransformer {
+            token_embedding: fresh.token_embedding,
+            position_embedding: fresh.position_embedding,
+            blocks: fresh.blocks.into_iter().map(|block| LegacyOctonionTransformerBlock {
                 attention_norm: block.attention_norm,
-                qkv_projection: block.qkv_projection,
-                attention_output: block.attention_output,
+                qkv_projection: block.qkv_projection.octonion.expect("Octonion model has Octonion QKV"),
+                attention_output: block.attention_output.octonion.expect("Octonion model has Octonion attention output"),
                 ffn_norm: block.ffn_norm,
-                ffn_expand: block.ffn_expand,
-                ffn_contract: block.ffn_contract,
+                ffn_expand: block.ffn_expand.octonion.expect("Octonion model has Octonion FFN expand"),
+                ffn_contract: block.ffn_contract.octonion.expect("Octonion model has Octonion FFN contract"),
                 activation: block.activation,
-            })
-            .collect(),
-        final_norm: fresh.final_norm,
-        lm_head: fresh.lm_head,
-    }
-    .try_load_file(path)?
-    .valid();
+            }).collect(),
+            final_norm: fresh.final_norm,
+            lm_head: fresh.lm_head,
+        }.try_load_file(path)?.valid();
+        LegacyLoaded::V1(legacy)
+    } else {
+        let legacy = LegacyV2OctonionTransformer {
+            token_embedding: fresh.token_embedding,
+            position_embedding: fresh.position_embedding,
+            blocks: fresh.blocks.into_iter().map(|block| LegacyV2OctonionTransformerBlock {
+                attention_norm: block.attention_norm,
+                qkv_projection: block.qkv_projection.octonion.expect("Octonion model has Octonion QKV"),
+                attention_output: block.attention_output.octonion.expect("Octonion model has Octonion attention output"),
+                ffn_norm: block.ffn_norm,
+                ffn_expand: block.ffn_expand.octonion.expect("Octonion model has Octonion FFN expand"),
+                ffn_contract: block.ffn_contract.octonion.expect("Octonion model has Octonion FFN contract"),
+                activation: block.activation,
+                moe_router: block.moe_router,
+                moe_extra_experts: block.moe_extra_experts.into_iter().map(|expert| LegacyV2OctonionExpert {
+                    expand: expert.expand.octonion.expect("Octonion expert has Octonion expand"),
+                    contract: expert.contract.octonion.expect("Octonion expert has Octonion contract"),
+                    activation: expert.activation,
+                }).collect(),
+            }).collect(),
+            final_norm: fresh.final_norm,
+            lm_head: fresh.lm_head,
+        }.try_load_file(path)?.valid();
+        LegacyLoaded::V2(legacy)
+    };
 
-    let mut upgraded = OctonionTransformer::new(config, device)?;
-    upgraded.token_embedding = legacy.token_embedding;
-    upgraded.position_embedding = legacy.position_embedding;
-    upgraded.final_norm = legacy.final_norm;
-    upgraded.lm_head = legacy.lm_head;
-    upgraded.blocks = legacy
-        .blocks
-        .into_iter()
-        .zip(upgraded.blocks)
-        .map(|(old, current)| OctonionTransformerBlock {
-            attention_norm: old.attention_norm,
-            qkv_projection: old.qkv_projection,
-            attention_output: old.attention_output,
-            ffn_norm: old.ffn_norm,
-            ffn_expand: old.ffn_expand,
-            ffn_contract: old.ffn_contract,
-            activation: old.activation,
-            d_model: current.d_model,
-            n_heads: current.n_heads,
-            head_dim: current.head_dim,
-            moe_router: current.moe_router,
-            moe_extra_experts: current.moe_extra_experts,
-        })
-        .collect();
+    let mut upgraded = OctonionTransformer::new_with_matrix_kernel(
+        config.clone(), device, MatrixKernel::Octonion, lowrank_rank,
+    )?;
+    match legacy {
+        LegacyLoaded::V1(old) => {
+            upgraded.token_embedding = old.token_embedding;
+            upgraded.position_embedding = old.position_embedding;
+            upgraded.final_norm = old.final_norm;
+            upgraded.lm_head = old.lm_head;
+            upgraded.blocks = old.blocks.into_iter().zip(upgraded.blocks).map(|(old, current)| {
+                OctonionTransformerBlock {
+                    attention_norm: old.attention_norm,
+                    qkv_projection: MatrixLinearModule::from_octonion(old.qkv_projection, config.d_model, config.d_model * 3),
+                    attention_output: MatrixLinearModule::from_octonion(old.attention_output, config.d_model, config.d_model),
+                    ffn_norm: old.ffn_norm,
+                    ffn_expand: MatrixLinearModule::from_octonion(old.ffn_expand, config.d_model, config.d_ff),
+                    ffn_contract: MatrixLinearModule::from_octonion(old.ffn_contract, config.d_ff, config.d_model),
+                    activation: old.activation,
+                    d_model: current.d_model, n_heads: current.n_heads, head_dim: current.head_dim,
+                    moe_router: current.moe_router, moe_extra_experts: current.moe_extra_experts,
+                }
+            }).collect();
+        }
+        LegacyLoaded::V2(old) => {
+            upgraded.token_embedding = old.token_embedding;
+            upgraded.position_embedding = old.position_embedding;
+            upgraded.final_norm = old.final_norm;
+            upgraded.lm_head = old.lm_head;
+            upgraded.blocks = old.blocks.into_iter().zip(upgraded.blocks).map(|(old, current)| {
+                OctonionTransformerBlock {
+                    attention_norm: old.attention_norm,
+                    qkv_projection: MatrixLinearModule::from_octonion(old.qkv_projection, config.d_model, config.d_model * 3),
+                    attention_output: MatrixLinearModule::from_octonion(old.attention_output, config.d_model, config.d_model),
+                    ffn_norm: old.ffn_norm,
+                    ffn_expand: MatrixLinearModule::from_octonion(old.ffn_expand, config.d_model, config.d_ff),
+                    ffn_contract: MatrixLinearModule::from_octonion(old.ffn_contract, config.d_ff, config.d_model),
+                    activation: old.activation,
+                    d_model: current.d_model, n_heads: current.n_heads, head_dim: current.head_dim,
+                    moe_router: old.moe_router,
+                    moe_extra_experts: old.moe_extra_experts.into_iter().map(|expert| OctonionExpert {
+                        expand: MatrixLinearModule::from_octonion(expert.expand, config.d_model, config.d_ff),
+                        contract: MatrixLinearModule::from_octonion(expert.contract, config.d_ff, config.d_model),
+                        activation: expert.activation,
+                    }).collect(),
+                }
+            }).collect();
+        }
+    }
     Ok(upgraded.valid())
+}
+
+enum LegacyLoaded {
+    V1(LegacyOctonionTransformer),
+    V2(LegacyV2OctonionTransformer),
 }
 
 #[derive(Module, Debug)]
@@ -643,7 +706,6 @@ struct LegacyOctonionTransformer {
     final_norm: RmsNorm,
     lm_head: Option<Linear>,
 }
-
 #[derive(Module, Debug)]
 struct LegacyOctonionTransformerBlock {
     attention_norm: RmsNorm,
@@ -652,6 +714,38 @@ struct LegacyOctonionTransformerBlock {
     ffn_norm: RmsNorm,
     ffn_expand: OctonionLinearModule,
     ffn_contract: OctonionLinearModule,
+    activation: Gelu,
+}
+#[derive(Module, Debug)]
+struct LegacyV2OctonionTransformer {
+    token_embedding: Embedding,
+    position_embedding: Embedding,
+    blocks: Vec<LegacyV2OctonionTransformerBlock>,
+    final_norm: RmsNorm,
+    lm_head: Option<Linear>,
+}
+#[derive(Module, Debug)]
+struct LegacyV2OctonionTransformerBlock {
+    attention_norm: RmsNorm,
+    qkv_projection: OctonionLinearModule,
+    attention_output: OctonionLinearModule,
+    ffn_norm: RmsNorm,
+    ffn_expand: OctonionLinearModule,
+    ffn_contract: OctonionLinearModule,
+    activation: Gelu,
+    #[module(skip)]
+    d_model: usize,
+    #[module(skip)]
+    n_heads: usize,
+    #[module(skip)]
+    head_dim: usize,
+    moe_router: Option<Linear>,
+    moe_extra_experts: Vec<LegacyV2OctonionExpert>,
+}
+#[derive(Module, Debug)]
+struct LegacyV2OctonionExpert {
+    expand: OctonionLinearModule,
+    contract: OctonionLinearModule,
     activation: Gelu,
 }
 
