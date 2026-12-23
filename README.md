@@ -19,6 +19,10 @@ Stage 8B configuration the model has one layer, `d_model=128`, four attention he
 Octonion layers. See [ARCHITECTURE.md](./ARCHITECTURE.md) for layouts and equations.
 
 An Octonion layer stores one 8-component weight for each pair of input/output groups.
+For a compact mathematical label, the equivalent matrix is written as
+$W = [w_{ij}]$. Here $W$ denotes the dense-equivalent operator; the trainable
+Octonion weights are stored as the structured tensor `[8, out_groups, in_groups]`.
+
 For standard dense multiplication:
 
 ```text
