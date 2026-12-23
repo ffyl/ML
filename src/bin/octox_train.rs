@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     error::Error,
     fs::{self, OpenOptions},
     io::{BufWriter, IsTerminal, Write},
