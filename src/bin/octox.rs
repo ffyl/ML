@@ -306,7 +306,9 @@ fn toggle(settings: &mut Settings, selected: usize) {
         9 => {
             settings.kernel = match settings.kernel.as_str() {
                 "dense_fp16_cublas" => "dense_fp16".into(),
-                "dense_fp16" => "baseline".into(),
+                "dense_fp16" => "dense_bf16_cublas".into(),
+                "dense_bf16_cublas" => "dense_bf16".into(),
+                "dense_bf16" => "baseline".into(),
                 _ => "dense_fp16_cublas".into(),
             }
         }
@@ -1973,7 +1975,10 @@ fn launch(
     if resume_from.is_none() && (!settings.lr.is_finite() || settings.lr <= 0.0) {
         return Err("learning rate must be positive".into());
     }
-    if resume_from.is_none() && settings.kernel == "dense_fp16_cublas" && !cfg!(feature = "cublas-gemm") {
+    if resume_from.is_none()
+        && (settings.kernel == "dense_fp16_cublas" || settings.kernel == "dense_bf16_cublas")
+        && !cfg!(feature = "cublas-gemm")
+    {
         return Err("binary lacks cublas-gemm feature".into());
     }
     if resume_from.is_none() && settings.moe
@@ -2054,7 +2059,13 @@ fn launch(
         ]);
     }
     let mut forward_kernel = settings.kernel.clone();
-    let mut dw_kernel = "dense_fp16".to_string();
+    let mut dw_kernel = if settings.kernel.contains("bf16") {
+        "dense_bf16".to_string()
+    } else if settings.kernel.contains("fp16") {
+        "dense_fp16".to_string()
+    } else {
+        "baseline".to_string()
+    };
     if let Some(config) = resume_config.as_ref() {
         let string = |key: &str| config.get(key).and_then(|v| v.as_str())
             .map(str::to_owned).ok_or_else(|| format!("checkpoint run.json is missing {key}"));
