@@ -136,13 +136,9 @@ fn main() {
         TensorData::new(target_values, [rows, OUT_FEATURES]),
         &device,
     );
-    let cuda_device = input
-        .clone()
-        .try_into_primitive::<Cuda>()
-        .expect("CUDA input primitive")
-        .client
-        .device()
-        .clone();
+    // Autodiff<Cuda> uses the same CUDA device type as the underlying backend.
+    // Converting an autodiff tensor into a plain Cuda primitive is invalid.
+    let cuda_device = device.clone();
 
     device.seed(0x0c70_2026);
     let octonion = OctonionModel {
