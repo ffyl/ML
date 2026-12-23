@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use burn::backend::{Backend, BackendTypes, cuda::Cuda};
 use burn::optim::{AdamConfig, GradientsParams};
 use burn::prelude::*;
+use burn::tensor::DType;
 use octox::layers::lowrank_module::LowRankLinearModule;
 use octox::layers::octonion_module::OctonionLinearModule;
 
@@ -139,6 +140,18 @@ where
     (stats_a, stats_b)
 }
 
+/// LowRank uses BF16 operands for both GEMMs while retaining FP32 master parameters
+/// and FP32 output/loss, matching the Octonion BF16 kernel's accumulation boundary.
+fn lowrank_bf16_forward(layer: &LowRankLinearModule, input: Tensor<2>) -> Tensor<2> {
+    let input_bf16 = input.cast(DType::BF16);
+    let a_bf16 = layer.a.val().cast(DType::BF16);
+    let b_bf16 = layer.b.val().cast(DType::BF16);
+    input_bf16
+        .matmul(a_bf16.transpose())
+        .matmul(b_bf16.transpose())
+        .cast(DType::F32)
+}
+
 fn make_octonion_step<'a>(
     input: &'a Tensor<2>,
     target: &'a Tensor<2>,
@@ -167,7 +180,7 @@ fn make_lowrank_step<'a>(
     let mut optimizer = AdamConfig::new().init();
     move || {
         let current = model.take().expect("LowRank model");
-        let output = current.layer.forward(input.clone()).expect("LowRank forward");
+        let output = lowrank_bf16_forward(&current.layer, input.clone());
         let loss = (output - target.clone())
             .square()
             .sum()
@@ -178,6 +191,10 @@ fn make_lowrank_step<'a>(
 }
 
 fn main() {
+    // Force the Octonion path to use BF16 GEMM operands (FP32 accumulation/output).
+    // Set this before the kernel selector is initialized for the first time.
+    unsafe { std::env::set_var("OCTOX_OCTONION_FORWARD_KERNEL", "dense_bf16"); }
+
     let device = Device::cuda(0).autodiff();
     let rows = BATCH * SEQ_LEN;
     let input_values = seeded_values(0x5eed_2026, rows * IN_FEATURES, 0.5);
@@ -215,7 +232,7 @@ fn main() {
     let octonion_params = 8 * (OUT_FEATURES / 8) * (IN_FEATURES / 8);
     let lowrank_params = lowrank.layer.parameter_count();
     println!(
-        "OctoX paired layer benchmark | FP32 | batch={BATCH} seq={SEQ_LEN} rows={rows} {IN_FEATURES}->{OUT_FEATURES} | warmup={WARMUP} samples={SAMPLES}"
+        "OctoX paired layer benchmark | BF16 compute / FP32 master params + accumulation | batch={BATCH} seq={SEQ_LEN} rows={rows} {IN_FEATURES}->{OUT_FEATURES} | warmup={WARMUP} samples={SAMPLES}"
     );
     println!(
         "Parameters: Octonion={octonion_params}, LowRank(r={LOWRANK_RANK})={lowrank_params} ({:+.2}%)",
@@ -228,7 +245,7 @@ fn main() {
         "LowRank",
         "forward",
         || drop(black_box(octonion.layer.forward(input.clone()).expect("Octonion forward"))),
-        || drop(black_box(lowrank.layer.forward(input.clone()).expect("LowRank forward"))),
+        || drop(black_box(lowrank_bf16_forward(&lowrank.layer, input.clone()))),
         &cuda_device,
     );
 
@@ -249,6 +266,6 @@ fn main() {
         low_train.median.as_secs_f64() / oct_train.median.as_secs_f64(),
     );
     println!(
-        "Training includes forward, MSE, autodiff backward, gradient collection and Adam update. CUDA sync brackets each sample; data setup is excluded. Run on an otherwise idle GPU."
+        "BF16 GEMM operands are used by both implementations; parameters, accumulation/output, MSE loss and Adam state remain FP32. Training includes forward, MSE, autodiff backward, gradient collection and Adam update. CUDA sync brackets each sample; data setup is excluded. Run on an otherwise idle GPU."
     );
 }
