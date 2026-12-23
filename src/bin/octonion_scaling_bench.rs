@@ -460,7 +460,6 @@ fn benchmark_case(case: Case, device: &Device, selected_only: bool) {
     );
     let target =
         octonion_forward_cuda(input.clone(), teacher).expect("deterministic teacher forward");
-    #[cfg(feature = "fusion")]
     let cuda_device = input
         .clone()
         .try_into_primitive::<Cuda>()
@@ -468,12 +467,6 @@ fn benchmark_case(case: Case, device: &Device, selected_only: bool) {
         .client
         .device()
         .clone();
-    #[cfg(not(feature = "fusion"))]
-    let cuda_device = input
-        .clone()
-        .try_into_primitive::<Cuda>()
-        .expect("CUDA input primitive")
-        .device;
 
     let mut baseline =
         || octonion_forward_cuda(input.clone(), weights.clone()).expect("baseline forward");
