@@ -48,7 +48,8 @@ fn lowrank_linear_forward_and_factor_gradients_are_valid() {
     let target = Tensor::<2>::zeros([4, 24], &device);
     let loss = (layer.forward(input).expect("LowRank forward") - target)
         .square()
-        .mean();
+        .sum()
+        .mul_scalar(1.0 / (4 * 24) as f32);
     let gradients = loss.backward();
     let a_gradient = layer.a.val().grad(&gradients).expect("A gradient");
     let b_gradient = layer.b.val().grad(&gradients).expect("B gradient");
