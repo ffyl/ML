@@ -173,6 +173,23 @@ mod moe_cli_tests {
     }
 
     #[test]
+    fn parses_lowrank_matrix_kernel() {
+        let options = parse_options_from([
+            "--updates", "1", "--matrix-kernel", "lowrank",
+        ].into_iter().map(str::to_owned)).unwrap();
+        assert_eq!(options.matrix_kernel, "lowrank");
+        assert_eq!(options.lowrank_rank, 64);
+    }
+
+    #[test]
+    fn rejects_unknown_matrix_kernel() {
+        let result = parse_options_from([
+            "--updates", "1", "--matrix-kernel", "dense",
+        ].into_iter().map(str::to_owned));
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn rejects_invalid_moe_expert_count() {
         let result = parse_options_from([
             "--updates", "1", "--moe", "--moe-experts", "1",
