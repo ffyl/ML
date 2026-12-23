@@ -353,15 +353,18 @@ fn octonion_forward_cuda_dense_bf16_cublas_cached(
         let strides = tensor.meta.strides();
         shape[0] == rows && shape[1] == cols && strides[0] == cols && strides[1] == 1
     };
+    let input_contiguous = is_contiguous(&input_cuda, batch, in_features);
+    let dense_contiguous = is_contiguous(&dense_cuda, out_features, in_features);
+    let output_contiguous = is_contiguous(&output_cuda, batch, out_features);
     if input_cuda.dtype != DType::BF16
         || dense_cuda.dtype != DType::BF16
         || output_cuda.dtype != DType::F32
-        || !is_contiguous(&input_cuda, batch, in_features)
-        || !is_contiguous(&dense_cuda, out_features, in_features)
-        || !is_contiguous(&output_cuda, batch, out_features)
+        || !input_contiguous
+        || !dense_contiguous
+        || !output_contiguous
     {
         return Err(OctonionKernelError::UnsupportedLayout(
-            "cuBLAS GEMM requires contiguous row-major BF16 inputs and FP32 output",
+            "BF16 cuBLAS layout mismatch: inspect input/dense/output dtype, shape and strides",
         ));
     }
 
