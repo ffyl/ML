@@ -1074,7 +1074,7 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
 
         // The dense contraction kernel consumes an FP16 dense gradient.
         // Keep the GEMM output FP16 while accumulating products in FP32.
-        let output = Tensor::<2>::empty([out_features, in_features], &device).cast(DType::F16);
+        let output = Tensor::<2>::empty([out_features, in_features], (&device, DType::F16));
         let input_cuda = materialize_cuda_2d(input_f16)?;
         let grad_cuda = materialize_cuda_2d(grad.cast(DType::F16))?;
         let output_cuda = materialize_cuda_2d(output.clone())?;
