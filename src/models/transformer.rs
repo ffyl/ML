@@ -411,12 +411,6 @@ impl OctonionTransformerBlock {
                 OctonionTransformerError::InvalidInput("could not read MoE routing decisions")
             })?
             .try_to_vec::<i32>()
-        let route_values = routes
-            .try_into_data()
-            .map_err(|_| {
-                OctonionTransformerError::InvalidInput("could not read MoE routing decisions")
-            })?
-            .try_to_vec::<i32>()
             .map_err(|_| {
                 OctonionTransformerError::InvalidInput("could not decode MoE routing decisions")
             })?;
