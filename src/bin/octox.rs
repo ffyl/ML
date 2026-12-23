@@ -135,7 +135,7 @@ fn tui()->Result<(),String>{
             "8"=>s.val_batches=edit("Validation batches (0=full)",s.val_batches),
             "9"=>s.seed=edit("Random seed",s.seed),
             "t"=>s.tied=!s.tied,"c"=>s.checkpoint=!s.checkpoint,
-            "k"=>{println!("1) dense_fp16_cublas  2) dense_fp16  3) baseline");let mut x=String::new();let _=io::stdin().read_line(&mut x);s.kernel=match x.trim(){"1"=>"dense_fp16_cublas","2"=>"dense_fp16","3"=>"baseline",_=>&s.kernel}.into();},
+            "k"=>{println!("1) dense_fp16_cublas  2) dense_fp16  3) baseline");let mut x=String::new();let _=io::stdin().read_line(&mut x);s.kernel=match x.trim(){"1"=>"dense_fp16_cublas","2"=>"dense_fp16","3"=>"baseline",_=>s.kernel.as_str()}.into();},
             "s"=>{clear();match launch(&s){Ok(())=>println!("\nTraining completed."),Err(e)=>println!("\n\x1b[1;31mTraining error: {e}\x1b[0m")};pause();},
             "q"=>return Ok(()),_=>{}
         }
