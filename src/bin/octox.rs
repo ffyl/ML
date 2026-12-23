@@ -44,6 +44,7 @@ struct Settings {
     tied: bool,
     checkpoint: bool,
     kernel: String,
+    matrix_kernel: String,
     moe: bool,
     moe_experts: usize,
     moe_start_layer: usize,
@@ -63,6 +64,7 @@ impl Default for Settings {
             tied: true,
             checkpoint: true,
             kernel: "dense_fp16_cublas".into(),
+            matrix_kernel: "octonion".into(),
             moe: false,
             moe_experts: 4,
             moe_start_layer: 2,
@@ -108,6 +110,8 @@ fn data_info(path: &str) -> Result<DataInfo, String> {
     }
     Ok(d)
 }
+fn settings_lowrank_parameter_count(input: u64, output: u64) -> u64 { 64 * (input + output) }
+
 fn model_parameter_count(data: &DataInfo, tied_embeddings: bool, settings: &Settings) -> u64 {
     let d_model = trainer::D_MODEL as u64;
     let d_ff = trainer::D_FF as u64;
@@ -115,12 +119,18 @@ fn model_parameter_count(data: &DataInfo, tied_embeddings: bool, settings: &Sett
     let vocab = data.vocab;
     let sequence = data.seq;
 
-    // OctonionLinear stores [8, out_features / 8, in_features / 8].
-    let octonion_linear = |input: u64, output: u64| 8 * (output / 8) * (input / 8);
-    let qkv = octonion_linear(d_model, 3 * d_model);
-    let attention_output = octonion_linear(d_model, d_model);
-    let ffn_expand = octonion_linear(d_model, d_ff);
-    let ffn_contract = octonion_linear(d_ff, d_model);
+    // Matrix-kernel parameter counts reflect the implementation selected for every projection.
+    let matrix_linear = |input: u64, output: u64| {
+        if settings.matrix_kernel == "lowrank" {
+            settings_lowrank_parameter_count(input, output)
+        } else {
+            8 * (output / 8) * (input / 8)
+        }
+    };
+    let qkv = matrix_linear(d_model, 3 * d_model);
+    let attention_output = matrix_linear(d_model, d_model);
+    let ffn_expand = matrix_linear(d_model, d_ff);
+    let ffn_contract = matrix_linear(d_ff, d_model);
     let block_norms = 2 * d_model;
     let block_parameters = qkv + attention_output + ffn_expand + ffn_contract + block_norms;
 
@@ -202,6 +212,7 @@ fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> 
                     .get("gradient_checkpointing")
                     .and_then(|v| v.as_bool())
                     == Some(settings.checkpoint)
+                && config.get("matrix_kernel").and_then(|v| v.as_str()).unwrap_or("octonion") == settings.matrix_kernel.as_str()
                 && config
                     .get("octonion_forward_kernel")
                     .and_then(|v| v.as_str())
@@ -312,9 +323,10 @@ fn toggle(settings: &mut Settings, selected: usize) {
                 _ => "dense_fp16_cublas".into(),
             }
         }
-        10 => settings.tied = !settings.tied,
-        11 => settings.checkpoint = !settings.checkpoint,
-        12 => settings.moe = !settings.moe,
+        10 => settings.matrix_kernel = if settings.matrix_kernel == "octonion" { "lowrank".into() } else { "octonion".into() },
+        11 => settings.tied = !settings.tied,
+        12 => settings.checkpoint = !settings.checkpoint,
+        13 => settings.moe = !settings.moe,
         _ => {}
     }
 }
@@ -337,6 +349,7 @@ fn setting_rows(s: &Settings) -> Vec<(&'static str, String)> {
         ),
         ("Random seed", s.seed.to_string()),
         ("Forward kernel / precision", s.kernel.clone()),
+        ("Matrix kernel", s.matrix_kernel.clone()),
         ("Tied embeddings", if s.tied { "ON" } else { "OFF" }.into()),
         (
             "Activation checkpointing",
@@ -356,7 +369,7 @@ fn edit_setting(
     let Some((label, current)) = rows.get(index) else {
         return Ok(());
     };
-    if index >= 9 && index != 13 && index != 14 {
+    if index >= 9 && index != 14 && index != 15 {
         toggle(settings, index);
         return Ok(());
     }
@@ -2051,6 +2064,8 @@ fn launch(
         settings.val_batches.to_string(),
         "--seed".into(),
         settings.seed.to_string(),
+        "--matrix-kernel".into(),
+        settings.matrix_kernel.clone(),
     ];
     if resume_config.is_none() && settings.tied {
         args.push("--tie-weights".into());
@@ -2163,6 +2178,8 @@ fn launch(
         }
         forward_kernel = string("octonion_forward_kernel")?;
         dw_kernel = string("octonion_dw_kernel")?;
+        let saved_matrix_kernel = config.get("matrix_kernel").and_then(|v| v.as_str()).unwrap_or("octonion");
+        args.extend(["--matrix-kernel".into(), saved_matrix_kernel.to_owned()]);
     }
     let start_wall = std::time::SystemTime::now();
     let mut child = Command::new("setsid")
