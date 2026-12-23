@@ -216,7 +216,7 @@ fn draw(s:&Settings,selected:usize,message:&str){
             estimate_lines = vec!["Training estimate unavailable".into(), "Check manifest.json".into()];
         }
     }
-    if width >= 88 {
+    if width >= 70 {
         let gap = 2;
         let panel_width = (width - gap) / 2;
         let left = panel("DATASET OVERVIEW", &dataset_lines, panel_width);
@@ -249,11 +249,7 @@ fn draw(s:&Settings,selected:usize,message:&str){
                 let marker = if selected == idx { "›" } else { " " };
                 format!("{marker} {:<23} {}", names[idx], truncate(&values[idx], col_width.saturating_sub(27)))
             };
-            let make_right = |idx: usize| {
-                let marker = if selected == idx { "›" } else { " " };
-                format!("{marker} {:<23} {}", names[idx], truncate(&values[idx], col_width.saturating_sub(27)))
-            };
-            config_lines.push(format!("{}   {}", fit(&make(i), col_width), make_right(i + 6)));
+            config_lines.push(format!("{}   {}", fit(&make(i), col_width), make(i + 6)));
         }
     } else {
         for i in 0..names.len() {
@@ -261,7 +257,14 @@ fn draw(s:&Settings,selected:usize,message:&str){
             config_lines.push(format!("{marker} {:<23} {}", names[i], values[i]));
         }
     }
-    out.extend(panel("TRAINING CONFIGURATION", &config_lines, width));
+    let visible = if width >= 100 { 6 } else { rows.saturating_sub(out.len() + 8).clamp(3, 12) };
+    let visible = visible.min(config_lines.len());
+    let start = if selected >= visible { (selected + 1 - visible).min(config_lines.len() - visible) } else { 0 };
+    let end = (start + visible).min(config_lines.len());
+    let mut shown = config_lines[start..end].to_vec();
+    if start > 0 { shown.insert(0, format!("… {} earlier settings …", start)); }
+    if end < config_lines.len() { shown.push(format!("… {} more settings …", config_lines.len() - end)); }
+    out.extend(panel("TRAINING CONFIGURATION", &shown, width));
     out.push(String::new());
     out.push(truncate(message, width));
     out.push("↑/↓ Navigate   Enter Edit   Space Toggle   ←/→ Kernel   S Start   Q Quit".into());
