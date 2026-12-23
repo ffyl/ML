@@ -181,7 +181,10 @@ fn octonion_forward_cuda_dense_fp16_cublas_cached(
 
     let dense = octonion_dense_expand_cuda(weights)
         .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
-    let device = input.device();
+    // cuBLAS writes this output through a raw CubeCL buffer. The enclosing
+    // Octonion autodiff op records the graph, so allocate the temporary on the
+    // concrete non-autodiff device and wrap the result only at the op boundary.
+    let device = input.device().without_autodiff();
     let input_f16 = input.cast(DType::F16);
     let output = Tensor::<2>::empty([batch, out_features], &device);
 
@@ -264,7 +267,32 @@ pub fn octonion_forward_cuda_autodiff(
     input: Tensor<2>,
     weights: Tensor<3>,
 ) -> Result<Tensor<2>, OctonionKernelError> {
-    crate::layers::octonion_extension::octonion_forward_fusion(input, weights)
+    let input_strategy = input.gradient_checkpointing_strategy();
+    let weights_strategy = weights.gradient_checkpointing_strategy();
+    let strategy = match (input_strategy, weights_strategy) {
+        (Some(input), Some(weights)) if input != weights => {
+            return Err(OctonionKernelError::AutodiffStrategyMismatch);
+        }
+        (Some(strategy), _) | (_, Some(strategy)) => strategy,
+        (None, None) => GradientCheckpointingStrategy::Disabled,
+    };
+
+    match strategy {
+        GradientCheckpointingStrategy::Disabled => {
+            octonion_forward_cuda_autodiff_impl::<NoCheckpointing>(
+                input,
+                weights,
+                GradientCheckpointingStrategy::Disabled,
+            )
+        }
+        GradientCheckpointingStrategy::Balanced => {
+            octonion_forward_cuda_autodiff_impl::<BalancedCheckpointing>(
+                input,
+                weights,
+                GradientCheckpointingStrategy::Balanced,
+            )
+        }
+    }
 }
 
 fn octonion_forward_cuda_autodiff_impl<C>(
@@ -301,13 +329,22 @@ where
     let input_guard = input.node();
     let weights_guard = weights.node();
 
-    let input_primitive = Tensor::<2>::from_primitive::<Cuda>(input.primitive().clone());
-    let weights_primitive = Tensor::<3>::from_primitive::<Cuda>(weights.primitive().clone());
+    // The inner Fusion tensors inherit the device's default (Disabled) autodiff
+    // context when rebuilt from Autodiff primitives. Restore the exact context before
+    // running Fusion ops: newly allocated intermediates (cast/expand/GEMM output) inherit
+    // their input device context and must match the outer Autodiff<Cuda, C> graph.
+    let input_primitive = Tensor::<2>::from_primitive::<Cuda>(input.primitive().clone())
+        .autodiff()
+        .with_gradient_checkpointing_strategy(strategy);
+    let weights_primitive = Tensor::<3>::from_primitive::<Cuda>(weights.primitive().clone())
+        .autodiff()
+        .with_gradient_checkpointing_strategy(strategy);
     let (output, dense_weights, input_f16) =
         octonion_forward_selected_with_cache(input_primitive, weights_primitive)?;
     let dense_weights = dense_weights
         .map(|tensor| {
             tensor
+                .without_autodiff()
                 .try_into_primitive::<Cuda>()
                 .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))
         })
@@ -315,11 +352,13 @@ where
     let input_f16 = input_f16
         .map(|tensor| {
             tensor
+                .without_autodiff()
                 .try_into_primitive::<Cuda>()
                 .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))
         })
         .transpose()?;
     let output = output
+        .without_autodiff()
         .try_into_primitive::<Cuda>()
         .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
 
@@ -349,6 +388,7 @@ where
                     weights_id,
                     dense_weights,
                     input_f16,
+                    strategy,
                 },
                 output,
             )
@@ -368,6 +408,7 @@ struct OctonionBackwardState {
     weights_id: Option<NodeId>,
     dense_weights: Option<<Cuda as BackendTypes>::FloatTensorPrimitive>,
     input_f16: Option<<Cuda as BackendTypes>::FloatTensorPrimitive>,
+    strategy: GradientCheckpointingStrategy,
 }
 
 impl Backward<Cuda, 2> for OctonionBackward {
@@ -387,44 +428,65 @@ impl Backward<Cuda, 2> for OctonionBackward {
         });
         let dense_weights = ops.state.dense_weights;
         let input_f16 = ops.state.input_f16;
+        let strategy = ops.state.strategy;
 
         binary::<Cuda, _, _>(
             ops.parents,
             ops.node,
             grads,
             move |grad| {
-                let grad = Tensor::<2>::from_primitive::<Cuda>(grad);
+                let grad = Tensor::<2>::from_primitive::<Cuda>(grad)
+                    .autodiff()
+                    .with_gradient_checkpointing_strategy(strategy);
                 let result = if let Some(dense_weights) = dense_weights {
                     octonion_backward_dx_dense_fp16_cuda(
                         grad,
-                        Tensor::<2>::from_primitive::<Cuda>(dense_weights),
+                        Tensor::<2>::from_primitive::<Cuda>(dense_weights)
+                            .autodiff()
+                            .with_gradient_checkpointing_strategy(strategy),
                     )
                 } else {
                     let weights = weights.expect("tracked Octonion input requires its weights");
-                    octonion_backward_dx_cuda(grad, Tensor::<3>::from_primitive::<Cuda>(weights))
+                    octonion_backward_dx_cuda(
+                        grad,
+                        Tensor::<3>::from_primitive::<Cuda>(weights)
+                            .autodiff()
+                            .with_gradient_checkpointing_strategy(strategy),
+                    )
                 };
                 result
                     .unwrap_or_else(|error| panic!("Octonion dX CUDA backward failed: {error}"))
+                    .without_autodiff()
                     .try_into_primitive::<Cuda>()
                     .unwrap_or_else(|error| {
                         panic!("cannot extract Octonion dX CUDA primitive: {error:?}")
                     })
             },
             move |grad| {
-                let grad = Tensor::<2>::from_primitive::<Cuda>(grad);
+                let grad = Tensor::<2>::from_primitive::<Cuda>(grad)
+                    .autodiff()
+                    .with_gradient_checkpointing_strategy(strategy);
                 let [_, out_features] = grad.dims();
                 let out_groups = out_features / 8;
                 let result = if let Some(input_f16) = input_f16 {
-                    let input_f16 = Tensor::<2>::from_primitive::<Cuda>(input_f16);
+                    let input_f16 = Tensor::<2>::from_primitive::<Cuda>(input_f16)
+                        .autodiff()
+                        .with_gradient_checkpointing_strategy(strategy);
                     let [_, in_features] = input_f16.dims();
                     let in_groups = in_features / 8;
                     octonion_backward_dw_dense_fp16_cuda(input_f16, grad, out_groups, in_groups)
                 } else {
                     let input = input.expect("tracked Octonion weights require their input");
-                    octonion_backward_dw_cuda(Tensor::<2>::from_primitive::<Cuda>(input), grad)
+                    octonion_backward_dw_cuda(
+                        Tensor::<2>::from_primitive::<Cuda>(input)
+                            .autodiff()
+                            .with_gradient_checkpointing_strategy(strategy),
+                        grad,
+                    )
                 };
                 result
                     .unwrap_or_else(|error| panic!("Octonion dW CUDA backward failed: {error}"))
+                    .without_autodiff()
                     .try_into_primitive::<Cuda>()
                     .unwrap_or_else(|error| {
                         panic!("cannot extract Octonion dW CUDA primitive: {error:?}")
@@ -441,7 +503,7 @@ fn octonion_forward_cuda_impl(
 ) -> Result<Tensor<2>, OctonionKernelError> {
     let [batch, in_features] = input.dims();
     let [components, out_groups, in_groups] = weights.dims();
-    let device = input.device();
+    let device = device_with_autodiff_context(input.device(), input.gradient_checkpointing_strategy());
 
     if components != 8
         || batch == 0
@@ -523,7 +585,7 @@ fn octonion_forward_cuda_tensor_core_impl(
 ) -> Result<Tensor<2>, OctonionKernelError> {
     let [batch, in_features] = input.dims();
     let [components, out_groups, in_groups] = weights.dims();
-    let device = input.device();
+    let device = device_with_autodiff_context(input.device(), input.gradient_checkpointing_strategy());
     if components != 8
         || batch == 0
         || in_groups == 0
@@ -633,7 +695,7 @@ pub fn octonion_backward_dx_cuda(
 ) -> Result<Tensor<2>, OctonionKernelError> {
     let [batch, out_features] = grad.dims();
     let [components, out_groups, in_groups] = weights.dims();
-    let device = grad.device();
+    let device = device_with_autodiff_context(grad.device(), grad.gradient_checkpointing_strategy());
 
     if components != 8
         || batch == 0
@@ -1269,8 +1331,21 @@ fn octonion_forward_tensor_core_kernel(
     }
 }
 
-pub fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
+pub 
+fn device_with_autodiff_context(
+    device: burn::prelude::Device,
+    strategy: Option<GradientCheckpointingStrategy>,
+) -> burn::prelude::Device {
+    match strategy {
+        Some(GradientCheckpointingStrategy::Balanced) => device.autodiff().gradient_checkpointing(),
+        Some(GradientCheckpointingStrategy::Disabled) => device.autodiff(),
+        None => device,
+    }
+}
+
+fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
     let primitive = tensor
+        .without_autodiff()
         .try_into_primitive::<Cuda>()
         .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
     Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
@@ -1278,6 +1353,7 @@ pub fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::Cub
 
 pub fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
     let primitive = tensor
+        .without_autodiff()
         .try_into_primitive::<Cuda>()
         .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
     Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
@@ -1334,6 +1410,7 @@ mod tests {
         let device = Device::cuda(0);
         let output = BurnTensor::<1>::empty([32 * 8 * 2], &device);
         let output = output
+            .without_autodiff()
             .try_into_primitive::<Cuda>()
             .expect("CUDA output primitive");
 

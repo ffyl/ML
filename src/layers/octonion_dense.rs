@@ -38,8 +38,12 @@ pub fn octonion_dense_expand_cuda(weights: Tensor<3>) -> Result<Tensor<2>, Dense
     if weights.dtype() != DType::F32 {
         return Err(DenseExpansionError::UnsupportedDType);
     }
-    let device = weights.device();
-    let weights = materialize_cuda_3d(weights)?;
+    // This expansion is a custom CUDA kernel whose gradient is recorded by the
+    // enclosing Octonion op. Keep its temporary CubeCL buffers on the concrete
+    // non-autodiff device; Fusion cannot resolve an autodiff-decorated handle
+    // directly to a CubeBackend primitive.
+    let device = weights.device().without_autodiff();
+    let weights = materialize_cuda_3d(weights.without_autodiff())?;
     check_tiled("storage-tiled weights are unsupported")?;
 
     let structure = octonion_structure();
@@ -98,8 +102,10 @@ pub fn octonion_dense_contract_dw_f16_cuda(
     if dense_grad.dtype() != DType::F16 {
         return Err(DenseExpansionError::UnsupportedDType);
     }
-    let device = dense_grad.device();
-    let dense_grad = materialize_cuda_2d(dense_grad)?;
+    // The custom backward kernel returns a raw gradient primitive; its
+    // temporary buffers must therefore use the concrete non-autodiff device.
+    let device = dense_grad.device().without_autodiff();
+    let dense_grad = materialize_cuda_2d(dense_grad.without_autodiff())?;
     check_tiled("storage-tiled dense gradient is unsupported")?;
 
     let structure = octonion_structure();
@@ -205,8 +211,10 @@ fn octonion_dense_contract_dw_f16_kernel(
     }
 }
 
+
 fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
     let primitive = tensor
+        .without_autodiff()
         .try_into_primitive::<Cuda>()
         .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
     Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
@@ -214,6 +222,7 @@ fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTen
 
 fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
     let primitive = tensor
+        .without_autodiff()
         .try_into_primitive::<Cuda>()
         .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
     Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
@@ -221,6 +230,7 @@ fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTen
 
 fn materialize_cuda_1d_int(tensor: Tensor<1, Int>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
     let primitive = tensor
+        .without_autodiff()
         .try_into_primitive::<Cuda>()
         .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
     Ok(primitive.client.clone().resolve_tensor_int::<burn_cubecl::CubeBackend>(primitive))
