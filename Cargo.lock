@@ -1635,8 +1635,6 @@ dependencies = [
 [[package]]
 name = "cubecl-cuda"
 version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d55b98f35f8e9fe6ec8a9b870100fb841a995b866ea3ca1a750d05c96fafc06"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1871,8 +1869,6 @@ dependencies = [
 [[package]]
 name = "cubecl-runtime"
 version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc18c95e3b851f50f807c40056e02b70d46773ca478b97ae4e93516d97cf9933"
 dependencies = [
  "buildid",
  "bytemuck",
@@ -4499,6 +4495,7 @@ dependencies = [
  "burn",
  "burn-autodiff",
  "burn-cubecl",
+ "cubecl-cuda",
  "cudarc",
  "half",
  "serde",

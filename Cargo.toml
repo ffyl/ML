@@ -10,6 +10,8 @@ license = "MIT"
 burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff", "cuda", "cubecl", "optim", "fusion"] }
 burn-autodiff = { version = "=0.22.1" }
 burn-cubecl = { version = "=0.22.1" }
+# Only enabled by the experimental same-stream cuBLAS path.
+cubecl-cuda = { version = "=0.11.4", default-features = false, features = ["std"], optional = true }
 cudarc = { version = "=0.19.10", default-features = false, features = ["std", "cublas", "f16", "cuda-version-from-build-system"] }
 half = "=2.7.1"
 serde = { version = "=1.0.230", features = ["derive"] }
@@ -30,8 +32,10 @@ codegen-units = 16
 [features]
 default = ["cuda"]
 cuda = []
-cublas-gemm = []
+cublas-gemm = ["dep:cubecl-cuda", "cubecl-cuda/cublas-gemm"]
 fusion = ["burn/fusion"]
 
 [patch.crates-io]
 cubecl-llvm = { path = "vendor/cubecl-llvm" }
+cubecl-runtime = { path = "vendor/cubecl-runtime" }
+cubecl-cuda = { path = "vendor/cubecl-cuda" }

@@ -1,0 +1,49 @@
+[package]
+name = "cubecl-cuda"
+version = "0.11.4"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "CUDA runtime for CubeCL"
+readme = "README.md"
+repository = "https://github.com/tracel-ai/cubecl/tree/v0.11.4/crates/cubecl-cuda"
+build = "build.rs"
+rust-version = "1.95"
+
+[features]
+default = ["std", "cubecl-server/default", "cubecl-common/default", "cubecl-core/default"]
+cpp = []
+pliron-dump = ["cubecl-cpp/pliron-dump", "cubecl-llvm/pliron-dump"]
+ptx-wmma = []
+persistence = ["cubecl-server/persistence"]
+cublas-gemm = ["cudarc/cublas"]
+std = ["cubecl-server/std", "cubecl-common/std", "cubecl-core/std", "cubecl-cpp/std"]
+tracing = [
+  "dep:tracing",
+  "cubecl-server/tracing",
+  "cubecl-common/tracing",
+  "cubecl-core/tracing",
+]
+
+[dependencies]
+log = { version = "0.4.22", default-features = false }
+tracing = { version = "0.1.43", features = ["attributes"], optional = true, default-features = false }
+bytemuck = "1.16.1"
+cubecl-common = { version = "=0.11.4", default-features = false, features = ["hash"] }
+cubecl-environment = { version = "=0.11.4", default-features = false }
+cubecl-core = { version = "=0.11.4", default-features = false, features = ["nvidia"] }
+cubecl-cpp = { version = "=0.11.4", default-features = false }
+cubecl-llvm = { version = "=0.11.4", default-features = false, features = ["std", "nvptx"] }
+cubecl-monitoring = { version = "=0.11.4", default-features = false, features = ["gpu-engine-counters", "nvml"] }
+cubecl-server = { version = "=0.11.4", default-features = false, features = ["std"] }
+cudarc = { version = "=0.19.10", default-features = false, features = [
+  "std", "driver", "nvrtc", "nccl", "fallback-dynamic-loading",
+  "cuda-version-from-build-system", "fallback-latest", "f16"
+] }
+derive-new = { version = "0.7.0", default-features = false }
+half = { version = "2.7.1", default-features = false, features = ["alloc", "num-traits", "serde"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "alloc"] }
+
+[build-dependencies]
+cudarc = { version = "=0.19.10", default-features = false, features = [
+  "std", "driver", "cuda-version-from-build-system", "fallback-dynamic-loading", "fallback-latest"
+] }
