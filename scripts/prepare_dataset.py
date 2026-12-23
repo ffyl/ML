@@ -80,6 +80,75 @@ def extract_fineweb(row: dict[str, Any]) -> str:
     return clean_text(row.get("text"))
 
 
+def extract_linux(row: dict[str, Any]) -> str:
+    # Normalize common instruction, QA, plain-text and chat schemas.
+    for key in ("text", "content", "body"):
+        value = clean_text(row.get(key), min_chars=40, min_words=6)
+        if value:
+            return value
+    messages = row.get("messages")
+    if isinstance(messages, list):
+        turns = []
+        for message in messages:
+            if isinstance(message, dict):
+                role = str(message.get("role") or message.get("from") or "speaker")
+                value = clean_text(message.get("content") or message.get("value"), min_chars=8, min_words=2)
+                if value:
+                    turns.append(f"{role}: {value}")
+        value = clean_text(" ".join(turns), min_chars=40, min_words=6)
+        if value:
+            return value
+    pairs = (
+        (("input", "instruction", "question", "prompt"), ("output", "response", "answer")),
+        (("query",), ("positive",)),
+    )
+    for left_keys, right_keys in pairs:
+        left = next((row.get(k) for k in left_keys if isinstance(row.get(k), str)), None)
+        right = next((row.get(k) for k in right_keys if isinstance(row.get(k), str)), None)
+        left = clean_text(left, min_chars=8, min_words=2)
+        right = clean_text(right, min_chars=8, min_words=2)
+        if left and right:
+            return clean_text(f"Linux question: {left} Linux answer: {right}", min_chars=40, min_words=6)
+    return ""
+
+
+def collect_linux(quota: int, seen: set[str], stats: Counter, seed: int, scan_multiplier: int) -> list[str]:
+    collected: list[str] = []
+    sources = [
+        ("NickIBrody/linux-shell-corpus-ru-en", "train"),
+        ("mecha-org/linux-command-dataset", "train"),
+        ("sentence-transformers/askubuntu-questions", "train"),
+    ]
+    for dataset_id, split_name in sources:
+        if len(collected) >= quota:
+            break
+        remaining = quota - len(collected)
+        try:
+            rows = stream(dataset_id, None, split_name, seed + len(collected))
+            accepted = 0
+            scanned = 0
+            for row in rows:
+                scanned += 1
+                stats["linux.scanned"] += 1
+                if scanned > remaining * scan_multiplier or accepted >= remaining:
+                    break
+                text = extract_linux(row)
+                if not text:
+                    stats["linux.rejected"] += 1
+                    continue
+                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                if digest in seen:
+                    stats["linux.duplicates"] += 1
+                    continue
+                seen.add(digest)
+                collected.append(text)
+                accepted += 1
+                stats["linux.accepted"] += 1
+        except Exception as exc:
+            print(f"Warning: {dataset_id} unavailable: {exc}", file=sys.stderr)
+    return collected
+
+
 def extract_oasst(row: dict[str, Any]) -> tuple[str, str]:
     text = clean_text(row.get("text"), min_chars=24, min_words=4)
     lang = str(row.get("lang") or row.get("language") or "").lower()
@@ -171,11 +240,9 @@ def build(args: argparse.Namespace) -> int:
 
     # Linux documentation is sampled from FineWeb URLs on official/community Linux domains.
     if quotas["linux"]:
-        print("\n[1/5] Streaming FineWeb and selecting Linux documentation...")
-        rows = stream("HuggingFaceFW/fineweb", "sample-10BT", "train", args.seed)
-        selected["linux"] = take_records(
-            rows, quotas["linux"], "linux", seen, quotas["linux"] * args.scan_multiplier,
-            stats, linux_only=True,
+        print("\n[1/5] Loading Linux shell, command and AskUbuntu corpora...")
+        selected["linux"] = collect_linux(
+            quotas["linux"], seen, stats, args.seed, args.scan_multiplier,
         )
 
     if quotas["english_education"]:
@@ -283,7 +350,7 @@ def build(args: argparse.Namespace) -> int:
         "category_documents": dict(counts),
         "stream_stats": dict(stats),
         "sources": [
-            {"id": "HuggingFaceFW/fineweb", "purpose": "Linux docs selected by URL domain", "license": "ODC-By-1.0; Common Crawl terms apply"},
+            {"id": "NickIBrody/linux-shell-corpus-ru-en", "purpose": "Bilingual Linux shell assistant dialogues", "license": "CC-BY-4.0"},\n            {"id": "mecha-org/linux-command-dataset", "purpose": "Natural-language Linux command examples", "license": "Apache-2.0"},\n            {"id": "sentence-transformers/askubuntu-questions", "purpose": "AskUbuntu technical questions", "license": "See source dataset card"},
             {"id": "HuggingFaceFW/fineweb-edu", "purpose": "English educational and general knowledge", "license": "ODC-By-1.0; Common Crawl terms apply"},
             {"id": "OpenAssistant/oasst1", "purpose": "English, Russian and other-language conversations", "license": "Apache-2.0"},
             {"id": "SonexaAI/ru_eng-dataset", "purpose": "Optional Russian prompt-response fallback", "license": "CC-BY-4.0"},
