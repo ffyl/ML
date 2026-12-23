@@ -51,13 +51,15 @@ fn format_duration(seconds: f64) -> String {
     }
 }
 
+fn read_float_values(tensor: Tensor<1>) -> AppResult<Vec<f32>> {
+    Ok(tensor.try_into_data()?.try_to_vec::<f32>()?)
+}
+
 fn read_float_scalar(tensor: Tensor<1>) -> AppResult<f32> {
-    Ok(tensor
-        .try_into_data()?
-        .try_to_vec::<f32>()?
+    read_float_values(tensor)?
         .first()
         .copied()
-        .ok_or("expected one scalar value")?)
+        .ok_or_else(|| "expected one scalar value".into())
 }
 
 fn read_int_scalar(tensor: Tensor<1, Int>) -> AppResult<i32> {
