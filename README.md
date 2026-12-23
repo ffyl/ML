@@ -8,7 +8,7 @@ OctoX is not yet a production coding assistant. The current model performs causa
 
 - Unified **Ratatui Model Studio** in the `octox` binary.
 - CUDA training with custom Octonion forward and backward operations.
-- Optional cuBLAS GEMM fast paths with CubeCL fallback for unsupported layouts.
+- CUDA CubeCL kernels with an optional cuBLAS GEMM fast path.
 - Deterministic training, validation, checkpoint save/resume, best-checkpoint tracking, and retention.
 - Live training monitor, checkpoint manager, and inference playground.
 - Hugging Face mixed-corpus preparation and checksummed tokenizer/dataset artifacts.
