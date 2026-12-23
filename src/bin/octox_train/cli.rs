@@ -1,14 +1,21 @@
 fn usage() -> &'static str {
-    "usage: octox_train [--data-dir PATH] [--output-dir PATH] \
+    "usage: octox [--data-dir PATH] [--output-dir PATH] \
      [--stage LABEL] \
      [--resume-from CHECKPOINT_DIR] [--updates 1..=5000 | --epochs 1..=100] \
      [--validation-interval POSITIVE_INTEGER] [--validation-batches N (0=full)] \
      [--batch-size 1..=64] [--lr VALUE] [--warmup-steps N] [--min-lr-ratio 0..=1] \
      [--grad-clip VALUE] [--beta2 VALUE] [--weight-decay VALUE] [--seed U64] \
-     [--no-weight-decay-exclusions] [--tie-weights | --untie-weights] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
+     [--no-weight-decay-exclusions] [--tie-weights | --untie-weights] [--gradient-checkpointing balanced] [--moe] [--moe-experts 2..=16] [--moe-start-layer N] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
 }
 
 fn parse_options() -> AppResult<Options> {
+    parse_options_from(std::env::args().skip(1))
+}
+
+fn parse_options_from<I>(mut args: I) -> AppResult<Options>
+where
+    I: Iterator<Item = String>,
+{
     let mut options = Options {
         data_dir: PathBuf::from("data/processed/wiki_en"),
         output_dir: PathBuf::from("target/octox_train_run"),
@@ -29,10 +36,13 @@ fn parse_options() -> AppResult<Options> {
         exclude_weight_decay: true,
         allow_resume_lr_change: false,
         tie_weights: true,
+        gradient_checkpointing: false,
+        moe_enabled: false,
+        moe_experts: 4,
+        moe_start_layer: 2,
         seed: DEFAULT_SEED,
     };
     let mut updates_were_set = false;
-    let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         if argument == "--allow-resume-smoke-update" {
             options.allow_resume_smoke_update = true;
@@ -46,12 +56,24 @@ fn parse_options() -> AppResult<Options> {
             options.exclude_weight_decay = false;
             continue;
         }
+        if argument == "--moe" {
+            options.moe_enabled = true;
+            continue;
+        }
         if argument == "--tie-weights" {
             options.tie_weights = true;
             continue;
         }
         if argument == "--untie-weights" {
             options.tie_weights = false;
+            continue;
+        }
+        if argument == "--gradient-checkpointing" {
+            let strategy = args.next().ok_or_else(|| format!("missing value for --gradient-checkpointing\n{}", usage()))?;
+            if strategy != "balanced" {
+                return Err("--gradient-checkpointing currently supports only: balanced".into());
+            }
+            options.gradient_checkpointing = true;
             continue;
         }
         let value = args
@@ -77,6 +99,8 @@ fn parse_options() -> AppResult<Options> {
             "--beta2" => options.beta_2 = value.parse()?,
             "--weight-decay" => options.weight_decay = value.parse()?,
             "--seed" => options.seed = value.parse()?,
+            "--moe-experts" => options.moe_experts = value.parse()?,
+            "--moe-start-layer" => options.moe_start_layer = value.parse()?,
             _ => return Err(format!("unknown option: {argument}\n{}", usage()).into()),
         }
     }
@@ -96,6 +120,9 @@ fn parse_options() -> AppResult<Options> {
         && (options.updates == 0 || (options.updates > MAX_UPDATES && !is_resume_smoke_step))
     {
         return Err(format!("updates must be in 1..={MAX_UPDATES}").into());
+    }
+    if options.moe_enabled && !(2..=16).contains(&options.moe_experts) {
+        return Err("MoE expert count must be in 2..=16".into());
     }
     if options.validation_interval == 0 {
         return Err("validation interval must be positive".into());
@@ -121,3 +148,26 @@ fn parse_options() -> AppResult<Options> {
     Ok(options)
 }
 
+
+#[cfg(test)]
+mod moe_cli_tests {
+    use super::parse_options_from;
+
+    #[test]
+    fn parses_sparse_moe_settings() {
+        let options = parse_options_from([
+            "--updates", "1", "--moe", "--moe-experts", "4", "--moe-start-layer", "2",
+        ].into_iter().map(str::to_owned)).unwrap();
+        assert!(options.moe_enabled);
+        assert_eq!(options.moe_experts, 4);
+        assert_eq!(options.moe_start_layer, 2);
+    }
+
+    #[test]
+    fn rejects_invalid_moe_expert_count() {
+        let result = parse_options_from([
+            "--updates", "1", "--moe", "--moe-experts", "1",
+        ].into_iter().map(str::to_owned));
+        assert!(result.is_err());
+    }
+}

@@ -1,6 +1,10 @@
 fn run() -> AppResult<()> {
+    run_with_args(std::env::args().skip(1).collect())
+}
+
+pub(crate) fn run_with_args(args: Vec<String>) -> AppResult<()> {
     let mut active_run = None;
-    let result = run_inner(&mut active_run);
+    let result = run_inner(&mut active_run, args);
     if let Err(error) = result {
         if let Some(run) = &active_run {
             if let Err(report_error) = write_failure_report(run, &error.to_string()) {
@@ -12,8 +16,8 @@ fn run() -> AppResult<()> {
     Ok(())
 }
 
-fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
-    let mut options = parse_options()?;
+fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult<()> {
+    let mut options = parse_options_from(args.into_iter())?;
     let octonion_forward_kernel = match std::env::var("OCTOX_OCTONION_FORWARD_KERNEL") {
         Ok(v) => v,
         Err(_) => {
@@ -25,18 +29,24 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
     if octonion_forward_kernel != "baseline"
         && octonion_forward_kernel != "tiled"
         && octonion_forward_kernel != "dense_fp16"
+        && octonion_forward_kernel != "dense_bf16"
         && !(cfg!(feature = "cublas-gemm")
-            && octonion_forward_kernel == "dense_fp16_cublas")
+            && (octonion_forward_kernel == "dense_fp16_cublas"
+                || octonion_forward_kernel == "dense_bf16_cublas"))
     {
         return Err(
-            "OCTOX_OCTONION_FORWARD_KERNEL must be baseline, tiled, dense_fp16, or (with cublas-gemm) dense_fp16_cublas"
+            "OCTOX_OCTONION_FORWARD_KERNEL must be baseline, tiled, dense_fp16, dense_bf16, or a cublas variant when cublas-gemm is enabled"
                 .into(),
         );
     }
     let octonion_dw_kernel = match std::env::var("OCTOX_OCTONION_DW_KERNEL") {
         Ok(v) => v,
         Err(_) => {
-            let v = default_octonion_dw_kernel();
+            let v = if octonion_forward_kernel.contains("bf16") {
+                "dense_bf16".to_owned()
+            } else {
+                default_octonion_dw_kernel()
+            };
             println!("INFO: OCTOX_OCTONION_DW_KERNEL not set, defaulting to {v}");
             v
         }
@@ -44,8 +54,9 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
     if octonion_dw_kernel != "baseline"
         && octonion_dw_kernel != "tiled"
         && octonion_dw_kernel != "dense_fp16"
+        && octonion_dw_kernel != "dense_bf16"
     {
-        return Err("OCTOX_OCTONION_DW_KERNEL must be baseline, tiled, or dense_fp16".into());
+        return Err("OCTOX_OCTONION_DW_KERNEL must be baseline, tiled, dense_fp16, or dense_bf16".into());
     }
     let manifest = load_manifest(&options.data_dir)?;
     if manifest.vocabulary_size != VOCAB_SIZE
@@ -130,12 +141,24 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
             "CUDA device RNG seeded before construction; token/position embeddings and LM head Normal(0, 0.02); Octonion weights Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned()
         },
         tie_weights: options.tie_weights,
+        gradient_checkpointing: options.gradient_checkpointing,
+        moe_enabled: options.moe_enabled,
+        moe_experts: options.moe_experts,
+        moe_start_layer: if options.moe_enabled { options.moe_start_layer } else { 0 },
+        moe_aux_loss_coefficient: if options.moe_enabled { 0.01 } else { 0.0 },
         resumed_from: options
             .resume_from
             .as_ref()
             .map(|path| path.display().to_string()),
-        precision: "FP32".to_owned(),
-        architecture: if options.tie_weights {
+        precision: if octonion_forward_kernel.contains("bf16") || octonion_dw_kernel == "dense_bf16" {
+            "FP32 master weights/optimizer; BF16 Octonion GEMM operands; FP32 GEMM accumulation/output".to_owned()
+        } else {
+            "FP32".to_owned()
+        },
+        model_record_version: 2,
+        architecture: if options.moe_enabled {
+            format!("decoder-only; shared Octonion attention; Top-1 sparse MoE FFN; {} experts in layers {}..{}; load-balancing coefficient=0.01; {}", options.moe_experts, options.moe_start_layer, LAYERS - 1, if options.tie_weights { "tied FP32 LM projection" } else { "independent dense bias-free LM head" })
+        } else if options.tie_weights {
             "decoder-only; learned absolute positions; pre-RMSNorm (epsilon 1e-6); fused Octonion QKV D->3D; causal scaled dot-product attention; Octonion attention output; Octonion FFN D->4D->D with GELU; residual connections; tied FP32 LM projection using token_embedding.weight transpose; embeddings initialized Normal(0, 0.02); Octonion weights initialized Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned()
         } else {
             "decoder-only; learned absolute positions; pre-RMSNorm (epsilon 1e-6); fused Octonion QKV D->3D; causal scaled dot-product attention; Octonion attention output; Octonion FFN D->4D->D with GELU; residual connections; independent dense bias-free LM head; embeddings and LM head initialized Normal(0, 0.02); Octonion weights initialized Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned()
@@ -203,7 +226,11 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
         latest_checkpoint_step: None,
     });
 
-    let device = Device::cuda(0).autodiff();
+    let device = if options.gradient_checkpointing {
+        Device::cuda(0).autodiff().gradient_checkpointing()
+    } else {
+        Device::cuda(0).autodiff()
+    };
     device.seed(options.seed);
     let mut model_config = OctonionTransformerConfig::small();
     model_config.vocab_size = VOCAB_SIZE;
@@ -214,13 +241,19 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
     model_config.n_layers = LAYERS;
     model_config.pad_token_id = PAD_ID as usize;
     model_config.tie_weights = options.tie_weights;
+    model_config.moe_enabled = options.moe_enabled;
+    model_config.moe_experts = options.moe_experts;
+    model_config.moe_start_layer = if options.moe_enabled { options.moe_start_layer } else { 0 };
     model_config.validate()?;
     let (mut model, mut optimizer) = if let (Some(checkpoint_path), Some(metadata)) =
         (options.resume_from.as_deref(), resume_metadata.as_ref())
     {
-        let model = OctonionTransformer::new(model_config, &device)?
-            .try_load_file(checkpoint_path.join("model.bpk"))?
-            .train();
+        let model = load_transformer_checkpoint(
+            checkpoint_path.join("model.bpk"),
+            model_config,
+            &device,
+            metadata.run_config.model_record_version,
+        )?.train();
         let model = restore_parameter_ids(model, &metadata.parameter_ids)?;
         let optimizer = build_optimizer(&options).load(checkpoint_path.join("optimizer.bpk"))?;
         (model, optimizer)
@@ -272,9 +305,10 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
         .next()
         .ok_or("training split produced no warmup batch at sampler position")?;
     let initial_model = model.valid();
-    let warmup_logits = initial_model.forward(warmup.clone())?;
+    let (warmup_logits, warmup_router_loss) = initial_model.forward_with_aux_loss(warmup.clone())?;
     let initial_train_loss = f64::from(read_float_scalar(
-        initial_model.next_token_loss(warmup_logits, warmup)?,
+        initial_model.next_token_loss(warmup_logits, warmup)?
+            + warmup_router_loss.mul_scalar(config.moe_aux_loss_coefficient),
     )?);
     if !initial_train_loss.is_finite() || !parameters_are_finite(&model)? {
         return Err("initial model or initial training loss is non-finite".into());
@@ -379,7 +413,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
         "Starting updates {}..={} (batches_per_epoch={batches_per_epoch}, epochs_target={:?}): \
          vocab={VOCAB_SIZE}, d_model={D_MODEL}, layers={LAYERS}, batch={}, \
          seq={SEQUENCE_LENGTH}, validation_batches={} (0=full), octonion_forward_kernel={}, \
-         octonion_dw_kernel={}, AdamW lr={} wd={} seed={} run_id={}",
+         octonion_dw_kernel={}, MoE={} experts={} start_layer={} AdamW lr={} wd={} seed={} run_id={}",
         completed_updates + 1,
         options.updates,
         options.epochs,
@@ -387,6 +421,9 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
         options.validation_batches,
         octonion_forward_kernel,
         octonion_dw_kernel,
+        options.moe_enabled,
+        options.moe_experts,
+        options.moe_start_layer,
         options.learning_rate,
         options.weight_decay,
         options.seed,
@@ -406,10 +443,14 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
             return Err(format!("training batch at step {step} contains no targets").into());
         }
         let forward_started = Instant::now();
-        let logits = model.forward(tokens.clone())?;
+        let (logits, router_auxiliary_loss, active_experts_by_layer) =
+            model.forward_with_aux_loss_and_routing(tokens.clone())?;
+        let allowed_missing_parameter_ids =
+            model.inactive_moe_parameter_ids(&active_experts_by_layer)?;
         let forward_seconds = forward_started.elapsed().as_secs_f64();
         let loss_started = Instant::now();
-        let loss = model.next_token_loss(logits, tokens)?;
+        let loss = model.next_token_loss(logits, tokens)?
+            + router_auxiliary_loss.mul_scalar(config.moe_aux_loss_coefficient);
         // Do not read the loss back to the host yet. The scalar read synchronizes
         // the CUDA stream; enqueue backward and the gradient-norm reduction first
         // so their work can overlap the host-side gap that the loss read creates.
@@ -420,12 +461,26 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
         let backward_seconds = backward_started.elapsed().as_secs_f64();
         let grad_norm_started = Instant::now();
         let (gradient_norm_before_clip, gradient_norm_after_clip) =
-            clip_global_gradient_norm(&model, &mut gradients, options.grad_clip)?;
+            clip_global_gradient_norm(
+                &model,
+                &mut gradients,
+                options.grad_clip,
+                &allowed_missing_parameter_ids,
+            )?;
+        // Read loss and both clipping metrics together. The clipping scale is
+        // computed and applied on-device, so this is the only scalar readback
+        // required by the training hot path.
+        let metric_values = read_float_values(Tensor::cat(
+            vec![loss_for_value, gradient_norm_before_clip, gradient_norm_after_clip],
+            0,
+        ))?;
+        if metric_values.len() != 3 {
+            return Err("training metric readback returned an unexpected number of values".into());
+        }
+        let loss_value = metric_values[0];
+        let gradient_norm_before_clip = metric_values[1];
+        let gradient_norm_after_clip = metric_values[2];
         let grad_norm_seconds = grad_norm_started.elapsed().as_secs_f64();
-        // gradient_norm() has already synchronized the device to obtain its
-        // scalar. Reading loss after that synchronization avoids an additional
-        // blocking CUDA event wait on the hot path.
-        let loss_value = read_float_scalar(loss_for_value)?;
         let loss_seconds =
             (loss_started.elapsed().as_secs_f64() - backward_seconds - grad_norm_seconds).max(0.0);
         if !loss_value.is_finite() {
@@ -619,6 +674,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
         } else {
             None
         };
+        let mut best_checkpoint_improved = false;
         let evaluation = evaluation.map(|evaluation| {
             if evaluation.loss > best_validation_loss * 2.0 {
                 divergence_streak = divergence_streak.saturating_add(1);
@@ -628,6 +684,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
             if evaluation.loss < best_validation_loss {
                 best_validation_loss = evaluation.loss;
                 best_validation_step = step;
+                best_checkpoint_improved = true;
             }
             validation_history.push(ValidationRecord {
                 step,
@@ -661,7 +718,8 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
         let save_checkpoint = step % 500 == 0
             || step == options.updates
             || step % batches_per_epoch == 0
-            || divergence_streak >= 2;
+            || divergence_streak >= 2
+            || best_checkpoint_improved;
         if save_checkpoint {
             checkpoint_if_missing(
                 &options.output_dir,
@@ -677,6 +735,13 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
             }
             if let Some(run) = active_run.as_mut() {
                 run.latest_checkpoint_step = Some(step);
+            }
+            if let Err(error) = retain_checkpoint_directories(
+                &options.output_dir,
+                KEEP_LATEST_CHECKPOINTS,
+                Some(best_validation_step),
+            ) {
+                eprintln!("WARNING: checkpoint retention cleanup failed: {error}");
             }
         }
 
@@ -763,7 +828,10 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
     let inventory_steps = {
         checkpoint_steps.sort_unstable();
         checkpoint_steps.dedup();
-        checkpoint_steps.clone()
+        checkpoint_steps
+            .into_iter()
+            .filter(|step| options.output_dir.join(format!("checkpoint-{step:06}")).is_dir())
+            .collect::<Vec<_>>()
     };
     let inventory = checkpoint_inventory(
         &options.output_dir,
@@ -813,6 +881,10 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
         "max_observed_cuda_process_memory_mib": max_cuda_process_memory_mib,
         "initial_model_checkpoint_identity": initial_model_checkpoint_identity,
         "checkpoint_inventory": inventory,
+        "checkpoint_retention": {
+            "keep_latest": KEEP_LATEST_CHECKPOINTS,
+            "keep_best_validation": true
+        },
         "generation_comparison_json": "generation_comparison.json",
         "generation_human_report": "generation_report.md",
         "run_config": "run.json",

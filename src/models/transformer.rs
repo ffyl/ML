@@ -1,11 +1,13 @@
 use core::fmt;
 
+use burn::module::{ModuleVisitor, Param};
 use burn::nn::{
     Embedding, EmbeddingConfig, Gelu, Initializer, Linear, LinearConfig, RmsNorm, RmsNormConfig,
     attention::generate_autoregressive_mask, loss::CrossEntropyLoss,
 };
 use burn::prelude::*;
-use burn::tensor::{Int, activation::softmax};
+use burn::tensor::{IndexingUpdateOp, Int, TensorData, activation::softmax};
+use std::collections::HashSet;
 
 use crate::layers::octonion_module::{OctonionLinearModule, OctonionLinearModuleError};
 
@@ -19,6 +21,9 @@ pub struct OctonionTransformerConfig {
     pub n_layers: usize,
     pub pad_token_id: usize,
     pub tie_weights: bool,
+    pub moe_enabled: bool,
+    pub moe_experts: usize,
+    pub moe_start_layer: usize,
 }
 
 impl OctonionTransformerConfig {
@@ -32,6 +37,9 @@ impl OctonionTransformerConfig {
             n_layers: 1,
             pad_token_id: 0,
             tie_weights: false,
+            moe_enabled: false,
+            moe_experts: 4,
+            moe_start_layer: 0,
         }
     }
 
@@ -45,6 +53,9 @@ impl OctonionTransformerConfig {
             n_layers: 2,
             pad_token_id: 0,
             tie_weights: false,
+            moe_enabled: false,
+            moe_experts: 4,
+            moe_start_layer: 0,
         }
     }
 
@@ -72,6 +83,15 @@ impl OctonionTransformerConfig {
         if self.d_model.checked_mul(4) != Some(self.d_ff) {
             return Err(OctonionTransformerError::InvalidConfig(
                 "this prototype requires d_ff = 4 * d_model",
+            ));
+        }
+        if self.moe_enabled
+            && (self.moe_experts < 2
+                || self.moe_experts > 16
+                || self.moe_start_layer >= self.n_layers)
+        {
+            return Err(OctonionTransformerError::InvalidConfig(
+                "MoE requires 2..=16 experts and a valid first MoE layer",
             ));
         }
         if self.d_model.checked_mul(3).is_none() {
@@ -138,7 +158,7 @@ impl OctonionTransformer {
             .init(device);
         let norm_config = RmsNormConfig::new(config.d_model).with_epsilon(1e-6);
         let blocks = (0..config.n_layers)
-            .map(|_| OctonionTransformerBlock::new(&config, device))
+            .map(|layer| OctonionTransformerBlock::new(&config, layer, device))
             .collect::<Result<Vec<_>, _>>()?;
         let final_norm = norm_config.init(device);
         let lm_head = if config.tie_weights {
@@ -173,6 +193,31 @@ impl OctonionTransformer {
             ));
         }
 
+        let (logits, _) = self.forward_with_aux_loss(token_ids)?;
+        Ok(logits)
+    }
+
+    /// Returns logits and the sparse-router load-balancing loss.
+    /// The auxiliary term is added only by the training objective, not inference.
+    pub fn forward_with_aux_loss(
+        &self,
+        token_ids: Tensor<2, Int>,
+    ) -> Result<(Tensor<3>, Tensor<1>), OctonionTransformerError> {
+        let (logits, auxiliary_loss, _) = self.forward_with_aux_loss_and_routing(token_ids)?;
+        Ok((logits, auxiliary_loss))
+    }
+
+    /// Training variant that also reports which experts received tokens in each MoE layer.
+    pub fn forward_with_aux_loss_and_routing(
+        &self,
+        token_ids: Tensor<2, Int>,
+    ) -> Result<(Tensor<3>, Tensor<1>, Vec<Vec<bool>>), OctonionTransformerError> {
+        let [batch, seq_len] = token_ids.dims();
+        if batch == 0 || seq_len == 0 || seq_len > self.config.seq_len {
+            return Err(OctonionTransformerError::InvalidInput(
+                "batch must be nonempty and sequence length must be within the configured maximum",
+            ));
+        }
         let device = token_ids.device();
         let position_ids =
             Tensor::<1, Int>::arange(0..seq_len as i64, &device).reshape([1, seq_len]);
@@ -180,9 +225,14 @@ impl OctonionTransformer {
         let mut hidden =
             self.token_embedding.forward(token_ids) + self.position_embedding.forward(position_ids);
         let causal_mask = generate_autoregressive_mask(batch, seq_len, &device);
-
+        let mut auxiliary_loss = Tensor::<1>::zeros([1], &device);
+        let mut active_experts_by_layer = Vec::with_capacity(self.blocks.len());
         for block in &self.blocks {
-            hidden = block.forward(hidden, causal_mask.clone())?;
+            let (next_hidden, block_auxiliary_loss, active_experts) =
+                block.forward_with_aux_loss(hidden, causal_mask.clone())?;
+            hidden = next_hidden;
+            auxiliary_loss = auxiliary_loss + block_auxiliary_loss;
+            active_experts_by_layer.push(active_experts);
         }
 
         let norm_out = self.final_norm.forward(hidden);
@@ -197,7 +247,51 @@ impl OctonionTransformer {
                 .matmul(self.token_embedding.weight.val().transpose())
                 .reshape([batch, seq_len, self.config.vocab_size])
         };
-        Ok(logits)
+        Ok((logits, auxiliary_loss, active_experts_by_layer))
+    }
+
+    /// Parameter IDs belonging only to experts that were not selected in this forward pass.
+    /// Missing gradients are permitted for these IDs and for no other model parameter.
+    pub fn inactive_moe_parameter_ids(
+        &self,
+        active_experts_by_layer: &[Vec<bool>],
+    ) -> Result<HashSet<u64>, OctonionTransformerError> {
+        if active_experts_by_layer.len() != self.blocks.len() {
+            return Err(OctonionTransformerError::InvalidInput(
+                "MoE activity metadata does not match the Transformer layer count",
+            ));
+        }
+        let mut inactive_ids = HashSet::new();
+        for (block, active) in self.blocks.iter().zip(active_experts_by_layer) {
+            if block.moe_router.is_none() {
+                if !active.is_empty() {
+                    return Err(OctonionTransformerError::InvalidInput(
+                        "dense layer unexpectedly reported MoE expert activity",
+                    ));
+                }
+                continue;
+            }
+            let expert_count = block.moe_extra_experts.len() + 1;
+            if active.len() != expert_count {
+                return Err(OctonionTransformerError::InvalidInput(
+                    "MoE activity metadata has an invalid expert count",
+                ));
+            }
+            for (expert_index, is_active) in active.iter().copied().enumerate() {
+                if is_active {
+                    continue;
+                }
+                let mut collector = ParameterIdCollector::default();
+                if expert_index == 0 {
+                    block.ffn_expand.visit(&mut collector);
+                    block.ffn_contract.visit(&mut collector);
+                } else {
+                    block.moe_extra_experts[expert_index - 1].visit(&mut collector);
+                }
+                inactive_ids.extend(collector.ids);
+            }
+        }
+        Ok(inactive_ids)
     }
 
     pub fn next_token_loss(
@@ -245,14 +339,35 @@ pub struct OctonionTransformerBlock {
     n_heads: usize,
     #[module(skip)]
     head_dim: usize,
+    // Appended after the original fields to preserve dense-checkpoint parameter ordering.
+    pub moe_router: Option<Linear>,
+    pub moe_extra_experts: Vec<OctonionExpert>,
 }
 
 impl OctonionTransformerBlock {
     fn new(
         config: &OctonionTransformerConfig,
+        layer_index: usize,
         device: &Device,
     ) -> Result<Self, OctonionTransformerError> {
         let head_dim = config.d_model / config.n_heads;
+        let use_moe = config.moe_enabled && layer_index >= config.moe_start_layer;
+        let moe_router = if use_moe {
+            Some(
+                LinearConfig::new(config.d_model, config.moe_experts)
+                    .with_bias(true)
+                    .init(device),
+            )
+        } else {
+            None
+        };
+        let moe_extra_experts = if use_moe {
+            (1..config.moe_experts)
+                .map(|_| OctonionExpert::new(config.d_model, config.d_ff, device))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             attention_norm: RmsNormConfig::new(config.d_model)
                 .with_epsilon(1e-6)
@@ -268,14 +383,16 @@ impl OctonionTransformerBlock {
             d_model: config.d_model,
             n_heads: config.n_heads,
             head_dim,
+            moe_router,
+            moe_extra_experts,
         })
     }
 
-    fn forward(
+    fn forward_with_aux_loss(
         &self,
         hidden: Tensor<3>,
         causal_mask: Tensor<3, burn::tensor::Bool>,
-    ) -> Result<Tensor<3>, OctonionTransformerError> {
+    ) -> Result<(Tensor<3>, Tensor<1>, Vec<bool>), OctonionTransformerError> {
         let [batch, seq_len, d_model] = hidden.dims();
         let normalized = self.attention_norm.forward(hidden.clone());
         let qkv = self
@@ -313,16 +430,259 @@ impl OctonionTransformerBlock {
         let hidden = hidden + attention;
 
         let normalized = self.ffn_norm.forward(hidden.clone());
-        let expanded = self
-            .ffn_expand
-            .forward(normalized.reshape([batch * seq_len, self.d_model]))?
-            .reshape([batch, seq_len, 4 * self.d_model]);
-        let activated = self.activation.forward(expanded);
-        let contracted = self
-            .ffn_contract
-            .forward(activated.reshape([batch * seq_len, 4 * self.d_model]))?
-            .reshape([batch, seq_len, self.d_model]);
+        let flat = normalized.reshape([batch * seq_len, self.d_model]);
+        let (contracted, auxiliary_loss, active_experts) = if self.moe_router.is_some() {
+            self.forward_sparse_moe(flat)?
+        } else {
+            let expanded = self
+                .ffn_expand
+                .forward(flat)?
+                .reshape([batch * seq_len, 4 * self.d_model]);
+            let activated = self.activation.forward(expanded);
+            let contracted = self
+                .ffn_contract
+                .forward(activated.reshape([batch * seq_len, 4 * self.d_model]))?;
+            (
+                contracted,
+                Tensor::<1>::zeros([1], &hidden.device()),
+                Vec::new(),
+            )
+        };
+        Ok((
+            hidden + contracted.reshape([batch, seq_len, self.d_model]),
+            auxiliary_loss,
+            active_experts,
+        ))
+    }
 
-        Ok(hidden + contracted)
+    fn forward_sparse_moe(
+        &self,
+        flat: Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<1>, Vec<bool>), OctonionTransformerError> {
+        let [tokens, width] = flat.dims();
+        let router = self
+            .moe_router
+            .as_ref()
+            .expect("sparse MoE requires a router");
+        let probabilities = softmax(router.forward(flat.clone()), 1);
+        let routes = probabilities.clone().argmax(1).reshape([tokens]);
+        let device = flat.device();
+        let route_values = routes
+            .try_into_data()
+            .map_err(|_| {
+                OctonionTransformerError::InvalidInput("could not read MoE routing decisions")
+            })?
+            .try_to_vec::<i32>()
+            .map_err(|_| {
+                OctonionTransformerError::InvalidInput("could not decode MoE routing decisions")
+            })?;
+
+        let experts = self.moe_extra_experts.len() + 1;
+        let mut expert_token_indices = vec![Vec::<i32>::new(); experts];
+        for (token_index, route) in route_values.into_iter().enumerate() {
+            if route < 0 || route as usize >= experts {
+                return Err(OctonionTransformerError::InvalidInput(
+                    "router selected an invalid expert",
+                ));
+            }
+            expert_token_indices[route as usize].push(token_index as i32);
+        }
+        let active_experts = expert_token_indices
+            .iter()
+            .map(|indices| !indices.is_empty())
+            .collect();
+        let mut output = Tensor::<2>::zeros([tokens, width], &device);
+        let mut balance_loss = Tensor::<1>::zeros([1], &device);
+        // Compact all expert index lists after a single router readback.
+        for (expert_index, token_ids) in expert_token_indices.into_iter().enumerate() {
+            let count = token_ids.len();
+            let mean_probability = probabilities
+                .clone()
+                .slice([0..tokens, expert_index..expert_index + 1])
+                .mean();
+            let fraction = count as f32 / tokens as f32;
+            balance_loss = balance_loss + mean_probability.mul_scalar(fraction * experts as f32);
+            if count == 0 {
+                continue;
+            }
+            let indices = Tensor::<1, Int>::from_data(TensorData::new(token_ids, [count]), &device);
+            let expert_input = flat.clone().select(0, indices.clone());
+            let expert_output = if expert_index == 0 {
+                let expanded = self
+                    .ffn_expand
+                    .forward(expert_input)?
+                    .reshape([count, 4 * width]);
+                let activated = self.activation.forward(expanded);
+                self.ffn_contract
+                    .forward(activated.reshape([count, 4 * width]))?
+            } else {
+                self.moe_extra_experts[expert_index - 1].forward(expert_input)?
+            };
+            let gate = probabilities
+                .clone()
+                .select(0, indices.clone())
+                .slice([0..count, expert_index..expert_index + 1]);
+            let expert_output = expert_output * gate;
+            output = output.select_assign(0, indices, expert_output, IndexingUpdateOp::Add);
+        }
+        Ok((output, balance_loss, active_experts))
+    }
+}
+
+#[derive(Default)]
+struct ParameterIdCollector {
+    ids: Vec<u64>,
+}
+
+impl ModuleVisitor for ParameterIdCollector {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        self.ids.push(param.id.val());
+    }
+}
+
+/// Additional experts use the same compact Octonion FFN parameterization as expert zero.
+#[derive(Module, Debug)]
+pub struct OctonionExpert {
+    expand: OctonionLinearModule,
+    contract: OctonionLinearModule,
+    activation: Gelu,
+}
+impl OctonionExpert {
+    fn new(d_model: usize, d_ff: usize, device: &Device) -> Result<Self, OctonionTransformerError> {
+        Ok(Self {
+            expand: OctonionLinearModule::new(d_model, d_ff, device)?,
+            contract: OctonionLinearModule::new(d_ff, d_model, device)?,
+            activation: Gelu::new(),
+        })
+    }
+    fn forward(&self, input: Tensor<2>) -> Result<Tensor<2>, OctonionTransformerError> {
+        let expanded = self.expand.forward(input)?;
+        let activated = self.activation.forward(expanded);
+        Ok(self.contract.forward(activated)?)
+    }
+}
+
+/// Loads both the original dense checkpoint record and the current MoE-aware record.
+/// Version 1 mirrors the pre-MoE module layout exactly, then copies shared weights into
+/// the current model structure. This keeps old dense checkpoints resumable/inferable.
+pub fn load_transformer_checkpoint(
+    path: impl AsRef<std::path::Path>,
+    config: OctonionTransformerConfig,
+    device: &Device,
+    model_record_version: u32,
+) -> Result<OctonionTransformer, Box<dyn std::error::Error + Send + Sync>> {
+    if model_record_version == 2 {
+        return Ok(OctonionTransformer::new(config, device)?
+            .try_load_file(path)?
+            .valid());
+    }
+    if model_record_version != 1 {
+        return Err(
+            format!("unsupported model checkpoint record version {model_record_version}").into(),
+        );
+    }
+    if config.moe_enabled {
+        return Err("legacy checkpoint records cannot contain MoE experts".into());
+    }
+
+    let fresh = OctonionTransformer::new(config.clone(), device)?;
+    let legacy = LegacyOctonionTransformer {
+        token_embedding: fresh.token_embedding,
+        position_embedding: fresh.position_embedding,
+        blocks: fresh
+            .blocks
+            .into_iter()
+            .map(|block| LegacyOctonionTransformerBlock {
+                attention_norm: block.attention_norm,
+                qkv_projection: block.qkv_projection,
+                attention_output: block.attention_output,
+                ffn_norm: block.ffn_norm,
+                ffn_expand: block.ffn_expand,
+                ffn_contract: block.ffn_contract,
+                activation: block.activation,
+            })
+            .collect(),
+        final_norm: fresh.final_norm,
+        lm_head: fresh.lm_head,
+    }
+    .try_load_file(path)?
+    .valid();
+
+    let mut upgraded = OctonionTransformer::new(config, device)?;
+    upgraded.token_embedding = legacy.token_embedding;
+    upgraded.position_embedding = legacy.position_embedding;
+    upgraded.final_norm = legacy.final_norm;
+    upgraded.lm_head = legacy.lm_head;
+    upgraded.blocks = legacy
+        .blocks
+        .into_iter()
+        .zip(upgraded.blocks)
+        .map(|(old, current)| OctonionTransformerBlock {
+            attention_norm: old.attention_norm,
+            qkv_projection: old.qkv_projection,
+            attention_output: old.attention_output,
+            ffn_norm: old.ffn_norm,
+            ffn_expand: old.ffn_expand,
+            ffn_contract: old.ffn_contract,
+            activation: old.activation,
+            d_model: current.d_model,
+            n_heads: current.n_heads,
+            head_dim: current.head_dim,
+            moe_router: current.moe_router,
+            moe_extra_experts: current.moe_extra_experts,
+        })
+        .collect();
+    Ok(upgraded.valid())
+}
+
+#[derive(Module, Debug)]
+struct LegacyOctonionTransformer {
+    token_embedding: Embedding,
+    position_embedding: Embedding,
+    blocks: Vec<LegacyOctonionTransformerBlock>,
+    final_norm: RmsNorm,
+    lm_head: Option<Linear>,
+}
+
+#[derive(Module, Debug)]
+struct LegacyOctonionTransformerBlock {
+    attention_norm: RmsNorm,
+    qkv_projection: OctonionLinearModule,
+    attention_output: OctonionLinearModule,
+    ffn_norm: RmsNorm,
+    ffn_expand: OctonionLinearModule,
+    ffn_contract: OctonionLinearModule,
+    activation: Gelu,
+}
+
+#[cfg(test)]
+mod moe_config_tests {
+    use super::OctonionTransformerConfig;
+
+    #[test]
+    fn accepts_sparse_moe_configuration() {
+        let mut config = OctonionTransformerConfig::debug();
+        config.moe_enabled = true;
+        config.moe_experts = 4;
+        config.moe_start_layer = 0;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_expert_count() {
+        let mut config = OctonionTransformerConfig::debug();
+        config.moe_enabled = true;
+        config.moe_experts = 1;
+        assert!(config.validate().is_err());
+        config.moe_experts = 17;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_moe_start_layer_outside_model() {
+        let mut config = OctonionTransformerConfig::debug();
+        config.moe_enabled = true;
+        config.moe_start_layer = config.n_layers;
+        assert!(config.validate().is_err());
     }
 }

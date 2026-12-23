@@ -49,17 +49,6 @@ mod stage7_tests {
         }
     }
 
-    #[test]
-    fn default_kernel_selection_matches_compiled_features() {
-        let expected = if cfg!(feature = "cublas-gemm") {
-            "dense_fp16_cublas"
-        } else {
-            "dense_fp16"
-        };
-        assert_eq!(default_octonion_forward_kernel(), expected);
-        assert_eq!(default_octonion_dw_kernel(), "dense_fp16");
-    }
-
     fn small_config() -> OctonionTransformerConfig {
         OctonionTransformerConfig {
             vocab_size: 32,
@@ -70,6 +59,9 @@ mod stage7_tests {
             n_layers: 1,
             pad_token_id: 0,
             tie_weights: false,
+            moe_enabled: false,
+            moe_experts: 4,
+            moe_start_layer: 0,
         }
     }
 
@@ -106,9 +98,15 @@ mod stage7_tests {
             device: "CUDA FP32".to_owned(),
             initialization: "seeded".to_owned(),
             tie_weights: false,
+            gradient_checkpointing: false,
+            moe_enabled: false,
+            moe_experts: 4,
+            moe_start_layer: 0,
+            moe_aux_loss_coefficient: 0.0,
             resumed_from: None,
             precision: "FP32".to_owned(),
             architecture: "test".to_owned(),
+            model_record_version: 2,
             octonion_forward_kernel: "baseline".to_owned(),
             octonion_dw_kernel: "baseline".to_owned(),
             adamw_beta_1: 0.9,
@@ -171,7 +169,7 @@ mod stage7_tests {
         let loss = model.next_token_loss(logits, batch)?;
         let loss_for_value = loss.clone();
         let gradients = loss.backward();
-        let norm = gradient_norm(&model, &gradients)?;
+        let norm = gradient_norm(&model, &gradients, &HashSet::new())?;
         // The norm read synchronizes the device, so fetch the loss afterward.
         let loss_value = read_float_scalar(loss_for_value)?;
         let gradients = GradientsParams::from_grads(gradients, &model);
@@ -191,6 +189,45 @@ mod stage7_tests {
             std::process::id(),
             NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn checkpoint_retention_keeps_latest_two_and_best_validation_checkpoint() -> AppResult<()> {
+        let root = temp_dir();
+        fs::create_dir_all(&root)?;
+        for step in [0, 100, 200, 300, 400] {
+            fs::create_dir(root.join(format!("checkpoint-{step:06}")))?;
+        }
+        fs::create_dir(root.join(".checkpoint-000500.tmp-123"))?;
+
+        let retained = retain_checkpoint_directories(&root, 2, Some(100))?;
+        assert_eq!(retained, vec![100, 300, 400]);
+        assert!(root.join("checkpoint-000100").is_dir());
+        assert!(root.join("checkpoint-000300").is_dir());
+        assert!(root.join("checkpoint-000400").is_dir());
+        assert!(!root.join("checkpoint-000000").exists());
+        assert!(!root.join("checkpoint-000200").exists());
+        assert!(root.join(".checkpoint-000500.tmp-123").is_dir());
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_retention_keeps_latest_when_best_is_missing() -> AppResult<()> {
+        let root = temp_dir();
+        fs::create_dir_all(&root)?;
+        for step in [0, 100, 200, 300] {
+            fs::create_dir(root.join(format!("checkpoint-{step:06}")))?;
+        }
+
+        let retained = retain_checkpoint_directories(&root, 2, Some(999))?;
+        assert_eq!(retained, vec![200, 300]);
+        assert!(!root.join("checkpoint-000000").exists());
+        assert!(!root.join("checkpoint-000100").exists());
+
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -429,6 +466,36 @@ mod stage7_tests {
     }
 
     #[test]
+    fn gpu_global_gradient_clipping_scales_gradients_on_device() -> AppResult<()> {
+        let _guard = CUDA_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = Device::cuda(0).autodiff();
+        device.seed(88_082);
+        let model = OctonionTransformer::new(small_config(), &device)?.train();
+        let batch = test_batch(&device, 1);
+        let loss = model.next_token_loss(model.forward(batch.clone())?, batch)?;
+        let mut gradients = loss.backward();
+
+        let (norm_before, norm_after) =
+            clip_global_gradient_norm(&model, &mut gradients, 0.01, &HashSet::new())?;
+        let norm_before = read_float_scalar(norm_before)?;
+        let norm_after = read_float_scalar(norm_after)?;
+        let actual_norm = gradient_norm(&model, &gradients, &HashSet::new())?;
+
+        assert!(norm_before > 0.01, "test gradient norm was not above clip threshold");
+        assert!(
+            (norm_after - 0.01).abs() < 1e-4,
+            "reported clipped norm was {norm_after}"
+        );
+        assert!(
+            (actual_norm - 0.01).abs() < 1e-4,
+            "actual clipped gradient norm was {actual_norm}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn deterministic_training_resume_restores_model_optimizer_and_sampler() -> AppResult<()> {
         let _guard = CUDA_TEST_LOCK
             .lock()
@@ -616,5 +683,22 @@ mod stage7_tests {
         assert_snapshots_close(&before_parameters, &snapshot(&model), 0.0);
         assert_eq!(before_optimizer, optimizer.into_bytes()?);
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod default_kernel_selection_tests {
+    use super::*;
+
+    #[test]
+    fn default_kernel_selection_matches_compiled_features() {
+        let expected = if cfg!(feature = "cublas-gemm") {
+            "dense_fp16_cublas"
+        } else {
+            "dense_fp16"
+        };
+        assert_eq!(default_octonion_forward_kernel(), expected);
+        assert_eq!(default_octonion_dw_kernel(), "dense_fp16");
     }
 }

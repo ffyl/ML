@@ -19,6 +19,10 @@ struct Options {
     exclude_weight_decay: bool,
     allow_resume_lr_change: bool,
     tie_weights: bool,
+    gradient_checkpointing: bool,
+    moe_enabled: bool,
+    moe_experts: usize,
+    moe_start_layer: usize,
     seed: u64,
 }
 
@@ -62,11 +66,23 @@ struct RunConfig {
     initialization: String,
     #[serde(default)]
     tie_weights: bool,
+    #[serde(default)]
+    gradient_checkpointing: bool,
+    #[serde(default)]
+    moe_enabled: bool,
+    #[serde(default = "default_moe_experts")]
+    moe_experts: usize,
+    #[serde(default)]
+    moe_start_layer: usize,
+    #[serde(default)]
+    moe_aux_loss_coefficient: f32,
     resumed_from: Option<String>,
     #[serde(default)]
     precision: String,
     #[serde(default)]
     architecture: String,
+    #[serde(default = "default_model_record_version")]
+    model_record_version: u32,
     #[serde(default = "default_octonion_forward_kernel")]
     octonion_forward_kernel: String,
     #[serde(default = "default_octonion_dw_kernel")]
@@ -284,6 +300,7 @@ struct RuntimeVersions {
 
 struct GradientNormVisitor<'a> {
     gradients: &'a Gradients,
+    allowed_missing_parameter_ids: &'a HashSet<u64>,
     squared_norm: Option<Tensor<1>>,
     missing: usize,
 }
@@ -291,7 +308,9 @@ struct GradientNormVisitor<'a> {
 impl ModuleVisitor for GradientNormVisitor<'_> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
         let Some(gradient) = param.val().grad(self.gradients) else {
-            self.missing += 1;
+            if !self.allowed_missing_parameter_ids.contains(&param.id.val()) {
+                self.missing += 1;
+            }
             return;
         };
         let squared_norm = gradient.square().sum();
@@ -304,16 +323,20 @@ impl ModuleVisitor for GradientNormVisitor<'_> {
 
 struct GradientScaleVisitor<'a> {
     gradients: &'a mut Gradients,
-    scale: f32,
+    scale: Tensor<1>,
 }
 
 impl ModuleVisitor for GradientScaleVisitor<'_> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
         if let Some(gradient) = param.val().grad(self.gradients) {
-            param
-                .val()
-                .grad_replace(self.gradients, gradient.mul_scalar(self.scale));
+            // Reshape the one-element device scalar to a rank-D broadcast shape.
+            let scale = self.scale.clone().reshape([1; D]);
+            param.val().grad_replace(self.gradients, gradient.mul(scale));
         }
     }
 }
 
+
+fn default_moe_experts() -> usize { 4 }
+
+fn default_model_record_version() -> u32 { 1 }

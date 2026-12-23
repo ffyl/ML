@@ -2,7 +2,7 @@ use burn::backend::GradientCheckpointingStrategy;
 use burn::module::{Module, ModuleVisitor, Param};
 use burn::optim::{AdamConfig, GradientsParams};
 use burn::prelude::*;
-use burn::tensor::{Int, TensorData};
+use burn::tensor::{Gradients, Int, TensorData};
 use octox::layers::octonion_module::OctonionLinearModule;
 use octox::models::transformer::{
     OctonionTransformer, OctonionTransformerConfig, OctonionTransformerError,
@@ -38,10 +38,76 @@ impl ModuleVisitor for ParameterSnapshot {
     }
 }
 
+struct GradientPresenceVisitor<'a> {
+    gradients: &'a Gradients,
+    present: usize,
+    missing: usize,
+}
+
+impl ModuleVisitor for GradientPresenceVisitor<'_> {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        if param.val().grad(self.gradients).is_some() {
+            self.present += 1;
+        } else {
+            self.missing += 1;
+        }
+    }
+}
+
+fn assert_module_gradient_presence<M: Module>(
+    module: &M,
+    gradients: &Gradients,
+    expect_gradients: bool,
+) {
+    let mut visitor = GradientPresenceVisitor {
+        gradients,
+        present: 0,
+        missing: 0,
+    };
+    module.visit(&mut visitor);
+    assert!(
+        visitor.present + visitor.missing > 0,
+        "module had no parameters"
+    );
+    if expect_gradients {
+        assert_eq!(
+            visitor.missing, 0,
+            "active expert parameter missed a gradient"
+        );
+    } else {
+        assert_eq!(
+            visitor.present, 0,
+            "inactive expert unexpectedly received gradients"
+        );
+    }
+}
+
 fn snapshot<M: Module>(module: &M) -> Vec<Vec<f32>> {
     let mut visitor = ParameterSnapshot::default();
     module.visit(&mut visitor);
     visitor.tensors
+}
+
+struct NonZeroGradientVisitor<'a> {
+    gradients: &'a Gradients,
+    found_nonzero: bool,
+}
+
+impl ModuleVisitor for NonZeroGradientVisitor<'_> {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        if let Some(gradient) = param.val().grad(self.gradients) {
+            self.found_nonzero |= read_f32(gradient).iter().any(|value| value.abs() > 1e-12);
+        }
+    }
+}
+
+fn module_has_nonzero_gradient<M: Module>(module: &M, gradients: &Gradients) -> bool {
+    let mut visitor = NonZeroGradientVisitor {
+        gradients,
+        found_nonzero: false,
+    };
+    module.visit(&mut visitor);
+    visitor.found_nonzero
 }
 
 #[test]
@@ -226,7 +292,13 @@ fn cuda_gradients_and_optimizer_updates_cover_every_parameter_for_both_strategie
         assert_gradient!(model.token_embedding.weight);
         assert_gradient!(model.position_embedding.weight);
         assert_gradient!(model.final_norm.gamma);
-        assert_gradient!(model.lm_head.as_ref().expect("untied model has an LM head").weight);
+        assert_gradient!(
+            model
+                .lm_head
+                .as_ref()
+                .expect("untied model has an LM head")
+                .weight
+        );
         for block in &model.blocks {
             assert_gradient!(block.attention_norm.gamma);
             assert_gradient!(block.qkv_projection.weights);
@@ -317,5 +389,102 @@ fn debug_and_small_config_parameter_counts_match_expected_layouts() {
         let model = OctonionTransformer::new(config, &device).expect("build model");
         let actual: usize = snapshot(&model).iter().map(Vec::len).sum();
         assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn cuda_sparse_moe_gradients_match_actual_expert_routing() {
+    let device = cuda_device(GradientCheckpointingStrategy::Disabled);
+    device.seed(0x4d4f_455f_4752);
+    let mut config = OctonionTransformerConfig::debug();
+    config.moe_enabled = true;
+    config.moe_experts = 4;
+    config.moe_start_layer = 0;
+    let model = OctonionTransformer::new(config, &device)
+        .expect("build sparse MoE Transformer")
+        .train();
+    // Two input tokens can activate at most two of the four experts, so the
+    // test always exercises inactive-expert gradient handling regardless of
+    // the randomly initialized router weights.
+    let tokens = tensor_tokens(vec![17, 29], [1, 2], &device);
+    let (logits, auxiliary_loss, activity) = model
+        .forward_with_aux_loss_and_routing(tokens.clone())
+        .expect("MoE forward with routing metadata");
+    assert_eq!(activity.len(), 1);
+    assert_eq!(activity[0].len(), 4);
+    assert!(activity[0].iter().any(|active| *active));
+    assert!(
+        activity[0].iter().any(|active| !*active),
+        "test batch should leave at least one expert inactive"
+    );
+
+    let loss = model
+        .next_token_loss(logits, tokens)
+        .expect("MoE next-token loss")
+        + auxiliary_loss.mul_scalar(0.01);
+    let gradients = loss.backward();
+    let block = &model.blocks[0];
+    assert_module_gradient_presence(
+        block.moe_router.as_ref().expect("MoE router"),
+        &gradients,
+        true,
+    );
+
+    let mut expert_snapshots = Vec::with_capacity(4);
+    for (expert_index, active) in activity[0].iter().copied().enumerate() {
+        if expert_index == 0 {
+            assert_module_gradient_presence(&block.ffn_expand, &gradients, active);
+            assert_module_gradient_presence(&block.ffn_contract, &gradients, active);
+            let mut values = snapshot(&block.ffn_expand);
+            values.extend(snapshot(&block.ffn_contract));
+            expert_snapshots.push(values);
+        } else {
+            let expert = &block.moe_extra_experts[expert_index - 1];
+            assert_module_gradient_presence(expert, &gradients, active);
+            expert_snapshots.push(snapshot(expert));
+        }
+    }
+
+    let allowed_missing = model
+        .inactive_moe_parameter_ids(&activity)
+        .expect("derive inactive expert parameter allowlist");
+    assert!(!allowed_missing.is_empty());
+
+    let expert_has_nonzero_gradient: Vec<bool> = (0..4)
+        .map(|expert_index| {
+            if expert_index == 0 {
+                module_has_nonzero_gradient(&block.ffn_expand, &gradients)
+                    || module_has_nonzero_gradient(&block.ffn_contract, &gradients)
+            } else {
+                module_has_nonzero_gradient(&block.moe_extra_experts[expert_index - 1], &gradients)
+            }
+        })
+        .collect();
+    let gradients = GradientsParams::from_grads(gradients, &model);
+    let mut optimizer = AdamConfig::new().init();
+    let updated = optimizer.step(1e-3, model, gradients);
+    for (expert_index, active) in activity[0].iter().copied().enumerate() {
+        let block = &updated.blocks[0];
+        let after = if expert_index == 0 {
+            let mut values = snapshot(&block.ffn_expand);
+            values.extend(snapshot(&block.ffn_contract));
+            values
+        } else {
+            snapshot(&block.moe_extra_experts[expert_index - 1])
+        };
+        let before = &expert_snapshots[expert_index];
+        assert_eq!(before.len(), after.len());
+        let changed = before.iter().zip(&after).any(|(old, new)| old != new);
+        if active && expert_has_nonzero_gradient[expert_index] {
+            assert!(
+                changed,
+                "expert {expert_index} has non-zero gradients but did not update"
+            );
+        } else {
+            assert!(
+                !changed,
+                "expert {expert_index} changed without a non-zero loss gradient"
+            );
+        }
     }
 }

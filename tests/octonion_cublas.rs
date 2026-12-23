@@ -13,8 +13,7 @@ use octox::layers::octonion_cubecl::{
 fn values(len: usize, multiplier: usize, modulus: usize, divisor: f32) -> Vec<f32> {
     (0..len)
         .map(|index| {
-            ((index.wrapping_mul(multiplier) % modulus) as f32 - modulus as f32 / 2.0)
-                / divisor
+            ((index.wrapping_mul(multiplier) % modulus) as f32 - modulus as f32 / 2.0) / divisor
         })
         .collect()
 }
@@ -42,7 +41,6 @@ fn relative_l2(actual: &[f32], expected: &[f32]) -> f64 {
         .sum::<f64>();
     difference.sqrt() / reference.sqrt().max(1.0e-12)
 }
-
 
 fn average_forward_ms<F>(run: F) -> f64
 where
@@ -84,13 +82,11 @@ fn cublas_gemm_matches_fp32_reference_and_preserves_octonion_gradients() {
         let weight_values = values(8 * out_groups * in_groups, 17, 71, 79.0);
         let upstream_values = values(batch * out_features, 19, 73, 83.0);
 
-        let input = Tensor::<2>::from_data(
-            TensorData::new(input_values, [batch, in_features]),
-            &device,
-        )
-        .autodiff()
-        .with_gradient_checkpointing_strategy(strategy)
-        .require_grad();
+        let input =
+            Tensor::<2>::from_data(TensorData::new(input_values, [batch, in_features]), &device)
+                .autodiff()
+                .with_gradient_checkpointing_strategy(strategy)
+                .require_grad();
         let weights = Tensor::<3>::from_data(
             TensorData::new(weight_values, [8, out_groups, in_groups]),
             &device,
@@ -116,16 +112,12 @@ fn cublas_gemm_matches_fp32_reference_and_preserves_octonion_gradients() {
         );
 
         let gradients = (output * upstream.clone()).sum().backward();
-        let expected_dx = octonion_backward_dx_cuda(
-            upstream.clone().inner(),
-            weights.clone().inner(),
-        )
-        .expect("FP32 dX reference");
-        let expected_dw = octonion_backward_dw_cuda(
-            input.clone().inner(),
-            upstream.clone().inner(),
-        )
-        .expect("FP32 dW reference");
+        let expected_dx =
+            octonion_backward_dx_cuda(upstream.clone().inner(), weights.clone().inner())
+                .expect("FP32 dX reference");
+        let expected_dw =
+            octonion_backward_dw_cuda(input.clone().inner(), upstream.clone().inner())
+                .expect("FP32 dW reference");
         let actual_dx = read(input.grad(&gradients).expect("input gradient"));
         let actual_dw = weights
             .grad(&gradients)

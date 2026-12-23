@@ -1,14 +1,56 @@
 use burn::prelude::*;
 use octox::{
-    data::wiki::{DatasetSplit, load_dataset, load_manifest, load_tokenizer},
+    data::wiki::{
+        DatasetSplit, PrepareOptions, load_dataset, load_manifest, load_tokenizer, prepare_dataset,
+    },
     models::{
         generation::greedy_generate,
         transformer::{OctonionTransformer, OctonionTransformerConfig},
     },
 };
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-const DATA_DIR: &str = "data/processed/wiki_en";
+static TEST_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn test_data_dir() -> &'static Path {
+    TEST_DATA_DIR
+        .get_or_init(|| {
+            let root = std::env::temp_dir().join(format!(
+                "octox-stage7-fixture-{}",
+                std::process::id()
+            ));
+            let output_dir = root.join("wiki_en");
+            std::fs::create_dir_all(&root).expect("create Stage 7 fixture directory");
+
+            let source_path = root.join("fixture.txt");
+            let mut source = String::new();
+            for index in 0..16 {
+                // Unique, sufficiently long documents keep the fixture deterministic
+                // while exercising the real BPE/token-file/manifest pipeline.
+                source.push_str(&format!(
+                    "Document {index}: alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu.\n"
+                ));
+            }
+            std::fs::write(&source_path, source).expect("write Stage 7 fixture source");
+
+            prepare_dataset(PrepareOptions {
+                source_path,
+                output_dir: output_dir.clone(),
+                sequence_length: SEQUENCE_LENGTH,
+                validation_documents: 4,
+                split_seed: 20_260_326,
+                vocabulary_size: 260,
+                expected_document_count: Some(16),
+            })
+            .expect("prepare deterministic Stage 7 fixture");
+
+            output_dir
+        })
+        .as_path()
+}
+
 const SEQUENCE_LENGTH: usize = 128;
 const BATCH_SIZE: usize = 8;
 
@@ -23,7 +65,8 @@ fn tensor_values(tensor: Tensor<2, burn::tensor::Int>) -> Vec<i32> {
 #[test]
 fn sampler_resume_position_matches_uninterrupted_batches_and_validation_order() {
     let device = Device::cuda(0);
-    let (_, train) = load_dataset(DATA_DIR, DatasetSplit::Train).expect("load verified train data");
+    let (_, train) =
+        load_dataset(test_data_dir(), DatasetSplit::Train).expect("load verified train data");
     let mut uninterrupted = train
         .batches_for_epoch(SEQUENCE_LENGTH, BATCH_SIZE, 7719, 3, &device)
         .expect("create epoch iterator");
@@ -37,8 +80,8 @@ fn sampler_resume_position_matches_uninterrupted_batches_and_validation_order() 
     let actual_second = tensor_values(resumed.next().expect("resumed second batch"));
     assert_eq!(expected_second, actual_second);
 
-    let (_, validation) =
-        load_dataset(DATA_DIR, DatasetSplit::Validation).expect("load verified validation data");
+    let (_, validation) = load_dataset(test_data_dir(), DatasetSplit::Validation)
+        .expect("load verified validation data");
     let first_epoch_zero = validation
         .batches_for_epoch(SEQUENCE_LENGTH, BATCH_SIZE, 7719, 0, &device)
         .expect("validation epoch zero")
@@ -57,7 +100,8 @@ fn sampler_resume_position_matches_uninterrupted_batches_and_validation_order() 
 
 #[test]
 fn fixed_seed_produces_identical_first_1000_training_batches() {
-    let (_, train) = load_dataset(DATA_DIR, DatasetSplit::Train).expect("load verified train data");
+    let (_, train) =
+        load_dataset(test_data_dir(), DatasetSplit::Train).expect("load verified train data");
     let fingerprint = || {
         let device = Device::cuda(0);
         let mut epoch = 0;
@@ -101,19 +145,23 @@ fn fixed_seed_produces_identical_first_1000_training_batches() {
 
 #[test]
 fn greedy_generation_is_repeatable_and_never_emits_pad_or_eos() {
-    let manifest = load_manifest(DATA_DIR).expect("load checked tokenizer manifest");
-    let tokenizer = load_tokenizer(DATA_DIR, &manifest).expect("load exact dataset tokenizer");
+    let manifest = load_manifest(test_data_dir()).expect("load checked tokenizer manifest");
+    let tokenizer =
+        load_tokenizer(test_data_dir(), &manifest).expect("load exact dataset tokenizer");
     let device = Device::cuda(0);
     device.seed(87);
     let config = OctonionTransformerConfig {
         vocab_size: manifest.vocabulary_size,
         d_model: 16,
         n_heads: 2,
-        seq_len: 32,
+        seq_len: 128,
         d_ff: 64,
         n_layers: 1,
         pad_token_id: manifest.special_tokens.pad as usize,
         tie_weights: false,
+        moe_enabled: false,
+        moe_experts: 4,
+        moe_start_layer: 0,
     };
     let model = OctonionTransformer::new(config, &device).expect("create inference model");
     let first = greedy_generate(
@@ -121,7 +169,7 @@ fn greedy_generation_is_repeatable_and_never_emits_pad_or_eos() {
         &tokenizer,
         "A deterministic generation prompt",
         4,
-        32,
+        128,
         manifest.special_tokens.pad,
         manifest.special_tokens.bos,
         manifest.special_tokens.eos,
@@ -133,7 +181,7 @@ fn greedy_generation_is_repeatable_and_never_emits_pad_or_eos() {
         &tokenizer,
         "A deterministic generation prompt",
         4,
-        32,
+        128,
         manifest.special_tokens.pad,
         manifest.special_tokens.bos,
         manifest.special_tokens.eos,

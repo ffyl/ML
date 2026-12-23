@@ -1,0 +1,2376 @@
+#[allow(dead_code)]
+#[path = "octox_train.rs"]
+mod trainer;
+
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use burn::prelude::Device;
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use octox::{
+    data::wiki::{BOS_ID, EOS_ID, PAD_ID},
+    models::generation::{greedy_generate, load_inference_checkpoint},
+};
+use ratatui::{
+    Frame, Terminal,
+    backend::CrosstermBackend,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+};
+use tokenizers::Tokenizer;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Settings {
+    data: String,
+    output: String,
+    batch: usize,
+    epochs: usize,
+    lr: f64,
+    warmup: usize,
+    val_interval: usize,
+    val_batches: usize,
+    seed: u64,
+    tied: bool,
+    checkpoint: bool,
+    kernel: String,
+    moe: bool,
+    moe_experts: usize,
+    moe_start_layer: usize,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            data: "data/processed/wiki_en".into(),
+            output: "target/octox_run".into(),
+            batch: 16,
+            epochs: 1,
+            lr: 0.001,
+            warmup: 500,
+            val_interval: 1000,
+            val_batches: 32,
+            seed: 12345,
+            tied: true,
+            checkpoint: true,
+            kernel: "dense_fp16_cublas".into(),
+            moe: false,
+            moe_experts: 4,
+            moe_start_layer: 2,
+        }
+    }
+}
+
+struct DataInfo {
+    tokens: u64,
+    validation: u64,
+    windows: u64,
+    docs: u64,
+    vocab: u64,
+    seq: u64,
+    train_sha256: String,
+}
+fn field(v: &serde_json::Value, path: &[&str]) -> u64 {
+    path.iter()
+        .try_fold(v, |x, k| x.get(*k))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0)
+}
+fn data_info(path: &str) -> Result<DataInfo, String> {
+    let p = Path::new(path).join("manifest.json");
+    let raw = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let d = DataInfo {
+        tokens: field(&v, &["train", "content_token_count"]),
+        validation: field(&v, &["validation", "content_token_count"]),
+        windows: field(&v, &["train", "window_count"]),
+        docs: field(&v, &["train", "document_count"]),
+        vocab: field(&v, &["vocabulary_size"]),
+        seq: field(&v, &["windowing", "sequence_length"]),
+        train_sha256: v
+            .get("train")
+            .and_then(|x| x.get("artifact_sha256"))
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    if d.tokens == 0 || d.windows == 0 {
+        return Err("manifest has no training tokens/windows".into());
+    }
+    Ok(d)
+}
+fn model_parameter_count(data: &DataInfo, tied_embeddings: bool, settings: &Settings) -> u64 {
+    let d_model = trainer::D_MODEL as u64;
+    let d_ff = trainer::D_FF as u64;
+    let layers = trainer::LAYERS as u64;
+    let vocab = data.vocab;
+    let sequence = data.seq;
+
+    // OctonionLinear stores [8, out_features / 8, in_features / 8].
+    let octonion_linear = |input: u64, output: u64| 8 * (output / 8) * (input / 8);
+    let qkv = octonion_linear(d_model, 3 * d_model);
+    let attention_output = octonion_linear(d_model, d_model);
+    let ffn_expand = octonion_linear(d_model, d_ff);
+    let ffn_contract = octonion_linear(d_ff, d_model);
+    let block_norms = 2 * d_model;
+    let block_parameters = qkv + attention_output + ffn_expand + ffn_contract + block_norms;
+
+    let token_embeddings = vocab * d_model;
+    let position_embeddings = sequence * d_model;
+    let lm_head = if tied_embeddings { 0 } else { vocab * d_model };
+    let final_norm = d_model;
+
+    let dense_total =
+        token_embeddings + position_embeddings + lm_head + layers * block_parameters + final_norm;
+    if settings.moe {
+        let moe_layers = trainer::LAYERS.saturating_sub(settings.moe_start_layer) as u64;
+        let extra_experts = settings.moe_experts.saturating_sub(1) as u64;
+        let router = d_model * settings.moe_experts as u64 + settings.moe_experts as u64;
+        dense_total + moe_layers * (extra_experts * (ffn_expand + ffn_contract) + router)
+    } else {
+        dense_total
+    }
+}
+
+fn model_active_parameter_count(
+    data: &DataInfo,
+    tied_embeddings: bool,
+    settings: &Settings,
+) -> u64 {
+    let dense_settings = Settings {
+        moe: false,
+        ..settings.clone()
+    };
+    let base = model_parameter_count(data, tied_embeddings, &dense_settings);
+    if !settings.moe {
+        return base;
+    }
+    let router_per_layer =
+        trainer::D_MODEL as u64 * settings.moe_experts as u64 + settings.moe_experts as u64;
+    base + trainer::LAYERS.saturating_sub(settings.moe_start_layer) as u64 * router_per_layer
+}
+
+fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> {
+    let mut roots = vec![Path::new("target").to_path_buf()];
+    if let Some(parent) = Path::new(&settings.output).parent() {
+        roots.push(if parent.as_os_str().is_empty() {
+            Path::new(".").to_path_buf()
+        } else {
+            parent.to_path_buf()
+        });
+    }
+    roots.sort();
+    roots.dedup();
+
+    let mut candidates = Vec::new();
+    for root in roots {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let config_path = path.join("run.json");
+            let Ok(config_text) = fs::read_to_string(config_path) else {
+                continue;
+            };
+            let Ok(config) = serde_json::from_str::<serde_json::Value>(&config_text) else {
+                continue;
+            };
+
+            let matches = config.get("train_artifact_sha256").and_then(|v| v.as_str())
+                == Some(data.train_sha256.as_str())
+                && config.get("batch_size").and_then(|v| v.as_u64()) == Some(settings.batch as u64)
+                && config.get("sequence_length").and_then(|v| v.as_u64()) == Some(data.seq)
+                && config.get("d_model").and_then(|v| v.as_u64()) == Some(trainer::D_MODEL as u64)
+                && config.get("d_ff").and_then(|v| v.as_u64()) == Some(trainer::D_FF as u64)
+                && config.get("layers").and_then(|v| v.as_u64()) == Some(trainer::LAYERS as u64)
+                && config.get("heads").and_then(|v| v.as_u64()) == Some(trainer::HEADS as u64)
+                && config.get("tie_weights").and_then(|v| v.as_bool()) == Some(settings.tied)
+                && config
+                    .get("gradient_checkpointing")
+                    .and_then(|v| v.as_bool())
+                    == Some(settings.checkpoint)
+                && config
+                    .get("octonion_forward_kernel")
+                    .and_then(|v| v.as_str())
+                    == Some(settings.kernel.as_str())
+                && config
+                    .get("moe_enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    == settings.moe
+                && config
+                    .get("moe_experts")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(4)
+                    == settings.moe_experts as u64
+                && config
+                    .get("moe_start_layer")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    == if settings.moe {
+                        settings.moe_start_layer as u64
+                    } else {
+                        0
+                    };
+            if !matches {
+                continue;
+            }
+
+            let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            candidates.push((modified, path));
+        }
+    }
+    candidates.sort_by_key(|(modified, _)| *modified);
+    for (_, path) in candidates.into_iter().rev() {
+        let metrics_path = path.join("metrics.jsonl");
+        let Ok(content) = fs::read_to_string(metrics_path) else {
+            continue;
+        };
+        for line in content.lines().rev() {
+            let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if let Some(rate) = row
+                .get("targets_per_second")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                return Some(rate);
+            }
+        }
+        let summary_path = path.join("summary.json");
+        if let Ok(summary) = fs::read_to_string(summary_path) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&summary) {
+                if let Some(rate) = value
+                    .get("average_training_targets_per_second")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    return Some(rate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn format_duration(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "unavailable".into();
+    }
+    let total = seconds.round() as u64;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn fmt(n: u64) -> String {
+    let raw = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in raw.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+fn save(settings: &Settings) {
+    let _ = fs::create_dir_all("target");
+    if let Ok(bytes) = serde_json::to_vec_pretty(settings) {
+        let _ = fs::write("target/octox_tui.json", bytes);
+    }
+}
+fn toggle(settings: &mut Settings, selected: usize) {
+    match selected {
+        9 => {
+            settings.kernel = match settings.kernel.as_str() {
+                "dense_fp16_cublas" => "dense_fp16".into(),
+                "dense_fp16" => "dense_bf16_cublas".into(),
+                "dense_bf16_cublas" => "dense_bf16".into(),
+                "dense_bf16" => "baseline".into(),
+                _ => "dense_fp16_cublas".into(),
+            }
+        }
+        10 => settings.tied = !settings.tied,
+        11 => settings.checkpoint = !settings.checkpoint,
+        12 => settings.moe = !settings.moe,
+        _ => {}
+    }
+}
+fn setting_rows(s: &Settings) -> Vec<(&'static str, String)> {
+    vec![
+        ("Dataset directory", s.data.clone()),
+        ("Output directory", s.output.clone()),
+        ("Batch size", s.batch.to_string()),
+        ("Epochs", s.epochs.to_string()),
+        ("Learning rate", s.lr.to_string()),
+        ("Warmup steps", s.warmup.to_string()),
+        ("Validation interval", s.val_interval.to_string()),
+        (
+            "Validation batches",
+            if s.val_batches == 0 {
+                "Full split".into()
+            } else {
+                s.val_batches.to_string()
+            },
+        ),
+        ("Random seed", s.seed.to_string()),
+        ("Forward kernel / precision", s.kernel.clone()),
+        ("Tied embeddings", if s.tied { "ON" } else { "OFF" }.into()),
+        (
+            "Activation checkpointing",
+            if s.checkpoint { "BALANCED" } else { "OFF" }.into(),
+        ),
+        ("Sparse MoE", if s.moe { "TOP-1 ON" } else { "OFF" }.into()),
+        ("MoE experts", s.moe_experts.to_string()),
+        ("First MoE layer (0-based)", s.moe_start_layer.to_string()),
+    ]
+}
+fn edit_setting(
+    settings: &mut Settings,
+    index: usize,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> io::Result<()> {
+    let rows = setting_rows(settings);
+    let Some((label, current)) = rows.get(index) else {
+        return Ok(());
+    };
+    if index >= 9 && index != 13 && index != 14 {
+        toggle(settings, index);
+        return Ok(());
+    }
+    let mut value = current.clone();
+    loop {
+        terminal.draw(|frame| {
+            let area = centered_rect(70, 7, frame.area());
+            frame.render_widget(Clear, area);
+            let block = Block::default()
+                .title(format!(" Edit {label} "))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan));
+            let paragraph = Paragraph::new(vec![
+                Line::from(value.as_str()),
+                Line::from(Span::styled(
+                    "Enter: apply   Esc: cancel",
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ])
+            .block(block);
+            frame.render_widget(paragraph, area);
+            frame.set_cursor_position((area.x + 1 + value.chars().count() as u16, area.y + 2));
+        })?;
+        if let Event::Key(key) = event::read()? {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match key.code {
+                KeyCode::Esc => break,
+                KeyCode::Enter => {
+                    match index {
+                        0 => settings.data = value,
+                        1 => settings.output = value,
+                        2 => {
+                            if let Ok(v) = value.parse() {
+                                settings.batch = v;
+                            }
+                        }
+                        3 => {
+                            if let Ok(v) = value.parse() {
+                                settings.epochs = v;
+                            }
+                        }
+                        4 => {
+                            if let Ok(v) = value.parse() {
+                                settings.lr = v;
+                            }
+                        }
+                        5 => {
+                            if let Ok(v) = value.parse() {
+                                settings.warmup = v;
+                            }
+                        }
+                        6 => {
+                            if let Ok(v) = value.parse() {
+                                settings.val_interval = v;
+                            }
+                        }
+                        7 => {
+                            if let Ok(v) = value.parse() {
+                                settings.val_batches = v;
+                            }
+                        }
+                        8 => {
+                            if let Ok(v) = value.parse() {
+                                settings.seed = v;
+                            }
+                        }
+                        13 => {
+                            if let Ok(v) = value.parse::<usize>() {
+                                if (2..=16).contains(&v) {
+                                    settings.moe_experts = v;
+                                }
+                            }
+                        }
+                        14 => {
+                            if let Ok(v) = value.parse::<usize>() {
+                                settings.moe_start_layer = v;
+                            }
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    value.push(ch)
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(height.min(area.height)),
+            Constraint::Min(0),
+        ])
+        .split(Rect::new(
+            area.x,
+            area.y + area.height.saturating_sub(height) / 2,
+            area.width,
+            height.min(area.height),
+        ));
+    let width = area.width.saturating_mul(percent_x) / 100;
+    Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        vertical[0].y,
+        width,
+        vertical[0].height,
+    )
+}
+
+#[derive(Clone)]
+struct CheckpointEntry {
+    name: String,
+    step: usize,
+    size_bytes: u64,
+    is_best: bool,
+}
+
+fn checkpoint_step(name: &str) -> Option<usize> {
+    let suffix = name.strip_prefix("checkpoint-")?;
+    let digits = suffix
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>();
+    if digits.is_empty() {
+        return None;
+    }
+    let remainder = &suffix[digits.len()..];
+    if !remainder.is_empty() && !remainder.starts_with('_') {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn directory_size(path: &Path) -> io::Result<u64> {
+    let mut total = 0u64;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            total = total.saturating_add(directory_size(&entry.path())?);
+        } else if kind.is_file() {
+            total = total.saturating_add(entry.metadata()?.len());
+        }
+    }
+    Ok(total)
+}
+
+fn best_checkpoint_step(output_dir: &Path) -> Option<usize> {
+    if let Ok(raw) = fs::read_to_string(output_dir.join("summary.json")) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(step) = value.get("best_validation_step").and_then(|v| v.as_u64()) {
+                return usize::try_from(step).ok();
+            }
+        }
+    }
+    let metrics = fs::read_to_string(output_dir.join("metrics.jsonl")).ok()?;
+    metrics
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|row| {
+            let step = usize::try_from(row.get("step")?.as_u64()?).ok()?;
+            let loss = row.get("validation_loss")?.as_f64()?;
+            loss.is_finite().then_some((step, loss))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(step, _)| step)
+}
+
+fn checkpoint_step_exists(output_dir: &Path, step: usize) -> bool {
+    fs::read_dir(output_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+                && entry.file_name().to_str().and_then(checkpoint_step) == Some(step)
+        })
+}
+
+fn checkpoint_entries(output_dir: &Path) -> io::Result<Vec<CheckpointEntry>> {
+    if !output_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let best = best_checkpoint_step(output_dir);
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(output_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(step) = checkpoint_step(name) else {
+            continue;
+        };
+        entries.push(CheckpointEntry {
+            name: name.to_owned(),
+            step,
+            size_bytes: directory_size(&entry.path())?,
+            is_best: false,
+        });
+    }
+    entries.sort_by(|a, b| a.step.cmp(&b.step).then_with(|| a.name.cmp(&b.name)));
+    if let Some(best_step) = best {
+        let canonical = format!("checkpoint-{best_step:06}");
+        let best_index = entries
+            .iter()
+            .position(|entry| entry.step == best_step && entry.name == canonical)
+            .or_else(|| entries.iter().position(|entry| entry.step == best_step));
+        if let Some(index) = best_index {
+            entries[index].is_best = true;
+        }
+    }
+    Ok(entries)
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.2} {}", UNITS[unit])
+}
+
+fn render_checkpoint_manager(
+    frame: &mut Frame,
+    output_dir: &Path,
+    entries: &[CheckpointEntry],
+    selected: usize,
+    message: &str,
+) {
+    let area = frame.area();
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(6),
+            Constraint::Length(3),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " OCTOX ",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("CHECKPOINT MANAGER"),
+        ]))
+        .block(Block::default().borders(Borders::BOTTOM)),
+        outer[0],
+    );
+
+    let total = entries
+        .iter()
+        .fold(0u64, |sum, item| sum.saturating_add(item.size_bytes));
+    let content = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(3)])
+        .split(outer[1]);
+    let info = vec![
+        Line::from(vec![
+            Span::styled("Output: ", Style::default().fg(Color::Cyan)),
+            Span::raw(output_dir.display().to_string()),
+        ]),
+        Line::from(format!(
+            "Checkpoints: {}    Total size: {}",
+            entries.len(),
+            human_bytes(total)
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(info).block(Block::default().title(" STORAGE ").borders(Borders::ALL)),
+        content[0],
+    );
+    let list_area = content[1];
+    let items = if entries.is_empty() {
+        vec![ListItem::new(
+            "No checkpoints found in this output directory.",
+        )]
+    } else {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut spans = vec![
+                    Span::raw(item.name.clone()),
+                    Span::raw(format!("    {}", human_bytes(item.size_bytes))),
+                ];
+                if item.is_best {
+                    spans.push(Span::styled(
+                        "    BEST",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                let style = if index == selected {
+                    Style::default()
+                        .bg(Color::Cyan)
+                        .fg(Color::Black)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(Line::from(spans)).style(style)
+            })
+            .collect()
+    };
+    let mut state = ListState::default();
+    if !entries.is_empty() {
+        state.select(Some(selected.min(entries.len() - 1)));
+    }
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .title(" CHECKPOINTS ")
+                    .borders(Borders::ALL),
+            )
+            .highlight_symbol("› "),
+        list_area,
+        &mut state,
+    );
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(message, Style::default().fg(Color::Yellow))),
+            Line::from(Span::styled(
+                "↑/↓ Select  Enter/R Resume  D Delete  F Refresh  Esc Back",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ])
+        .block(Block::default().borders(Borders::TOP)),
+        outer[2],
+    );
+}
+
+fn checkpoint_manager(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    output_root: &Path,
+    tokenizer_sha256: &str,
+) -> Result<Option<PathBuf>, String> {
+    // Match the Playground: choose a training run first, then a checkpoint
+    // inside that run. This also makes resumed runs discoverable.
+    let runs = inference_runs(output_root, tokenizer_sha256)?;
+    if runs.is_empty() {
+        return Err(format!(
+            "no resumable runs with a matching tokenizer found near {}",
+            output_root.display()
+        ));
+    }
+    let run_rows = runs
+        .iter()
+        .map(|run| {
+            let best = run
+                .checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.is_best)
+                .map(|checkpoint| format!("BEST step {}", checkpoint.step))
+                .unwrap_or_else(|| "BEST unavailable".into());
+            format!(
+                "{}    {} checkpoints    {}    {}",
+                run.label,
+                run.checkpoints.len(),
+                best,
+                run.path.display()
+            )
+        })
+        .collect::<Vec<_>>();
+    let Some(run_index) = choose_inference_item(
+        terminal,
+        "CHECKPOINT MANAGER · SELECT TRAINING RUN",
+        &run_rows,
+    )?
+    else {
+        return Ok(None);
+    };
+    let output_dir = runs[run_index].path.as_path();
+    let mut selected = 0usize;
+    let mut message = format!(
+        "Run: {}. Best checkpoint is protected from manual deletion.",
+        runs[run_index].label
+    );
+    let mut entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
+    loop {
+        terminal
+            .draw(|frame| {
+                render_checkpoint_manager(frame, output_dir, &entries, selected, &message)
+            })
+            .map_err(|e| e.to_string())?;
+        if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
+            continue;
+        }
+        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(None),
+            KeyCode::Enter | KeyCode::Char('r') | KeyCode::Char('R') if !entries.is_empty() => {
+                let item = &entries[selected.min(entries.len() - 1)];
+                let path = output_dir.join(&item.name);
+                let missing = ["checkpoint.json", "model.bpk", "optimizer.bpk"]
+                    .iter()
+                    .find(|filename| !path.join(filename).is_file());
+                if let Some(filename) = missing {
+                    message = format!("{} is not resumable: missing {filename}.", item.name);
+                } else {
+                    return Ok(Some(path));
+                }
+            }
+            KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Down => selected = (selected + 1).min(entries.len().saturating_sub(1)),
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
+                selected = selected.min(entries.len().saturating_sub(1));
+                message = "Checkpoint list refreshed.".into();
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') if !entries.is_empty() => {
+                let item = &entries[selected.min(entries.len() - 1)];
+                if item.is_best {
+                    message = "Refusing to delete the best-validation checkpoint.".into();
+                    continue;
+                }
+                let step = item.step;
+                let checkpoint_name = item.name.clone();
+                let size = human_bytes(item.size_bytes);
+                let path = output_dir.join(&checkpoint_name);
+                let confirmed = loop {
+                    terminal
+                        .draw(|frame| {
+                            let area = centered_rect(76, 8, frame.area());
+                            frame.render_widget(Clear, area);
+                            let block = Block::default()
+                                .title(" Confirm checkpoint deletion ")
+                                .borders(Borders::ALL)
+                                .border_style(Style::default().fg(Color::Red));
+                            frame.render_widget(
+                                Paragraph::new(vec![
+                                    Line::from(format!("Delete {} ({})?", checkpoint_name, size)),
+                                    Line::from("This removes its model and optimizer state."),
+                                    Line::from("Y: delete permanently    Any other key: cancel"),
+                                ])
+                                .block(block)
+                                .wrap(Wrap { trim: true }),
+                                area,
+                            );
+                        })
+                        .map_err(|e| e.to_string())?;
+                    if let Event::Key(confirm) = event::read().map_err(|e| e.to_string())? {
+                        if confirm.kind != KeyEventKind::Press {
+                            continue;
+                        }
+                        break matches!(confirm.code, KeyCode::Char('y') | KeyCode::Char('Y'));
+                    }
+                };
+                if confirmed {
+                    let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                        message = "Refusing to remove a non-directory checkpoint path.".into();
+                    } else {
+                        fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+                        let summary_path = output_dir.join("summary.json");
+                        if let Ok(raw) = fs::read_to_string(&summary_path) {
+                            if let Ok(mut summary) = serde_json::from_str::<serde_json::Value>(&raw)
+                            {
+                                if let Some(inventory) = summary
+                                    .get_mut("checkpoint_inventory")
+                                    .and_then(|v| v.as_array_mut())
+                                {
+                                    inventory.retain(|item| {
+                                        item.get("step").and_then(|v| v.as_u64())
+                                            != Some(step as u64)
+                                            || checkpoint_step_exists(output_dir, step)
+                                    });
+                                    if let Ok(updated) = serde_json::to_vec_pretty(&summary) {
+                                        let _ = fs::write(&summary_path, updated);
+                                    }
+                                }
+                            }
+                        }
+                        message =
+                            format!("Deleted {}; freed approximately {}.", checkpoint_name, size);
+                        entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
+                        selected = selected.min(entries.len().saturating_sub(1));
+                    }
+                } else {
+                    message = "Deletion cancelled.".into();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn render_inference_playground(
+    frame: &mut Frame,
+    checkpoint: &str,
+    transcript: &str,
+    input: &str,
+    status: &str,
+) {
+    let area = frame.area();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(5),
+            Constraint::Length(3),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " OCTOX ",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("INFERENCE PLAYGROUND"),
+        ]))
+        .block(Block::default().borders(Borders::BOTTOM)),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(transcript).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .title(format!(" MODEL: {checkpoint} "))
+                .borders(Borders::ALL),
+        ),
+        chunks[1],
+    );
+    frame.render_widget(
+        Paragraph::new(input).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .title(" PROMPT (Enter to generate) ")
+                .borders(Borders::ALL),
+        ),
+        chunks[2],
+    );
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(status, Style::default().fg(Color::Yellow))),
+            Line::from(Span::styled(
+                "Type prompt  Enter Generate  Esc Back",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ])
+        .block(Block::default().borders(Borders::TOP)),
+        chunks[3],
+    );
+}
+
+struct InferenceRun {
+    path: std::path::PathBuf,
+    label: String,
+    created: u64,
+    checkpoints: Vec<CheckpointEntry>,
+}
+
+fn inference_runs(root: &Path, tokenizer_sha256: &str) -> Result<Vec<InferenceRun>, String> {
+    let parent = root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = root
+        .file_name()
+        .ok_or("output directory has no final component")?
+        .to_string_lossy();
+    let mut runs = Vec::new();
+    for entry in fs::read_dir(parent)
+        .map_err(|e| format!("{}: {e}", parent.display()))?
+        .flatten()
+    {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name != base
+            && !name
+                .strip_prefix(base.as_ref())
+                .is_some_and(|suffix| suffix.starts_with('_'))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(raw) = fs::read_to_string(path.join("run.json")) else {
+            continue;
+        };
+        let Ok(config) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if config.get("tokenizer_sha256").and_then(|v| v.as_str()) != Some(tokenizer_sha256) {
+            continue;
+        }
+        let checkpoints = checkpoint_entries(&path).map_err(|e| e.to_string())?;
+        if checkpoints.is_empty() {
+            continue;
+        }
+        let label = config
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(name.as_ref())
+            .to_owned();
+        let created = config
+            .get("created_unix_seconds")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        runs.push(InferenceRun {
+            path,
+            label,
+            created,
+            checkpoints,
+        });
+    }
+    runs.sort_by(|a, b| {
+        b.created
+            .cmp(&a.created)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    Ok(runs)
+}
+
+fn choose_inference_item(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    title: &str,
+    rows: &[String],
+) -> Result<Option<usize>, String> {
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut selected = 0usize;
+    loop {
+        terminal
+            .draw(|frame| {
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(3),
+                        Constraint::Min(4),
+                        Constraint::Length(2),
+                    ])
+                    .split(frame.area());
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            " OCTOX ",
+                            Style::default()
+                                .fg(Color::Magenta)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(title),
+                    ]))
+                    .block(Block::default().borders(Borders::BOTTOM)),
+                    chunks[0],
+                );
+                let items = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        let style = if i == selected {
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        };
+                        ListItem::new(row.as_str()).style(style)
+                    })
+                    .collect::<Vec<_>>();
+                let mut state = ListState::default();
+                state.select(Some(selected));
+                frame.render_stateful_widget(
+                    List::new(items)
+                        .block(Block::default().borders(Borders::ALL).title(" SELECT "))
+                        .highlight_symbol("› "),
+                    chunks[1],
+                    &mut state,
+                );
+                frame.render_widget(
+                    Paragraph::new("↑/↓ Select   Enter Confirm   Esc Back")
+                        .block(Block::default().borders(Borders::TOP)),
+                    chunks[2],
+                );
+            })
+            .map_err(|e| e.to_string())?;
+        if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
+            continue;
+        }
+        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(None),
+            KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Down => selected = (selected + 1).min(rows.len() - 1),
+            KeyCode::Enter => return Ok(Some(selected)),
+            _ => {}
+        }
+    }
+}
+
+fn inference_playground(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    settings: &Settings,
+) -> Result<(), String> {
+    let manifest_path = Path::new(&settings.data).join("manifest.json");
+    let manifest_raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest_raw).map_err(|e| e.to_string())?;
+    let tokenizer_sha256 = manifest
+        .get("tokenizer_sha256")
+        .and_then(|v| v.as_str())
+        .ok_or("dataset manifest has no tokenizer SHA-256")?;
+    let runs = inference_runs(Path::new(&settings.output), tokenizer_sha256)?;
+    if runs.is_empty() {
+        return Err(format!(
+            "no runs with checkpoints and a matching tokenizer found near {}",
+            settings.output
+        ));
+    }
+
+    let run_rows = runs
+        .iter()
+        .map(|run| {
+            let best = run
+                .checkpoints
+                .iter()
+                .find(|c| c.is_best)
+                .map(|c| format!("BEST step {}", c.step))
+                .unwrap_or_else(|| "BEST unavailable".into());
+            format!(
+                "{}    {} checkpoints    {}    {}",
+                run.label,
+                run.checkpoints.len(),
+                best,
+                run.path.display()
+            )
+        })
+        .collect::<Vec<_>>();
+    let Some(run_index) = choose_inference_item(
+        terminal,
+        "INFERENCE PLAYGROUND · SELECT TRAINING RUN",
+        &run_rows,
+    )?
+    else {
+        return Ok(());
+    };
+    let run = &runs[run_index];
+    let checkpoint_rows = run
+        .checkpoints
+        .iter()
+        .map(|entry| {
+            format!(
+                "{}    {}{}",
+                entry.name,
+                human_bytes(entry.size_bytes),
+                if entry.is_best { "    BEST" } else { "" }
+            )
+        })
+        .collect::<Vec<_>>();
+    let Some(checkpoint_index) = choose_inference_item(
+        terminal,
+        "INFERENCE PLAYGROUND · SELECT CHECKPOINT",
+        &checkpoint_rows,
+    )?
+    else {
+        return Ok(());
+    };
+    let chosen = &run.checkpoints[checkpoint_index];
+    let checkpoint_path = run.path.join(&chosen.name);
+    let checkpoint_label = format!("{} / {}", run.label, chosen.name);
+
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            frame.render_widget(Clear, area);
+            frame.render_widget(
+                Paragraph::new(format!("Loading {checkpoint_label} onto CUDA device 0...")).block(
+                    Block::default()
+                        .title(" OCTOX INFERENCE ")
+                        .borders(Borders::ALL),
+                ),
+                area,
+            );
+        })
+        .map_err(|e| e.to_string())?;
+    let device = Device::cuda(0);
+    let checkpoint =
+        load_inference_checkpoint(&checkpoint_path, &device).map_err(|e| e.to_string())?;
+    let tokenizer_path = Path::new(&settings.data).join("tokenizer.json");
+    let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| e.to_string())?;
+    if tokenizer.get_vocab_size(true) != checkpoint.run.vocab_size {
+        return Err("dataset tokenizer vocabulary does not match checkpoint".into());
+    }
+    if checkpoint.run.pad_token_id != PAD_ID
+        || tokenizer.token_to_id("<|octox_pad|>") != Some(PAD_ID)
+        || tokenizer.token_to_id("<|octox_bos|>") != Some(BOS_ID)
+        || tokenizer.token_to_id("<|octox_eos|>") != Some(EOS_ID)
+    {
+        return Err("dataset tokenizer special-token IDs do not match the checkpoint".into());
+    }
+    let mut transcript = format!(
+        "Loaded {}\nRun: {}\nModel tensors: {}\nGreedy decoding; max context: {} tokens.\n\n",
+        checkpoint.checkpoint_identity,
+        run.label,
+        checkpoint.model_parameter_tensor_count,
+        checkpoint.run.sequence_length
+    );
+    let mut input = String::new();
+    let mut status =
+        "Inference ready. This is raw causal generation, not instruction-tuned chat.".to_string();
+    loop {
+        terminal
+            .draw(|frame| {
+                render_inference_playground(frame, &checkpoint_label, &transcript, &input, &status)
+            })
+            .map_err(|e| e.to_string())?;
+        if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
+            continue;
+        }
+        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Esc => break,
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Enter => {
+                let prompt = input.trim().to_owned();
+                if prompt.is_empty() {
+                    continue;
+                }
+                input.clear();
+                let encoding = tokenizer
+                    .encode(prompt.as_str(), false)
+                    .map_err(|e| e.to_string())?;
+                let available = checkpoint
+                    .run
+                    .sequence_length
+                    .saturating_sub(encoding.len().saturating_add(1));
+                if available == 0 {
+                    status = format!(
+                        "Prompt is too long for the {}-token context.",
+                        checkpoint.run.sequence_length
+                    );
+                    continue;
+                }
+                let max_new_tokens = available.min(48);
+                status = format!("Generating up to {max_new_tokens} tokens...");
+                terminal
+                    .draw(|frame| {
+                        render_inference_playground(
+                            frame,
+                            &checkpoint_label,
+                            &transcript,
+                            &input,
+                            &status,
+                        )
+                    })
+                    .map_err(|e| e.to_string())?;
+                match greedy_generate(
+                    &checkpoint.model,
+                    &tokenizer,
+                    &prompt,
+                    max_new_tokens,
+                    checkpoint.run.sequence_length,
+                    PAD_ID,
+                    BOS_ID,
+                    EOS_ID,
+                    &device,
+                ) {
+                    Ok(generation) => {
+                        transcript.push_str("PROMPT\n");
+                        transcript.push_str(&prompt);
+                        transcript.push_str("\n\nGENERATION\n");
+                        transcript.push_str(&generation.text);
+                        transcript.push_str(if generation.stopped_on_eos {
+                            "\n\n[EOS]\n\n"
+                        } else {
+                            "\n\n"
+                        });
+                        status = format!("Generated {} tokens.", generation.token_ids.len());
+                    }
+                    Err(error) => status = format!("Generation failed: {error}"),
+                }
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => input.push(ch),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str) {
+    let area = frame.area();
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(3),
+        ])
+        .split(area);
+
+    let header = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " OCTOX ",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("MODEL STUDIO", Style::default().fg(Color::Gray)),
+        Span::raw("                                      "),
+        Span::styled("v0.3  RATATUI", Style::default().fg(Color::DarkGray)),
+    ]))
+    .block(Block::default().borders(Borders::BOTTOM));
+    frame.render_widget(header, outer[0]);
+
+    let project = Paragraph::new(vec![
+        Line::from(vec![
+            Span::styled("Dataset  ", Style::default().fg(Color::Cyan)),
+            Span::raw(settings.data.as_str()),
+        ]),
+        Line::from(vec![
+            Span::styled("Output   ", Style::default().fg(Color::Cyan)),
+            Span::raw(settings.output.as_str()),
+        ]),
+    ])
+    .block(Block::default().title(" PROJECT ").borders(Borders::ALL));
+    frame.render_widget(project, outer[1]);
+
+    let body = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+        .split(outer[2]);
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(34),
+            Constraint::Percentage(33),
+            Constraint::Percentage(33),
+        ])
+        .split(body[0]);
+
+    let dataset = match data_info(&settings.data) {
+        Ok(d) => vec![
+            Line::from(format!("Train tokens       {}", fmt(d.tokens))),
+            Line::from(format!("Validation tokens  {}", fmt(d.validation))),
+            Line::from(format!("Documents          {}", fmt(d.docs))),
+            Line::from(format!("Vocabulary         {}", fmt(d.vocab))),
+            Line::from(format!("Windows            {}", fmt(d.windows))),
+            Line::from(format!("Sequence length    {}", fmt(d.seq))),
+        ],
+        Err(e) => vec![
+            Line::styled("Dataset not ready", Style::default().fg(Color::Red)),
+            Line::from(e),
+            Line::from("Expected manifest.json in dataset directory"),
+        ],
+    };
+    frame.render_widget(
+        Paragraph::new(dataset)
+            .block(
+                Block::default()
+                    .title(" DATASET OVERVIEW ")
+                    .borders(Borders::ALL),
+            )
+            .wrap(Wrap { trim: true }),
+        columns[0],
+    );
+
+    let model = match data_info(&settings.data) {
+        Ok(d) => {
+            let parameters = model_parameter_count(&d, settings.tied, settings);
+            let active_parameters = model_active_parameter_count(&d, settings.tied, settings);
+            vec![
+                Line::from(format!("Total params      {}", fmt(parameters))),
+                Line::from(format!("Active params/token {}", fmt(active_parameters))),
+                Line::from(format!(
+                    "MoE               {}",
+                    if settings.moe {
+                        format!(
+                            "Top-1 / {} experts / layers {}..{}",
+                            settings.moe_experts,
+                            settings.moe_start_layer,
+                            trainer::LAYERS - 1
+                        )
+                    } else {
+                        "OFF".into()
+                    }
+                )),
+                Line::from(format!(
+                    "FP32 model weights {}",
+                    human_bytes(parameters.saturating_mul(4))
+                )),
+                Line::from(format!(
+                    "FP16 equivalent   {}",
+                    human_bytes(parameters.saturating_mul(2))
+                )),
+                Line::from(format!(
+                    "D model / FFN     {} / {}",
+                    trainer::D_MODEL,
+                    trainer::D_FF
+                )),
+                Line::from(format!(
+                    "Layers / Heads    {} / {}",
+                    trainer::LAYERS,
+                    trainer::HEADS
+                )),
+                Line::from(format!("Vocabulary        {}", fmt(d.vocab))),
+                Line::from(format!("Context           {}", fmt(d.seq))),
+                Line::from(format!(
+                    "LM embeddings     {}",
+                    if settings.tied { "TIED" } else { "UNTIED" }
+                )),
+                Line::from("Training is FP32; excludes optimizer and activations."),
+            ]
+        }
+        Err(_) => vec![Line::from(
+            "Model estimate unavailable until dataset manifest is valid.",
+        )],
+    };
+    frame.render_widget(
+        Paragraph::new(model)
+            .block(
+                Block::default()
+                    .title(" MODEL CONFIGURATION ")
+                    .borders(Borders::ALL),
+            )
+            .wrap(Wrap { trim: true }),
+        columns[1],
+    );
+
+    let estimate = match data_info(&settings.data) {
+        Ok(d) => {
+            let updates_per_epoch = d.windows.div_ceil(settings.batch.max(1) as u64);
+            let updates = updates_per_epoch.saturating_mul(settings.epochs as u64);
+            // Each document contributes one EOS target in addition to its content tokens.
+            let targets_per_epoch = d.tokens.saturating_add(d.docs);
+            let speed = matching_training_speed(&d, settings);
+            let per_epoch = speed.map(|rate| format_duration(targets_per_epoch as f64 / rate));
+            let total_eta = speed.map(|rate| {
+                format_duration(targets_per_epoch as f64 * settings.epochs as f64 / rate)
+            });
+            vec![
+                Line::from(format!("Epochs                 {}", settings.epochs)),
+                Line::from(format!(
+                    "Steps per epoch        ~{}",
+                    fmt(updates_per_epoch)
+                )),
+                Line::from(format!("Total optimizer steps  ~{}", fmt(updates))),
+                Line::from(format!(
+                    "Train targets / epoch  ~{}",
+                    fmt(targets_per_epoch)
+                )),
+                Line::from(format!(
+                    "Time per full epoch    {}",
+                    per_epoch.unwrap_or_else(|| "needs matching run".into())
+                )),
+                Line::from(format!(
+                    "All epochs estimate    {}",
+                    total_eta.unwrap_or_else(|| "needs matching run".into())
+                )),
+                Line::from(if speed.is_some() {
+                    "Speed source: matching dataset + model + batch + kernel"
+                } else {
+                    "ETA unavailable: run this exact configuration once to calibrate."
+                }),
+            ]
+        }
+        Err(_) => vec![Line::from("Training estimate unavailable")],
+    };
+    frame.render_widget(
+        Paragraph::new(estimate)
+            .block(
+                Block::default()
+                    .title(" TRAINING ESTIMATE ")
+                    .borders(Borders::ALL),
+            )
+            .wrap(Wrap { trim: true }),
+        columns[2],
+    );
+
+    let config_area = body[1];
+    let config_rows = setting_rows(settings);
+    let items: Vec<ListItem> = config_rows
+        .iter()
+        .enumerate()
+        .map(|(i, (name, value))| {
+            let style = if i == selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {:<25} ", name), style),
+                Span::styled(value.as_str(), style),
+            ]))
+            .style(style)
+        })
+        .collect();
+    let mut list_state = ListState::default();
+    list_state.select(Some(selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .title(" TRAINING CONFIGURATION ")
+                    .borders(Borders::ALL),
+            )
+            .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black))
+            .highlight_symbol("› "),
+        config_area,
+        &mut list_state,
+    );
+
+    let footer = Paragraph::new(vec![
+        Line::from(Span::styled(message, Style::default().fg(Color::Green))),
+        Line::from(Span::styled("↑/↓ Navigate  Enter Edit  Space Toggle  S Start  A Attach  C Checkpoints  I Inference  Q Quit",
+            Style::default().fg(Color::DarkGray))),
+    ]).block(Block::default().borders(Borders::TOP));
+    frame.render_widget(footer, outer[3]);
+}
+#[derive(Default)]
+struct LiveMetrics {
+    step: usize,
+    epoch: u64,
+    train_loss: Option<f64>,
+    validation_loss: Option<f64>,
+    targets_per_second: Option<f64>,
+    elapsed_seconds: f64,
+    cuda_used_mib: Option<u64>,
+    cuda_free_mib: Option<u64>,
+}
+fn newest_run_dir(root: &Path, started: std::time::SystemTime) -> Option<std::path::PathBuf> {
+    let parent = root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = root.file_name()?.to_string_lossy();
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(parent).ok()?.flatten() {
+        if !entry.file_type().ok()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name != base
+            && !name
+                .strip_prefix(base.as_ref())
+                .is_some_and(|suffix| suffix.starts_with('_'))
+        {
+            continue;
+        }
+        let p = entry.path();
+        if !p.join("run.json").is_file() {
+            continue;
+        }
+        let modified = entry.metadata().ok()?.modified().ok()?;
+        if modified >= started {
+            candidates.push((modified, p));
+        }
+    }
+    candidates.sort_by_key(|(time, _)| *time);
+    candidates.pop().map(|(_, path)| path)
+}
+fn live_metrics(path: &Path) -> (LiveMetrics, Vec<f64>) {
+    let mut current = LiveMetrics::default();
+    let mut losses = Vec::new();
+    let Ok(raw) = fs::read_to_string(path.join("metrics.jsonl")) else {
+        return (current, losses);
+    };
+    for line in raw.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        current.step = v
+            .get("step")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(current.step as u64) as usize;
+        current.epoch = v
+            .get("epoch")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(current.epoch);
+        current.train_loss = v
+            .get("train_loss")
+            .and_then(|x| x.as_f64())
+            .or(current.train_loss);
+        current.validation_loss = v
+            .get("validation_loss")
+            .and_then(|x| x.as_f64())
+            .or(current.validation_loss);
+        current.targets_per_second = v
+            .get("targets_per_second")
+            .and_then(|x| x.as_f64())
+            .or(current.targets_per_second);
+        current.elapsed_seconds = v
+            .get("elapsed_seconds")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(current.elapsed_seconds);
+        current.cuda_used_mib = v
+            .get("cuda_device_memory_used_mib")
+            .and_then(|x| x.as_u64())
+            .or(current.cuda_used_mib);
+        current.cuda_free_mib = v
+            .get("cuda_device_memory_free_mib")
+            .and_then(|x| x.as_u64())
+            .or(current.cuda_free_mib);
+        if let Some(loss) = current.train_loss.filter(|x| x.is_finite()) {
+            losses.push(loss);
+        }
+    }
+    (current, losses)
+}
+fn system_memory() -> (Option<u64>, Option<u64>) {
+    let Ok(raw) = fs::read_to_string("/proc/meminfo") else {
+        return (None, None);
+    };
+    let mut total = None;
+    let mut available = None;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("MemTotal:") => total = parts.next().and_then(|x| x.parse::<u64>().ok()),
+            Some("MemAvailable:") => available = parts.next().and_then(|x| x.parse::<u64>().ok()),
+            _ => {}
+        }
+    }
+    (total, available)
+}
+fn process_rss(pid: u32) -> Option<u64> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    raw.lines()
+        .find(|line| line.starts_with("VmRSS:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u64>()
+        .ok()
+        .map(|kb| kb / 1024)
+}
+fn sparkline(values: &[f64], width: usize) -> String {
+    const LEVELS: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let tail = if values.len() > width {
+        &values[values.len() - width..]
+    } else {
+        values
+    };
+    if tail.is_empty() {
+        return "waiting for loss samples…".into();
+    }
+    let min = tail.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = tail.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = (max - min).max(1e-9);
+    tail.iter()
+        .map(|v| LEVELS[(((*v - min) / span * 7.0).round() as usize).min(7)])
+        .collect()
+}
+fn render_training_monitor(
+    frame: &mut Frame,
+    pid: u32,
+    run_dir: Option<&Path>,
+    started: Instant,
+    total_steps: usize,
+    steps_per_epoch: usize,
+    done: bool,
+    error: Option<&str>,
+) {
+    let area = frame.area();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(9),
+            Constraint::Length(5),
+            Constraint::Min(5),
+            Constraint::Length(2),
+        ])
+        .split(area);
+    let (metrics, losses) = run_dir.map(live_metrics).unwrap_or_default();
+    let avg = if losses.is_empty() {
+        None
+    } else {
+        let tail = &losses[losses.len().saturating_sub(100)..];
+        Some(tail.iter().sum::<f64>() / tail.len() as f64)
+    };
+    let (ram_total, ram_available) = system_memory();
+    let rss = process_rss(pid);
+    let pct = (metrics.step as f64 / total_steps.max(1) as f64).clamp(0.0, 1.0);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " OCTOX ",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("TRAINING MONITOR"),
+            Span::raw("   "),
+            Span::styled(
+                if done { "FINISHED" } else { "RUNNING" },
+                Style::default()
+                    .fg(if done { Color::Green } else { Color::Yellow })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]))
+        .block(Block::default().borders(Borders::BOTTOM)),
+        chunks[0],
+    );
+    let ram = match (ram_total, ram_available) {
+        (Some(t), Some(a)) => format!(
+            "RAM {:.2}/{:.2} GiB used · {:.2} GiB available",
+            (t - a) as f64 / 1048576.0,
+            t as f64 / 1048576.0,
+            a as f64 / 1048576.0
+        ),
+        _ => "RAM unavailable".into(),
+    };
+    let gpu = match (metrics.cuda_used_mib, metrics.cuda_free_mib) {
+        (Some(u), Some(f)) => format!("VRAM {} MiB used · {} MiB free (last trainer sample)", u, f),
+        _ => "VRAM waiting for trainer memory sample".into(),
+    };
+    let elapsed = if metrics.elapsed_seconds > 0.0 {
+        metrics.elapsed_seconds
+    } else {
+        started.elapsed().as_secs_f64()
+    };
+    let average_step_seconds = (metrics.step > 0).then_some(elapsed / metrics.step as f64);
+    let steps_done_in_epoch = if metrics.step == 0 {
+        0
+    } else {
+        (metrics.step - 1) % steps_per_epoch.max(1) + 1
+    };
+    let epoch_elapsed = average_step_seconds.map(|v| v * steps_done_in_epoch as f64);
+    let epoch_remaining = average_step_seconds
+        .map(|v| v * steps_per_epoch.saturating_sub(steps_done_in_epoch) as f64);
+    let total_remaining =
+        average_step_seconds.map(|v| v * total_steps.saturating_sub(metrics.step) as f64);
+    let mut top = vec![
+        Line::from(format!(
+            "Step {:>7}/{}   {:>5.1}%   Epoch {}   {:.1} tok/s",
+            metrics.step,
+            total_steps,
+            pct * 100.0,
+            metrics.epoch + 1,
+            metrics.targets_per_second.unwrap_or(0.0)
+        )),
+        Line::from(format!(
+            "Epoch time: {} elapsed · {} remaining",
+            epoch_elapsed
+                .map(format_duration)
+                .unwrap_or_else(|| "—".into()),
+            epoch_remaining
+                .map(format_duration)
+                .unwrap_or_else(|| "—".into())
+        )),
+        Line::from(format!(
+            "Total time: {} elapsed · ETA {}",
+            format_duration(elapsed),
+            total_remaining
+                .map(format_duration)
+                .unwrap_or_else(|| "—".into())
+        )),
+        Line::from(format!(
+            "Raw loss: {:>9}     AVG100: {:>9}     Validation: {:>9}",
+            metrics
+                .train_loss
+                .map(|x| format!("{x:.5}"))
+                .unwrap_or("—".into()),
+            avg.map(|x| format!("{x:.5}")).unwrap_or("—".into()),
+            metrics
+                .validation_loss
+                .map(|x| format!("{x:.5}"))
+                .unwrap_or("—".into())
+        )),
+        Line::from(ram),
+        Line::from(format!(
+            "Training process RSS: {}",
+            rss.map(|x| format!("{x} MiB")).unwrap_or("N/A".into())
+        )),
+        Line::from(gpu),
+    ];
+    if let Some(e) = error {
+        top.push(Line::styled(e, Style::default().fg(Color::Red)));
+    }
+    frame.render_widget(
+        Paragraph::new(top).block(
+            Block::default()
+                .title(" LIVE STATUS ")
+                .borders(Borders::ALL),
+        ),
+        chunks[1],
+    );
+    let progress = format!(
+        "[{}{}] {:.1}%",
+        "█".repeat((pct * 40.0) as usize),
+        "░".repeat(40 - (pct * 40.0) as usize),
+        pct * 100.0
+    );
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(progress),
+            Line::from(format!(
+                "Output: {}",
+                run_dir
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "initializing run directory…".into())
+            )),
+        ])
+        .block(Block::default().title(" PROGRESS ").borders(Borders::ALL)),
+        chunks[2],
+    );
+    let graph = sparkline(&losses, area.width.saturating_sub(4) as usize);
+    frame.render_widget(Paragraph::new(vec![Line::from(graph),Line::from("Loss history · last 100 samples are averaged for AVG100; raw loss remains untouched."),Line::from("AVG100 is display-only and does not affect gradients, optimizer, or BEST selection.")]).block(Block::default().title(" LOSS GRAPH ").borders(Borders::ALL)),chunks[3]);
+    frame.render_widget(
+        Paragraph::new(if done {
+            "Training process exited. Press any key to return."
+        } else {
+            "Monitoring live metrics · press Q to detach (training continues)."
+        }),
+        chunks[4],
+    );
+}
+fn training_monitor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    child: &mut std::process::Child,
+    root: &Path,
+    start_wall: std::time::SystemTime,
+    total_steps: usize,
+    steps_per_epoch: usize,
+) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        let run_dir = newest_run_dir(root, start_wall);
+        let status = child.try_wait().map_err(|e| e.to_string())?;
+        let done = status.is_some();
+        terminal
+            .draw(|frame| {
+                render_training_monitor(
+                    frame,
+                    child.id(),
+                    run_dir.as_deref(),
+                    started,
+                    total_steps,
+                    steps_per_epoch,
+                    done,
+                    None,
+                )
+            })
+            .map_err(|e| e.to_string())?;
+        if done {
+            if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
+                let _ = event::read().map_err(|e| e.to_string())?;
+                break;
+            }
+        } else if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
+            if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
+                if key.kind == KeyEventKind::Press
+                    && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
+                {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ActiveTraining {
+    pid: u32,
+    output: String,
+    total_steps: usize,
+    steps_per_epoch: usize,
+}
+
+fn active_training_path() -> std::path::PathBuf {
+    Path::new("target").join("octox_active_training.json")
+}
+fn save_active_training(session: &ActiveTraining) -> Result<(), String> {
+    fs::create_dir_all("target").map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(session).map_err(|e| e.to_string())?;
+    fs::write(active_training_path(), bytes).map_err(|e| e.to_string())
+}
+fn read_active_training() -> Option<ActiveTraining> {
+    let raw = fs::read_to_string(active_training_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+fn process_is_running(pid: u32) -> bool {
+    let stat_path = Path::new("/proc").join(pid.to_string()).join("stat");
+    let Ok(stat) = fs::read_to_string(stat_path) else {
+        return false;
+    };
+    let active_state = stat
+        .rsplit_once(')')
+        .and_then(|(_, tail)| tail.split_whitespace().next())
+        .is_some_and(|state| state != "Z" && state != "X");
+    let command_line = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("cmdline"))
+        .unwrap_or_default();
+    active_state && command_line.contains("--cli-internal")
+}
+
+fn attach_active_training(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> Result<bool, String> {
+    let Some(session) = read_active_training() else {
+        return Ok(false);
+    };
+    if !process_is_running(session.pid) {
+        let _ = fs::remove_file(active_training_path());
+        return Ok(false);
+    }
+    attached_training_monitor(terminal, &session)?;
+    if !process_is_running(session.pid) {
+        let _ = fs::remove_file(active_training_path());
+    }
+    Ok(true)
+}
+
+fn attached_training_monitor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    session: &ActiveTraining,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let root = Path::new(&session.output);
+    loop {
+        let run_dir = newest_run_dir(root, std::time::UNIX_EPOCH);
+        let done = !process_is_running(session.pid);
+        terminal
+            .draw(|frame| {
+                render_training_monitor(
+                    frame,
+                    session.pid,
+                    run_dir.as_deref(),
+                    started,
+                    session.total_steps,
+                    session.steps_per_epoch,
+                    done,
+                    None,
+                )
+            })
+            .map_err(|e| e.to_string())?;
+        if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
+            if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
+                if key.kind == KeyEventKind::Press
+                    && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
+                {
+                    break;
+                }
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn launch(
+    settings: &Settings,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    resume_from: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(active) = read_active_training() {
+        if process_is_running(active.pid) {
+            return Err(format!(
+                "training process {} is already running; press A to attach to it",
+                active.pid
+            ));
+        }
+        let _ = fs::remove_file(active_training_path());
+    }
+    let d = data_info(&settings.data)?;
+    if resume_from.is_none() && !(1..=64).contains(&settings.batch) {
+        return Err("batch size must be 1..=64".into());
+    }
+    if !(1..=100).contains(&settings.epochs) {
+        return Err("epochs must be 1..=100".into());
+    }
+    if resume_from.is_none() && (!settings.lr.is_finite() || settings.lr <= 0.0) {
+        return Err("learning rate must be positive".into());
+    }
+    if resume_from.is_none()
+        && (settings.kernel == "dense_fp16_cublas" || settings.kernel == "dense_bf16_cublas")
+        && !cfg!(feature = "cublas-gemm")
+    {
+        return Err("binary lacks cublas-gemm feature".into());
+    }
+    if resume_from.is_none()
+        && settings.moe
+        && (!(2..=16).contains(&settings.moe_experts)
+            || settings.moe_start_layer >= trainer::LAYERS)
+    {
+        return Err("MoE requires 2..=16 experts and a valid first layer".into());
+    }
+    let resume_config = if let Some(checkpoint_path) = resume_from {
+        let run_path = checkpoint_path
+            .parent()
+            .ok_or("checkpoint directory has no parent run directory")?
+            .join("run.json");
+        let raw = fs::read(&run_path).map_err(|e| {
+            format!(
+                "cannot read source run configuration {}: {e}",
+                run_path.display()
+            )
+        })?;
+        Some(
+            serde_json::from_slice::<serde_json::Value>(&raw)
+                .map_err(|e| format!("invalid source run configuration: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let batch_size = resume_config
+        .as_ref()
+        .and_then(|v| v.get("batch_size"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(settings.batch);
+    if !(1..=64).contains(&batch_size) {
+        return Err(format!(
+            "checkpoint batch size must be 1..=64, got {batch_size}"
+        ));
+    }
+    let steps_per_epoch = d.windows.div_ceil(batch_size as u64) as usize;
+    let completed_updates = resume_from
+        .and_then(|path| fs::read(path.join("checkpoint.json")).ok())
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|value| value.get("completed_updates").and_then(|v| v.as_u64()))
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(0);
+    let minimum_resume_epochs = completed_updates / steps_per_epoch + 1;
+    let target_epochs = if resume_from.is_some() {
+        settings.epochs.max(minimum_resume_epochs)
+    } else {
+        settings.epochs
+    };
+    let total_steps = steps_per_epoch * target_epochs;
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let mut args = vec![
+        "--cli-internal".into(),
+        "--data-dir".into(),
+        settings.data.clone(),
+        "--output-dir".into(),
+        settings.output.clone(),
+        "--epochs".into(),
+        target_epochs.to_string(),
+        "--batch-size".into(),
+        settings.batch.to_string(),
+        "--lr".into(),
+        settings.lr.to_string(),
+        "--warmup-steps".into(),
+        settings.warmup.to_string(),
+        "--validation-interval".into(),
+        settings.val_interval.to_string(),
+        "--validation-batches".into(),
+        settings.val_batches.to_string(),
+        "--seed".into(),
+        settings.seed.to_string(),
+    ];
+    if resume_config.is_none() && settings.tied {
+        args.push("--tie-weights".into());
+    }
+    if resume_config.is_none() && settings.checkpoint {
+        args.extend(["--gradient-checkpointing".into(), "balanced".into()]);
+    }
+    if resume_config.is_none() && settings.moe {
+        args.push("--moe".into());
+        args.extend([
+            "--moe-experts".into(),
+            settings.moe_experts.to_string(),
+            "--moe-start-layer".into(),
+            settings.moe_start_layer.to_string(),
+        ]);
+    }
+    let mut forward_kernel = settings.kernel.clone();
+    let mut dw_kernel = if settings.kernel.contains("bf16") {
+        "dense_bf16".to_string()
+    } else if settings.kernel.contains("fp16") {
+        "dense_fp16".to_string()
+    } else {
+        "baseline".to_string()
+    };
+    if let Some(config) = resume_config.as_ref() {
+        let string = |key: &str| {
+            config
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| format!("checkpoint run.json is missing {key}"))
+        };
+        let number = |key: &str| {
+            config
+                .get(key)
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| format!("checkpoint run.json is missing numeric {key}"))
+        };
+        let float = |key: &str| {
+            config
+                .get(key)
+                .and_then(|v| v.as_f64())
+                .ok_or_else(|| format!("checkpoint run.json is missing numeric {key}"))
+        };
+        let boolean = |key: &str| {
+            config
+                .get(key)
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| format!("checkpoint run.json is missing boolean {key}"))
+        };
+        let saved_validation_batches = string("validation_batches")?;
+        let validation_batches = if saved_validation_batches.starts_with("full validation") {
+            0
+        } else {
+            saved_validation_batches
+                .split_whitespace()
+                .next()
+                .ok_or("invalid saved validation_batches")?
+                .parse::<usize>()
+                .map_err(|_| "invalid saved validation_batches")?
+        };
+        args.extend([
+            "--resume-from".into(),
+            resume_from.unwrap().display().to_string(),
+            "--stage".into(),
+            string("stage")?,
+            "--batch-size".into(),
+            batch_size.to_string(),
+            "--lr".into(),
+            float("learning_rate")?.to_string(),
+            "--warmup-steps".into(),
+            number("warmup_steps")?.to_string(),
+            "--min-lr-ratio".into(),
+            float("min_lr_ratio")?.to_string(),
+            "--validation-interval".into(),
+            number("validation_interval_updates")?.to_string(),
+            "--validation-batches".into(),
+            validation_batches.to_string(),
+            "--seed".into(),
+            number("seed")?.to_string(),
+            "--beta2".into(),
+            float("adamw_beta_2")?.to_string(),
+            "--weight-decay".into(),
+            float("weight_decay")?.to_string(),
+        ]);
+        if let Some(clipping) = config.get("gradient_clipping").and_then(|v| v.as_str()) {
+            if let Some(value) = clipping.strip_prefix("global_norm:") {
+                args.extend(["--grad-clip".into(), value.to_string()]);
+            }
+        }
+        if !boolean("exclude_weight_decay_from_embeddings_norms_and_lm_head")? {
+            args.push("--no-weight-decay-exclusions".into());
+        }
+        if boolean("tie_weights")? {
+            args.push("--tie-weights".into());
+        } else {
+            args.push("--untie-weights".into());
+        }
+        if boolean("gradient_checkpointing")? {
+            args.extend(["--gradient-checkpointing".into(), "balanced".into()]);
+        }
+        if boolean("moe_enabled")? {
+            args.extend([
+                "--moe".into(),
+                "--moe-experts".into(),
+                number("moe_experts")?.to_string(),
+                "--moe-start-layer".into(),
+                number("moe_start_layer")?.to_string(),
+            ]);
+        }
+        forward_kernel = string("octonion_forward_kernel")?;
+        dw_kernel = string("octonion_dw_kernel")?;
+    }
+    let start_wall = std::time::SystemTime::now();
+    let mut child = Command::new("setsid")
+        .arg(exe)
+        .args(args)
+        .env("OCTOX_OCTONION_FORWARD_KERNEL", &forward_kernel)
+        .env("OCTOX_OCTONION_DW_KERNEL", &dw_kernel)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to launch detached trainer (setsid): {e}"))?;
+    let session = ActiveTraining {
+        pid: child.id(),
+        output: settings.output.clone(),
+        total_steps,
+        steps_per_epoch,
+    };
+    if let Err(error) = save_active_training(&session) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    training_monitor(
+        terminal,
+        &mut child,
+        Path::new(&settings.output),
+        start_wall,
+        total_steps,
+        steps_per_epoch,
+    )?;
+    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        return Err("Detached from training monitor; training continues in the background.".into());
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(active_training_path());
+    if !status.success() {
+        return Err(format!("trainer exited with {status}"));
+    }
+    Ok(())
+}
+struct TuiGuard;
+impl TuiGuard {
+    fn enter() -> Result<Self, String> {
+        enable_raw_mode().map_err(|e| e.to_string())?;
+        execute!(io::stdout(), EnterAlternateScreen).map_err(|e| e.to_string())?;
+        Ok(Self)
+    }
+}
+impl Drop for TuiGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    }
+}
+fn tui() -> Result<(), String> {
+    let mut settings = fs::read_to_string("target/octox_tui.json")
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
+        .unwrap_or_default();
+    let mut selected = 0usize;
+    let mut message =
+        if read_active_training().is_some_and(|session| process_is_running(session.pid)) {
+            "Training is active in background. Press A to reattach to its monitor.".to_string()
+        } else {
+            "Ready. Select a setting to configure your training run.".to_string()
+        };
+    let _guard = TuiGuard::enter()?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = ratatui::Terminal::new(backend).map_err(|e| e.to_string())?;
+    loop {
+        terminal
+            .draw(|frame| render(frame, &settings, selected, &message))
+            .map_err(|e| e.to_string())?;
+        if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
+            continue;
+        }
+        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Char('Q') => {
+                save(&settings);
+                break;
+            }
+            KeyCode::Char('i') | KeyCode::Char('I') => {
+                match inference_playground(&mut terminal, &settings) {
+                    Ok(()) => message = "Returned from Inference Playground.".into(),
+                    Err(error) => message = format!("Inference unavailable: {error}"),
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                match attach_active_training(&mut terminal) {
+                    Ok(true) => {
+                        message =
+                            "Training monitor closed; training continues in background.".into()
+                    }
+                    Ok(false) => message = "No active training process found.".into(),
+                    Err(error) => message = format!("Cannot attach to training: {error}"),
+                }
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                let manifest_path = Path::new(&settings.data).join("manifest.json");
+                let manifest_raw = fs::read_to_string(&manifest_path)
+                    .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+                let manifest: serde_json::Value =
+                    serde_json::from_str(&manifest_raw).map_err(|e| e.to_string())?;
+                let tokenizer_sha256 = manifest
+                    .get("tokenizer_sha256")
+                    .and_then(|value| value.as_str())
+                    .ok_or("dataset manifest has no tokenizer SHA-256")?;
+                match checkpoint_manager(
+                    &mut terminal,
+                    Path::new(&settings.output),
+                    tokenizer_sha256,
+                )? {
+                    Some(checkpoint_path) => {
+                        save(&settings);
+                        match launch(&settings, &mut terminal, Some(&checkpoint_path)) {
+                            Ok(()) => {
+                                message = format!(
+                                    "Resumed training from {} successfully.",
+                                    checkpoint_path.display()
+                                )
+                            }
+                            Err(error) => message = format!("Resume failed: {error}"),
+                        }
+                    }
+                    None => message = "Returned from Checkpoint Manager.".into(),
+                }
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                save(&settings);
+                match launch(&settings, &mut terminal, None) {
+                    Ok(()) => message = "Training completed successfully.".into(),
+                    Err(error) => message = error,
+                }
+            }
+            KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Down => selected = (selected + 1).min(14),
+            KeyCode::Enter => {
+                edit_setting(&mut settings, selected, &mut terminal).map_err(|e| e.to_string())?;
+                save(&settings);
+                message = "Setting saved.".into();
+            }
+            KeyCode::Char(' ') => {
+                toggle(&mut settings, selected);
+                save(&settings);
+            }
+            KeyCode::Left | KeyCode::Right if selected == 9 => {
+                toggle(&mut settings, selected);
+                save(&settings);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod checkpoint_name_tests {
+    use super::checkpoint_step;
+
+    #[test]
+    fn accepts_checkpoint_names_with_numeric_suffixes() {
+        assert_eq!(checkpoint_step("checkpoint-001000"), Some(1000));
+        assert_eq!(checkpoint_step("checkpoint-001000_000"), Some(1000));
+        assert_eq!(checkpoint_step("checkpoint-001000_12"), Some(1000));
+    }
+
+    #[test]
+    fn rejects_unrelated_or_malformed_checkpoint_names() {
+        assert_eq!(checkpoint_step("checkpoint-"), None);
+        assert_eq!(checkpoint_step("checkpoint-final"), None);
+        assert_eq!(checkpoint_step("checkpoint-1000x"), None);
+        assert_eq!(checkpoint_step("other-001000"), None);
+    }
+}
+
+fn main() {
+    let mut args = env::args().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some("--cli-internal") {
+        if let Err(error) = trainer::run_with_args(args.collect()) {
+            eprintln!("octox: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if first.is_none() || first.as_deref() == Some("--tui") {
+        if let Err(error) = tui() {
+            eprintln!("octox TUI: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if first.as_deref() == Some("--help") || first.as_deref() == Some("-h") {
+        println!(
+            "OctoX Model Studio\nRun octox for the Ratatui interface, or pass trainer flags directly."
+        );
+        return;
+    }
+    let mut forwarded = vec![first.unwrap()];
+    forwarded.extend(args);
+    if let Err(error) = trainer::run_with_args(forwarded) {
+        eprintln!("octox: {error}");
+        std::process::exit(1);
+    }
+}

@@ -1,16 +1,61 @@
+fn gradient_norm_tensor<M: Module>(
+    model: &M,
+    gradients: &Gradients,
+    allowed_missing_parameter_ids: &HashSet<u64>,
+) -> AppResult<Tensor<1>> {
+    let mut visitor = GradientNormVisitor {
+        gradients,
+        allowed_missing_parameter_ids,
+        squared_norm: None,
+        missing: 0,
+    };
+    model.visit(&mut visitor);
+    if visitor.missing != 0 {
+        return Err(format!(
+            "{} trainable parameters outside inactive MoE experts did not receive gradients",
+            visitor.missing
+        )
+        .into());
+    }
+    visitor
+        .squared_norm
+        .ok_or_else(|| "no trainable parameters received gradients".into())
+        .map(|squared_norm| squared_norm.sqrt())
+}
+
+fn gradient_norm<M: Module>(
+    model: &M,
+    gradients: &Gradients,
+    allowed_missing_parameter_ids: &HashSet<u64>,
+) -> AppResult<f32> {
+    Ok(read_float_scalar(gradient_norm_tensor(
+        model,
+        gradients,
+        allowed_missing_parameter_ids,
+    )?)?)
+}
+
 fn clip_global_gradient_norm<M: Module>(
     model: &M,
     gradients: &mut Gradients,
     max_norm: f32,
-) -> AppResult<(f32, f32)> {
-    let norm_before = gradient_norm(model, gradients)?;
-    if norm_before > max_norm {
-        let scale = max_norm / norm_before;
-        model.visit(&mut GradientScaleVisitor { gradients, scale });
-        Ok((norm_before, max_norm))
-    } else {
-        Ok((norm_before, norm_before))
+    allowed_missing_parameter_ids: &HashSet<u64>,
+) -> AppResult<(Tensor<1>, Tensor<1>)> {
+    if !max_norm.is_finite() || max_norm <= 0.0 {
+        return Err("gradient clipping max_norm must be finite and positive".into());
     }
+    let norm_before = gradient_norm_tensor(model, gradients, allowed_missing_parameter_ids)?;
+    // Keep the clipping decision and scale on the GPU. This avoids forcing a
+    // host readback before the gradients have been scaled.
+    let scale = (Tensor::full([1], f64::from(max_norm), &norm_before.device())
+        / norm_before.clone())
+    .clamp(0.0, 1.0);
+    model.visit(&mut GradientScaleVisitor {
+        gradients,
+        scale: scale.clone(),
+    });
+    let norm_after = norm_before.clone() * scale;
+    Ok((norm_before, norm_after))
 }
 
 fn effective_learning_rate(

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     error::Error,
     fs::{self, OpenOptions},
     io::{BufWriter, IsTerminal, Write},
@@ -15,7 +16,9 @@ use burn::{
 };
 use octox::{
     data::wiki::{DatasetSplit, PAD_ID, SPLIT_SEED, VOCAB_SIZE, load_dataset, load_manifest},
-    models::transformer::{OctonionTransformer, OctonionTransformerConfig},
+    models::transformer::{
+        OctonionTransformer, OctonionTransformerConfig, load_transformer_checkpoint,
+    },
     training::TokenWeightedLoss,
 };
 use serde::{Deserialize, Serialize};
@@ -23,14 +26,14 @@ use sha2::{Digest, Sha256};
 
 const BATCH_SIZE: usize = 8;
 const MAX_BATCH_SIZE: usize = 64;
-const D_MODEL: usize = 2048;
-const HEADS: usize = 32;
-const D_FF: usize = 8192;
-const LAYERS: usize = 4;
+pub(crate) const D_MODEL: usize = 2048;
+pub(crate) const HEADS: usize = 32;
+pub(crate) const D_FF: usize = 8192;
+pub(crate) const LAYERS: usize = 4;
 const DEFAULT_UPDATES: usize = 500;
 const MAX_UPDATES: usize = 5_000;
 const MAX_EPOCHS: usize = 100;
-const SEQUENCE_LENGTH: usize = 128;
+pub(crate) const SEQUENCE_LENGTH: usize = 128;
 const VALIDATION_BATCH_SIZE: usize = 8;
 const VALIDATION_SAMPLE_SEED: u64 = SPLIT_SEED ^ 0x6f63_746f_785f_7661;
 const DEFAULT_VALIDATION_INTERVAL: usize = 250;
@@ -43,8 +46,7 @@ const DEFAULT_BETA_2: f32 = 0.95;
 const DEFAULT_WEIGHT_DECAY: f64 = 0.1;
 const DEFAULT_SEED: u64 = 0x6c_2026_12_19;
 
-type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
-
+pub(crate) type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 // Training executable modules. `include!` keeps the existing private item namespace
 // intact while separating the CLI, runtime, persistence, evaluation, and training flow.

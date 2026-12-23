@@ -2,11 +2,14 @@
 name = "octox"
 version = "1.0.0"
 edition = "2024"
+default-run = "octox"
 description = "OctoX: experimental octonion/XOR language model"
 license = "MIT"
 
 [dependencies]
 # Burn 0.22 uses the generic-free model/tensor API. CUDA is provided by CubeCL.
+ratatui = "0.29.0"
+crossterm = "0.28.1"
 burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff", "cuda", "cubecl", "optim", "fusion", "extension"] }
 burn-autodiff = { version = "=0.22.1" }
 burn-cubecl = { version = "=0.22.1" }
@@ -28,9 +31,11 @@ opt-level = 3
 # long rebuilds during CUDA development and profiling.
 lto = false
 codegen-units = 16
+# Reuse compiler work between release builds during local CUDA development.
+incremental = true
 
 [features]
-default = ["cuda"]
+default = ["cuda", "cublas-gemm"]
 cuda = []
 cublas-gemm = ["dep:cubecl-cuda", "cubecl-cuda/cublas-gemm"]
 fusion = ["burn/fusion"]

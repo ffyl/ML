@@ -1,8 +1,8 @@
 //! Raw cuBLAS GEMMEx FFI acceleration module under opt/rfc-cuda-cublas.
 
-use std::sync::Arc;
 use cudarc::cublas::{CudaBlas, result, sys};
 use cudarc::driver::CudaStream;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub enum CublasGemmError {
