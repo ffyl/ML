@@ -23,7 +23,7 @@ use cubecl_cuda::CudaServer;
 use half::f16;
 
 use super::octonion_dense::{
-    octonion_dense_contract_dw_bf16_cuda, octonion_dense_contract_dw_f16_cuda,
+    octonion_dense_contract_dw_bf16_cuda, octonion_dense_contract_dw_f16_cuda, octonion_dense_contract_dw_f32_cuda,
     octonion_dense_expand_bf16_cuda, octonion_dense_expand_cuda,
 };
 
@@ -1315,7 +1315,7 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
 
         // The dense contraction kernel consumes a low-precision dense gradient.
         // Keep the GEMM output in the selected compute dtype while accumulating in FP32.
-        let output = Tensor::<2>::empty([out_features, in_features], (&device, compute_dtype));
+        let output = Tensor::<2>::empty([out_features, in_features], &device);
         let input_cuda = materialize_cuda_2d(input_f16)?;
         let grad_cuda = materialize_cuda_2d(grad.cast(compute_dtype))?;
         let output_cuda = materialize_cuda_2d(output.clone())?;
@@ -1327,7 +1327,7 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
         };
         if input_cuda.dtype != compute_dtype
             || grad_cuda.dtype != compute_dtype
-            || output_cuda.dtype != compute_dtype
+            || output_cuda.dtype != DType::F32
             || !is_contiguous(&input_cuda, batch, in_features)
             || !is_contiguous(&grad_cuda, batch, out_features)
             || !is_contiguous(&output_cuda, out_features, in_features)
@@ -1387,7 +1387,7 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
                             out_features_i32,
                             &beta as *const f32 as *const std::ffi::c_void,
                             output_ptr as usize as *mut std::ffi::c_void,
-                            cublas_dtype,
+                            cudarc::cublas::sys::cudaDataType::CUDA_R_32F,
                             in_features_i32,
                             cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                             cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
@@ -1400,7 +1400,7 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
         server_result.map_err(OctonionKernelError::BackendConversion)?;
 
         let contracted = if compute_dtype == DType::BF16 {
-            octonion_dense_contract_dw_bf16_cuda(output, out_groups, in_groups)
+            octonion_dense_contract_dw_f32_cuda(output, out_groups, in_groups)
         } else {
             octonion_dense_contract_dw_f16_cuda(output, out_groups, in_groups)
         };
