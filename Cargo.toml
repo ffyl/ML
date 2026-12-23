@@ -8,6 +8,8 @@ license = "MIT"
 
 [dependencies]
 # Burn 0.22 uses the generic-free model/tensor API. CUDA is provided by CubeCL.
+ratatui = "0.29.0"
+crossterm = "0.28.1"
 burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff", "cuda", "cubecl", "optim", "fusion", "extension"] }
 burn-autodiff = { version = "=0.22.1" }
 burn-cubecl = { version = "=0.22.1" }
