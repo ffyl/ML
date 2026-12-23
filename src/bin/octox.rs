@@ -262,7 +262,16 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
 }
 
 #[derive(Clone)]
-struct CheckpointEntry { step: usize, size_bytes: u64, is_best: bool }
+struct CheckpointEntry { name: String, step: usize, size_bytes: u64, is_best: bool }
+
+fn checkpoint_step(name: &str) -> Option<usize> {
+    let suffix = name.strip_prefix("checkpoint-")?;
+    let digits = suffix.chars().take_while(|ch| ch.is_ascii_digit()).collect::<String>();
+    if digits.is_empty() { return None; }
+    let remainder = &suffix[digits.len()..];
+    if !remainder.is_empty() && !remainder.starts_with('_') { return None; }
+    digits.parse().ok()
+}
 
 fn directory_size(path: &Path) -> io::Result<u64> {
     let mut total = 0u64;
@@ -305,10 +314,10 @@ fn checkpoint_entries(output_dir: &Path) -> io::Result<Vec<CheckpointEntry>> {
         if !entry.file_type()?.is_dir() { continue; }
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue; };
-        let Some(step) = name.strip_prefix("checkpoint-").and_then(|v| v.parse::<usize>().ok()) else { continue; };
-        entries.push(CheckpointEntry { step, size_bytes: directory_size(&entry.path())?, is_best: best == Some(step) });
+        let Some(step) = checkpoint_step(name) else { continue; };
+        entries.push(CheckpointEntry { name: name.to_owned(), step, size_bytes: directory_size(&entry.path())?, is_best: best == Some(step) });
     }
-    entries.sort_by_key(|entry| entry.step);
+    entries.sort_by(|a, b| a.step.cmp(&b.step).then_with(|| a.name.cmp(&b.name)));
     Ok(entries)
 }
 
@@ -344,7 +353,7 @@ fn render_checkpoint_manager(frame: &mut Frame, output_dir: &Path, entries: &[Ch
     } else {
         entries.iter().enumerate().map(|(index, item)| {
             let mut spans = vec![
-                Span::raw(format!("checkpoint-{:06}", item.step)),
+                Span::raw(item.name.clone()),
                 Span::raw(format!("    {}", human_bytes(item.size_bytes))),
             ];
             if item.is_best { spans.push(Span::styled("    BEST", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))); }
@@ -384,8 +393,9 @@ fn checkpoint_manager(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, out
                 let item = &entries[selected.min(entries.len() - 1)];
                 if item.is_best { message = "Refusing to delete the best-validation checkpoint.".into(); continue; }
                 let step = item.step;
+                let checkpoint_name = item.name.clone();
                 let size = human_bytes(item.size_bytes);
-                let path = output_dir.join(format!("checkpoint-{step:06}"));
+                let path = output_dir.join(&checkpoint_name);
                 let mut confirmed = false;
                 loop {
                     terminal.draw(|frame| {
@@ -393,7 +403,7 @@ fn checkpoint_manager(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, out
                         frame.render_widget(Clear, area);
                         let block = Block::default().title(" Confirm checkpoint deletion ").borders(Borders::ALL).border_style(Style::default().fg(Color::Red));
                         frame.render_widget(Paragraph::new(vec![
-                            Line::from(format!("Delete checkpoint-{:06} ({})?", step, size)),
+                            Line::from(format!("Delete {} ({})?", checkpoint_name, size)),
                             Line::from("This removes its model and optimizer state."),
                             Line::from("Y: delete permanently    Any other key: cancel"),
                         ]).block(block).wrap(Wrap { trim: true }), area);
@@ -421,7 +431,7 @@ fn checkpoint_manager(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, out
                                 }
                             }
                         }
-                        message = format!("Deleted checkpoint-{:06}; freed approximately {}.", step, size);
+                        message = format!("Deleted {}; freed approximately {}.", checkpoint_name, size);
                         entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
                         selected = selected.min(entries.len().saturating_sub(1));
                     }
@@ -542,11 +552,11 @@ fn inference_playground(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, s
     }).collect::<Vec<_>>();
     let Some(run_index) = choose_inference_item(terminal, "INFERENCE PLAYGROUND · SELECT TRAINING RUN", &run_rows)? else { return Ok(()); };
     let run = &runs[run_index];
-    let checkpoint_rows = run.checkpoints.iter().map(|entry| format!("checkpoint-{:06}    {}{}", entry.step, human_bytes(entry.size_bytes), if entry.is_best { "    BEST" } else { "" })).collect::<Vec<_>>();
+    let checkpoint_rows = run.checkpoints.iter().map(|entry| format!("{}    {}{}", entry.name, human_bytes(entry.size_bytes), if entry.is_best { "    BEST" } else { "" })).collect::<Vec<_>>();
     let Some(checkpoint_index) = choose_inference_item(terminal, "INFERENCE PLAYGROUND · SELECT CHECKPOINT", &checkpoint_rows)? else { return Ok(()); };
     let chosen = &run.checkpoints[checkpoint_index];
-    let checkpoint_path = run.path.join(format!("checkpoint-{:06}", chosen.step));
-    let checkpoint_label = format!("{} / checkpoint-{:06}", run.label, chosen.step);
+    let checkpoint_path = run.path.join(&chosen.name);
+    let checkpoint_label = format!("{} / {}", run.label, chosen.name);
 
     terminal.draw(|frame| {
         let area = frame.area(); frame.render_widget(Clear, area);
@@ -716,7 +726,7 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
 
     let footer = Paragraph::new(vec![
         Line::from(Span::styled(message, Style::default().fg(Color::Green))),
-        Line::from(Span::styled("↑/↓ Navigate  Enter Edit  Space Toggle  ←/→ Kernel  S Start  C Checkpoints  I Inference  Q Quit",
+        Line::from(Span::styled("↑/↓ Navigate  Enter Edit  Space Toggle  S Start  A Attach  C Checkpoints  I Inference  Q Quit",
             Style::default().fg(Color::DarkGray))),
     ]).block(Block::default().borders(Borders::TOP));
     frame.render_widget(footer, outer[3]);
@@ -789,10 +799,10 @@ fn sparkline(values: &[f64], width: usize) -> String {
     let span = (max-min).max(1e-9);
     tail.iter().map(|v| LEVELS[(((*v-min)/span*7.0).round() as usize).min(7)]).collect()
 }
-fn render_training_monitor(frame: &mut Frame, pid: u32, run_dir: Option<&Path>, started: Instant, total_steps: usize, done: bool, error: Option<&str>) {
+fn render_training_monitor(frame: &mut Frame, pid: u32, run_dir: Option<&Path>, started: Instant, total_steps: usize, steps_per_epoch: usize, done: bool, error: Option<&str>) {
     let area = frame.area();
     let chunks = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(6), Constraint::Length(5), Constraint::Min(5), Constraint::Length(2)]).split(area);
+        .constraints([Constraint::Length(3), Constraint::Length(8), Constraint::Length(5), Constraint::Min(5), Constraint::Length(2)]).split(area);
     let (metrics, losses) = run_dir.map(live_metrics).unwrap_or_default();
     let avg = if losses.is_empty() { None } else {
         let tail = &losses[losses.len().saturating_sub(100)..];
@@ -809,8 +819,16 @@ fn render_training_monitor(frame: &mut Frame, pid: u32, run_dir: Option<&Path>, 
     ])).block(Block::default().borders(Borders::BOTTOM)), chunks[0]);
     let ram = match (ram_total, ram_available) { (Some(t),Some(a)) => format!("RAM {:.2}/{:.2} GiB used · {:.2} GiB available", (t-a) as f64/1048576.0, t as f64/1048576.0, a as f64/1048576.0), _ => "RAM unavailable".into() };
     let gpu = match (metrics.cuda_used_mib,metrics.cuda_free_mib) { (Some(u),Some(f)) => format!("VRAM {} MiB used · {} MiB free (last trainer sample)",u,f), _ => "VRAM waiting for trainer memory sample".into() };
+    let elapsed = if metrics.elapsed_seconds > 0.0 { metrics.elapsed_seconds } else { started.elapsed().as_secs_f64() };
+    let average_step_seconds = (metrics.step > 0).then_some(elapsed / metrics.step as f64);
+    let steps_done_in_epoch = if metrics.step == 0 { 0 } else { (metrics.step - 1) % steps_per_epoch.max(1) + 1 };
+    let epoch_elapsed = average_step_seconds.map(|v| v * steps_done_in_epoch as f64);
+    let epoch_remaining = average_step_seconds.map(|v| v * steps_per_epoch.saturating_sub(steps_done_in_epoch) as f64);
+    let total_remaining = average_step_seconds.map(|v| v * total_steps.saturating_sub(metrics.step) as f64);
     let mut top = vec![
-        Line::from(format!("Step {:>7}/{}   {:>5.1}%   Epoch {}   {:.1} tok/s   elapsed {:.0}s",metrics.step,total_steps,pct*100.0,metrics.epoch+1,metrics.targets_per_second.unwrap_or(0.0),started.elapsed().as_secs_f64())),
+        Line::from(format!("Step {:>7}/{}   {:>5.1}%   Epoch {}   {:.1} tok/s",metrics.step,total_steps,pct*100.0,metrics.epoch+1,metrics.targets_per_second.unwrap_or(0.0))),
+        Line::from(format!("Epoch time: {} elapsed · {} remaining", epoch_elapsed.map(format_duration).unwrap_or_else(|| "—".into()), epoch_remaining.map(format_duration).unwrap_or_else(|| "—".into()))),
+        Line::from(format!("Total time: {} elapsed · ETA {}", format_duration(elapsed), total_remaining.map(format_duration).unwrap_or_else(|| "—".into()))),
         Line::from(format!("Raw loss: {:>9}     AVG100: {:>9}     Validation: {:>9}",metrics.train_loss.map(|x|format!("{x:.5}")).unwrap_or("—".into()),avg.map(|x|format!("{x:.5}")).unwrap_or("—".into()),metrics.validation_loss.map(|x|format!("{x:.5}")).unwrap_or("—".into()))),
         Line::from(ram),
         Line::from(format!("Training process RSS: {}",rss.map(|x|format!("{x} MiB")).unwrap_or("N/A".into()))),
@@ -824,13 +842,13 @@ fn render_training_monitor(frame: &mut Frame, pid: u32, run_dir: Option<&Path>, 
     frame.render_widget(Paragraph::new(vec![Line::from(graph),Line::from("Loss history · last 100 samples are averaged for AVG100; raw loss remains untouched."),Line::from("AVG100 is display-only and does not affect gradients, optimizer, or BEST selection.")]).block(Block::default().title(" LOSS GRAPH ").borders(Borders::ALL)),chunks[3]);
     frame.render_widget(Paragraph::new(if done {"Training process exited. Press any key to return."} else {"Monitoring live metrics · press Q to detach (training continues)."}),chunks[4]);
 }
-fn training_monitor(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, child: &mut std::process::Child, root: &Path, start_wall: std::time::SystemTime, total_steps: usize) -> Result<(),String> {
+fn training_monitor(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, child: &mut std::process::Child, root: &Path, start_wall: std::time::SystemTime, total_steps: usize, steps_per_epoch: usize) -> Result<(),String> {
     let started=Instant::now();
     loop {
         let run_dir=newest_run_dir(root,start_wall);
         let status=child.try_wait().map_err(|e|e.to_string())?;
         let done=status.is_some();
-        terminal.draw(|frame|render_training_monitor(frame,child.id(),run_dir.as_deref(),started,total_steps,done,None)).map_err(|e|e.to_string())?;
+        terminal.draw(|frame|render_training_monitor(frame,child.id(),run_dir.as_deref(),started,total_steps,steps_per_epoch,done,None)).map_err(|e|e.to_string())?;
         if done {
             if event::poll(Duration::from_millis(250)).map_err(|e|e.to_string())? {
                 let _=event::read().map_err(|e|e.to_string())?; break;
@@ -843,25 +861,74 @@ fn training_monitor(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, child
     }
     Ok(())
 }
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ActiveTraining { pid: u32, output: String, total_steps: usize, steps_per_epoch: usize }
+
+fn active_training_path() -> std::path::PathBuf { Path::new("target").join("octox_active_training.json") }
+fn save_active_training(session: &ActiveTraining) -> Result<(), String> {
+    fs::create_dir_all("target").map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(session).map_err(|e| e.to_string())?;
+    fs::write(active_training_path(), bytes).map_err(|e| e.to_string())
+}
+fn read_active_training() -> Option<ActiveTraining> {
+    let raw = fs::read_to_string(active_training_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+fn process_is_running(pid: u32) -> bool { Path::new("/proc").join(pid.to_string()).exists() }
+
+fn attach_active_training(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<bool, String> {
+    let Some(session) = read_active_training() else { return Ok(false); };
+    if !process_is_running(session.pid) {
+        let _ = fs::remove_file(active_training_path());
+        return Ok(false);
+    }
+    attached_training_monitor(terminal, &session)?;
+    if !process_is_running(session.pid) { let _ = fs::remove_file(active_training_path()); }
+    Ok(true)
+}
+
+fn attached_training_monitor(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, session: &ActiveTraining) -> Result<(), String> {
+    let started = Instant::now();
+    let root = Path::new(&session.output);
+    loop {
+        let run_dir = newest_run_dir(root, std::time::UNIX_EPOCH);
+        let done = !process_is_running(session.pid);
+        terminal.draw(|frame| render_training_monitor(frame, session.pid, run_dir.as_deref(), started,
+            session.total_steps, session.steps_per_epoch, done, None)).map_err(|e| e.to_string())?;
+        if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
+            if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
+                if key.kind == KeyEventKind::Press && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')) { break; }
+            }
+        }
+        if done { break; }
+    }
+    Ok(())
+}
+
 fn launch(settings: &Settings, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), String> {
     let d = data_info(&settings.data)?;
     if !(1..=64).contains(&settings.batch) { return Err("batch size must be 1..=64".into()); }
     if !(1..=100).contains(&settings.epochs) { return Err("epochs must be 1..=100".into()); }
     if !settings.lr.is_finite() || settings.lr <= 0.0 { return Err("learning rate must be positive".into()); }
     if settings.kernel == "dense_fp16_cublas" && !cfg!(feature = "cublas-gemm") { return Err("binary lacks cublas-gemm feature".into()); }
-    let total_steps=d.windows.div_ceil(settings.batch as u64) as usize * settings.epochs;
+    let steps_per_epoch = d.windows.div_ceil(settings.batch as u64) as usize;
+    let total_steps = steps_per_epoch * settings.epochs;
     let exe=env::current_exe().map_err(|e|e.to_string())?;
     let mut args=vec!["--cli-internal".into(),"--data-dir".into(),settings.data.clone(),"--output-dir".into(),settings.output.clone(),"--epochs".into(),settings.epochs.to_string(),"--batch-size".into(),settings.batch.to_string(),"--lr".into(),settings.lr.to_string(),"--warmup-steps".into(),settings.warmup.to_string(),"--validation-interval".into(),settings.val_interval.to_string(),"--validation-batches".into(),settings.val_batches.to_string(),"--seed".into(),settings.seed.to_string()];
     if settings.tied { args.push("--tie-weights".into()); }
     if settings.checkpoint { args.extend(["--gradient-checkpointing".into(),"balanced".into()]); }
     let start_wall=std::time::SystemTime::now();
-    let mut child=Command::new(exe).args(args).env("OCTOX_OCTONION_FORWARD_KERNEL",&settings.kernel)
-        .stdout(Stdio::null()).stderr(Stdio::inherit()).spawn().map_err(|e|format!("failed to launch trainer: {e}"))?;
-    training_monitor(terminal,&mut child,Path::new(&settings.output),start_wall,total_steps)?;
+    let mut child=Command::new("setsid").arg(exe).args(args).env("OCTOX_OCTONION_FORWARD_KERNEL",&settings.kernel)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        .map_err(|e|format!("failed to launch detached trainer (setsid): {e}"))?;
+    let session = ActiveTraining { pid: child.id(), output: settings.output.clone(), total_steps, steps_per_epoch };
+    save_active_training(&session)?;
+    training_monitor(terminal,&mut child,Path::new(&settings.output),start_wall,total_steps,steps_per_epoch)?;
     if child.try_wait().map_err(|e|e.to_string())?.is_none() {
         return Err("Detached from training monitor; training continues in the background.".into());
     }
     let status=child.wait().map_err(|e|e.to_string())?;
+    let _ = fs::remove_file(active_training_path());
     if !status.success() { return Err(format!("trainer exited with {status}")); }
     Ok(())
 }
@@ -883,7 +950,9 @@ fn tui() -> Result<(), String> {
     let mut settings = fs::read_to_string("target/octox_tui.json").ok()
         .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok()).unwrap_or_default();
     let mut selected = 0usize;
-    let mut message = "Ready. Select a setting to configure your training run.".to_string();
+    let mut message = if read_active_training().is_some_and(|session| process_is_running(session.pid)) {
+        "Training is active in background. Press A to reattach to its monitor.".to_string()
+    } else { "Ready. Select a setting to configure your training run.".to_string() };
     let _guard = TuiGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = ratatui::Terminal::new(backend).map_err(|e| e.to_string())?;
@@ -899,6 +968,13 @@ fn tui() -> Result<(), String> {
                 match inference_playground(&mut terminal, &settings) {
                     Ok(()) => message = "Returned from Inference Playground.".into(),
                     Err(error) => message = format!("Inference unavailable: {error}"),
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                match attach_active_training(&mut terminal) {
+                    Ok(true) => message = "Training monitor closed; training continues in background.".into(),
+                    Ok(false) => message = "No active training process found.".into(),
+                    Err(error) => message = format!("Cannot attach to training: {error}"),
                 }
             }
             KeyCode::Char('c') | KeyCode::Char('C') => {
