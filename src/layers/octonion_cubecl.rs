@@ -1291,16 +1291,10 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
         return Err(OctonionKernelError::UnsupportedDType("grad"));
     }
 
-    // BF16 GEMM output is rounded to BF16 by the current cuBLAS path even
-    // when an FP32 destination is requested. Preserve BF16-rounded forward
-    // activations, but keep the upstream gradient and dense dW accumulation
-    // in FP32 so contraction does not introduce another BF16 rounding step.
-    if compute_dtype == DType::BF16 {
-        let dense_grad = grad.transpose().matmul(input_f16.cast(DType::F32));
-        return octonion_dense_contract_dw_f32_cuda(dense_grad, out_groups, in_groups)
-            .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
-    }
-
+    // BF16 uses BF16 GEMM inputs with FP32 accumulation and an FP32 dense
+    // gradient destination. This avoids an additional BF16 rounding before
+    // the compact Octonion gradient contraction.
+    
     #[cfg(not(feature = "cublas-gemm"))]
     {
         let dense_grad = grad.cast(compute_dtype).transpose().matmul(input_f16);
