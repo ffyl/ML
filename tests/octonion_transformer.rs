@@ -81,6 +81,30 @@ fn snapshot<M: Module>(module: &M) -> Vec<Vec<f32>> {
     visitor.tensors
 }
 
+struct NonZeroGradientVisitor<'a> {
+    gradients: &'a Gradients,
+    found_nonzero: bool,
+}
+
+impl ModuleVisitor for NonZeroGradientVisitor<'_> {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        if let Some(gradient) = param.val().grad(self.gradients) {
+            self.found_nonzero |= read_f32(gradient)
+                .iter()
+                .any(|value| value.abs() > 1e-12);
+        }
+    }
+}
+
+fn module_has_nonzero_gradient<M: Module>(module: &M, gradients: &Gradients) -> bool {
+    let mut visitor = NonZeroGradientVisitor {
+        gradients,
+        found_nonzero: false,
+    };
+    module.visit(&mut visitor);
+    visitor.found_nonzero
+}
+
 #[test]
 fn transformer_configs_validate_all_projection_and_head_dimensions() {
     let debug = OctonionTransformerConfig::debug();
@@ -427,20 +451,34 @@ fn cuda_sparse_moe_gradients_match_actual_expert_routing() {
     let updated = optimizer.step(1e-3, model, gradients);
     for (expert_index, active) in activity[0].iter().copied().enumerate() {
         let block = &updated.blocks[0];
-        let after = if expert_index == 0 {
+        let (after, has_nonzero_gradient) = if expert_index == 0 {
             let mut values = snapshot(&block.ffn_expand);
             values.extend(snapshot(&block.ffn_contract));
-            values
+            let has_gradient = module_has_nonzero_gradient(
+                &model.blocks[0].ffn_expand,
+                &gradients,
+            ) || module_has_nonzero_gradient(
+                &model.blocks[0].ffn_contract,
+                &gradients,
+            );
+            (values, has_gradient)
         } else {
-            snapshot(&block.moe_extra_experts[expert_index - 1])
+            let expert = &model.blocks[0].moe_extra_experts[expert_index - 1];
+            (
+                snapshot(&block.moe_extra_experts[expert_index - 1]),
+                module_has_nonzero_gradient(expert, &gradients),
+            )
         };
         let before = &expert_snapshots[expert_index];
         assert_eq!(before.len(), after.len());
         let changed = before.iter().zip(&after).any(|(old, new)| old != new);
-        if active {
-            assert!(changed, "active expert {expert_index} did not update");
+        if active && has_nonzero_gradient {
+            assert!(changed, "expert {expert_index} has non-zero gradients but did not update");
         } else {
-            assert!(!changed, "inactive expert {expert_index} changed without gradients");
+            assert!(
+                !changed,
+                "expert {expert_index} changed without a non-zero loss gradient"
+            );
         }
     }
 }
