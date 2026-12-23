@@ -356,16 +356,23 @@ fn octonion_forward_cuda_dense_bf16_cublas_cached(
     let input_contiguous = is_contiguous(&input_cuda, batch, in_features);
     let dense_contiguous = is_contiguous(&dense_cuda, out_features, in_features);
     let output_contiguous = is_contiguous(&output_cuda, batch, out_features);
-    if input_cuda.dtype != DType::BF16
-        || dense_cuda.dtype != DType::BF16
-        || output_cuda.dtype != DType::F32
-        || !input_contiguous
-        || !dense_contiguous
-        || !output_contiguous
-    {
-        return Err(OctonionKernelError::UnsupportedLayout(
-            "BF16 cuBLAS layout mismatch: inspect input/dense/output dtype, shape and strides",
-        ));
+    if input_cuda.dtype != DType::BF16 {
+        return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS input dtype is not BF16"));
+    }
+    if dense_cuda.dtype != DType::BF16 {
+        return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS expanded-weight dtype is not BF16"));
+    }
+    if output_cuda.dtype != DType::F32 {
+        return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS output dtype is not FP32"));
+    }
+    if !input_contiguous {
+        return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS input is not contiguous row-major"));
+    }
+    if !dense_contiguous {
+        return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS expanded weights are not contiguous row-major"));
+    }
+    if !output_contiguous {
+        return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS output is not contiguous row-major"));
     }
 
     // Row-major Y[B,N] = X[B,K] * W[N,K]^T is the same memory operation as
