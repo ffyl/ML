@@ -12,8 +12,8 @@ const SEQ_LEN: usize = 128;
 const IN_FEATURES: usize = 128;
 const OUT_FEATURES: usize = 512;
 const LOWRANK_RANK: usize = 13;
-const WARMUP: usize = 5;
-const SAMPLES: usize = 25;
+const WARMUP: usize = 30;
+const SAMPLES: usize = 60;
 const LEARNING_RATE: f64 = 0.001;
 
 #[derive(Module, Debug)]
@@ -24,6 +24,48 @@ struct OctonionModel {
 #[derive(Module, Debug)]
 struct LowRankModel {
     layer: LowRankLinearModule,
+}
+
+#[derive(Clone, Copy)]
+struct Stats {
+    min: Duration,
+    p10: Duration,
+    median: Duration,
+    p90: Duration,
+    max: Duration,
+}
+
+impl Stats {
+    fn from_samples(mut samples: Vec<Duration>) -> Self {
+        assert!(!samples.is_empty(), "benchmark requires at least one sample");
+        samples.sort_unstable();
+        let at = |q: f64| -> Duration {
+            let index = ((samples.len() - 1) as f64 * q).round() as usize;
+            samples[index]
+        };
+        Self {
+            min: samples[0],
+            p10: at(0.10),
+            median: at(0.50),
+            p90: at(0.90),
+            max: samples[samples.len() - 1],
+        }
+    }
+
+    fn print(&self, name: &str, stage: &str) {
+        println!(
+            "{name:<18} {stage:<10} median {:>9.2} us | p10 {:>9.2} | p90 {:>9.2} | min {:>9.2} | max {:>9.2}",
+            micros(self.median),
+            micros(self.p10),
+            micros(self.p90),
+            micros(self.min),
+            micros(self.max),
+        );
+    }
+}
+
+fn micros(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1e6
 }
 
 fn seeded_values(seed: u64, count: usize, scale: f32) -> Vec<f32> {
@@ -43,12 +85,7 @@ fn synchronize(device: &<Cuda as BackendTypes>::Device) {
     <Cuda as Backend>::sync(device).expect("CUDA synchronization");
 }
 
-fn median(mut samples: Vec<Duration>) -> Duration {
-    samples.sort_unstable();
-    samples[samples.len() / 2]
-}
-
-fn measure<F: FnMut()>(mut operation: F, device: &<Cuda as BackendTypes>::Device) -> Duration {
+fn measure<F: FnMut()>(operation: &mut F, device: &<Cuda as BackendTypes>::Device) -> Duration {
     synchronize(device);
     let start = Instant::now();
     black_box(operation());
@@ -56,71 +93,88 @@ fn measure<F: FnMut()>(mut operation: F, device: &<Cuda as BackendTypes>::Device
     start.elapsed()
 }
 
-fn benchmark_forward(
-    name: &str,
-    mut operation: impl FnMut(),
+/// Warm up and measure two implementations in alternating order. Pairing them
+/// avoids always giving one implementation the same GPU clock/cache position.
+fn benchmark_pair<A, B>(
+    name_a: &str,
+    name_b: &str,
+    stage: &str,
+    mut operation_a: A,
+    mut operation_b: B,
     device: &<Cuda as BackendTypes>::Device,
-) -> Duration {
-    for _ in 0..WARMUP {
-        operation();
+) -> (Stats, Stats)
+where
+    A: FnMut(),
+    B: FnMut(),
+{
+    for i in 0..WARMUP {
+        if i % 2 == 0 {
+            operation_a();
+            synchronize(device);
+            operation_b();
+        } else {
+            operation_b();
+            synchronize(device);
+            operation_a();
+        }
         synchronize(device);
     }
-    let samples = (0..SAMPLES)
-        .map(|_| measure(&mut operation, device))
-        .collect();
-    let elapsed = median(samples);
-    println!("{name:<18} forward median: {:>10.2} us", elapsed.as_secs_f64() * 1e6);
-    elapsed
+
+    let mut samples_a = Vec::with_capacity(SAMPLES);
+    let mut samples_b = Vec::with_capacity(SAMPLES);
+    for i in 0..SAMPLES {
+        if i % 2 == 0 {
+            samples_a.push(measure(&mut operation_a, device));
+            samples_b.push(measure(&mut operation_b, device));
+        } else {
+            samples_b.push(measure(&mut operation_b, device));
+            samples_a.push(measure(&mut operation_a, device));
+        }
+    }
+
+    let stats_a = Stats::from_samples(samples_a);
+    let stats_b = Stats::from_samples(samples_b);
+    stats_a.print(name_a, stage);
+    stats_b.print(name_b, stage);
+    (stats_a, stats_b)
 }
 
-fn benchmark_octonion_training(
-    input: &Tensor<2>,
-    target: &Tensor<2>,
+fn make_octonion_step<'a>(
+    input: &'a Tensor<2>,
+    target: &'a Tensor<2>,
     model: OctonionModel,
-    device: &<Cuda as BackendTypes>::Device,
-) -> Duration {
+) -> impl FnMut() + 'a {
     let mut model = Some(model);
     let mut optimizer = AdamConfig::new().init();
-    let mut step = || {
+    move || {
         let current = model.take().expect("Octonion model");
         let output = current.layer.forward(input.clone()).expect("Octonion forward");
-        let loss = (output - target.clone()).square().sum()
+        let loss = (output - target.clone())
+            .square()
+            .sum()
             .mul_scalar(1.0 / (BATCH * SEQ_LEN * OUT_FEATURES) as f32);
         let gradients = GradientsParams::from_grads(loss.backward(), &current);
         model = Some(optimizer.step(LEARNING_RATE, current, gradients));
-    };
-    for _ in 0..WARMUP {
-        step();
-        synchronize(device);
     }
-    let elapsed = median((0..SAMPLES).map(|_| measure(&mut step, device)).collect());
-    println!("Octonion           train median:   {:>10.2} us", elapsed.as_secs_f64() * 1e6);
-    elapsed
 }
 
-fn benchmark_lowrank_training(
-    input: &Tensor<2>,
-    target: &Tensor<2>,
+fn make_lowrank_step<'a>(
+    input: &'a Tensor<2>,
+    target: &'a Tensor<2>,
     model: LowRankModel,
-    device: &<Cuda as BackendTypes>::Device,
-) -> Duration {
+) -> impl FnMut() + 'a {
     let mut model = Some(model);
     let mut optimizer = AdamConfig::new().init();
-    let mut step = || {
+    move || {
         let current = model.take().expect("LowRank model");
         let output = current.layer.forward(input.clone()).expect("LowRank forward");
-        let loss = (output - target.clone()).square().sum()
+        let loss = (output - target.clone())
+            .square()
+            .sum()
             .mul_scalar(1.0 / (BATCH * SEQ_LEN * OUT_FEATURES) as f32);
         let gradients = GradientsParams::from_grads(loss.backward(), &current);
         model = Some(optimizer.step(LEARNING_RATE, current, gradients));
-    };
-    for _ in 0..WARMUP {
-        step();
-        synchronize(device);
     }
-    let elapsed = median((0..SAMPLES).map(|_| measure(&mut step, device)).collect());
-    println!("LowRank            train median:   {:>10.2} us", elapsed.as_secs_f64() * 1e6);
-    elapsed
 }
 
 fn main() {
@@ -136,8 +190,8 @@ fn main() {
         TensorData::new(target_values, [rows, OUT_FEATURES]),
         &device,
     );
-    // Synchronization requires the concrete CubeCL device. Strip the
-    // autodiff context from a tensor before converting it to the base CUDA backend.
+
+    // Extract the concrete CubeCL device required by CUDA synchronization.
     let cuda_device = input
         .clone()
         .without_autodiff()
@@ -161,30 +215,40 @@ fn main() {
     let octonion_params = 8 * (OUT_FEATURES / 8) * (IN_FEATURES / 8);
     let lowrank_params = lowrank.layer.parameter_count();
     println!(
-        "OctoX layer comparison | FP32 | batch={BATCH} seq={SEQ_LEN} rows={rows}          {IN_FEATURES}->{OUT_FEATURES} | warmup={WARMUP} samples={SAMPLES}"
+        "OctoX paired layer benchmark | FP32 | batch={BATCH} seq={SEQ_LEN} rows={rows} {IN_FEATURES}->{OUT_FEATURES} | warmup={WARMUP} samples={SAMPLES}"
     );
-    println!("Parameters: Octonion={octonion_params}, LowRank(r={LOWRANK_RANK})={lowrank_params} ({:+.2}%)",
-        (lowrank_params as f64 / octonion_params as f64 - 1.0) * 100.0);
+    println!(
+        "Parameters: Octonion={octonion_params}, LowRank(r={LOWRANK_RANK})={lowrank_params} ({:+.2}%)",
+        (lowrank_params as f64 / octonion_params as f64 - 1.0) * 100.0
+    );
+    println!("Statistics: median / p10 / p90 / min / max; implementations are measured in alternating order.");
 
-    let oct_forward = benchmark_forward(
+    let (oct_forward, low_forward) = benchmark_pair(
         "Octonion",
-        || drop(black_box(octonion.layer.forward(input.clone()).expect("Octonion forward"))),
-        &cuda_device,
-    );
-    let low_forward = benchmark_forward(
         "LowRank",
+        "forward",
+        || drop(black_box(octonion.layer.forward(input.clone()).expect("Octonion forward"))),
         || drop(black_box(lowrank.layer.forward(input.clone()).expect("LowRank forward"))),
         &cuda_device,
     );
-    let oct_train = benchmark_octonion_training(&input, &target, octonion, &cuda_device);
-    let low_train = benchmark_lowrank_training(&input, &target, lowrank, &cuda_device);
+
+    let oct_step = make_octonion_step(&input, &target, octonion);
+    let low_step = make_lowrank_step(&input, &target, lowrank);
+    let (oct_train, low_train) = benchmark_pair(
+        "Octonion",
+        "LowRank",
+        "train",
+        oct_step,
+        low_step,
+        &cuda_device,
+    );
 
     println!(
         "Ratios (LowRank / Octonion): forward={:.3}x, train_step={:.3}x",
-        low_forward.as_secs_f64() / oct_forward.as_secs_f64(),
-        low_train.as_secs_f64() / oct_train.as_secs_f64(),
+        low_forward.median.as_secs_f64() / oct_forward.median.as_secs_f64(),
+        low_train.median.as_secs_f64() / oct_train.median.as_secs_f64(),
     );
     println!(
-        "Includes forward, MSE, autodiff backward, gradient collection and Adam update.          CUDA sync brackets each sample; data setup is excluded. Run on an otherwise idle GPU."
+        "Training includes forward, MSE, autodiff backward, gradient collection and Adam update. CUDA sync brackets each sample; data setup is excluded. Run on an otherwise idle GPU."
     );
 }
