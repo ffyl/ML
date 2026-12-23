@@ -15,7 +15,7 @@ use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{
-        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        Clear as TerminalClear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
         enable_raw_mode,
     },
 };
@@ -2252,7 +2252,7 @@ impl TuiGuard {
         if let Err(error) = execute!(
             io::stdout(),
             EnterAlternateScreen,
-            Clear(ClearType::All),
+            TerminalClear(ClearType::All),
             MoveTo(0, 0),
             Hide
         ) {
@@ -2268,7 +2268,7 @@ impl Drop for TuiGuard {
         let _ = execute!(
             io::stdout(),
             Show,
-            Clear(ClearType::All),
+            TerminalClear(ClearType::All),
             MoveTo(0, 0),
             LeaveAlternateScreen
         );
