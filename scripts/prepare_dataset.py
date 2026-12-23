@@ -21,8 +21,11 @@ from urllib.parse import urlparse
 
 try:
     from datasets import __version__ as datasets_version
-from datasets import load_dataset
-from packaging.version import Version
+    from datasets import load_dataset
+    from packaging.version import Version
+except ImportError:
+    print("Missing dependency. Install with: python -m pip install -r scripts/requirements-dataset.txt", file=sys.stderr)
+    raise
 
 if sys.version_info >= (3, 14) and Version(datasets_version) < Version("4.4.0"):
     raise SystemExit(
@@ -30,9 +33,6 @@ if sys.version_info >= (3, 14) and Version(datasets_version) < Version("4.4.0"):
         f"found datasets {datasets_version}. Run: "
         "python -m pip install --upgrade 'datasets>=4.4.0,<5.0.0'"
     )
-except ImportError:
-    print("Missing dependency. Install with: python -m pip install -r scripts/requirements-dataset.txt", file=sys.stderr)
-    raise
 
 DEFAULT_WEIGHTS = {
     "rust_code": 0.25,
