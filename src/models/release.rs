@@ -175,6 +175,9 @@ pub fn load_release_package(
         n_layers: manifest.run.layers,
         pad_token_id: manifest.run.pad_token_id as usize,
         tie_weights: manifest.run.tie_weights,
+        moe_enabled: manifest.run.moe_enabled,
+        moe_experts: manifest.run.moe_experts,
+        moe_start_layer: manifest.run.moe_start_layer,
     };
     model_config.validate()?;
     let model = OctonionTransformer::new(model_config, device)?
