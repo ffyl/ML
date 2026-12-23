@@ -238,8 +238,8 @@ fn draw(s:&Settings,selected:usize,message:&str){
         s.lr.to_string(), s.warmup.to_string(), s.val_interval.to_string(),
         format!("{}{}", s.val_batches, if s.val_batches == 0 {" (full split)"} else {""}),
         s.seed.to_string(), s.kernel.clone(),
-        if s.tied {"ON"} else {"OFF"}.into(),
-        if s.checkpoint {"BALANCED"} else {"OFF"}.into(),
+        (if s.tied {"ON"} else {"OFF"}).into(),
+        (if s.checkpoint {"BALANCED"} else {"OFF"}).into(),
     ];
     let mut config_lines = Vec::new();
     if width >= 100 {
