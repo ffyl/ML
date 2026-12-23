@@ -144,7 +144,9 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
             .as_ref()
             .map(|path| path.display().to_string()),
         precision: "FP32".to_owned(),
-        architecture: if options.tie_weights {
+        architecture: if options.moe_enabled {
+            format!("decoder-only; shared Octonion attention; Top-1 sparse MoE FFN; {} experts in layers {}..{}; load-balancing coefficient=0.01; {}", options.moe_experts, options.moe_start_layer, LAYERS - 1, if options.tie_weights { "tied FP32 LM projection" } else { "independent dense bias-free LM head" })
+        } else if options.tie_weights {
             "decoder-only; learned absolute positions; pre-RMSNorm (epsilon 1e-6); fused Octonion QKV D->3D; causal scaled dot-product attention; Octonion attention output; Octonion FFN D->4D->D with GELU; residual connections; tied FP32 LM projection using token_embedding.weight transpose; embeddings initialized Normal(0, 0.02); Octonion weights initialized Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned()
         } else {
             "decoder-only; learned absolute positions; pre-RMSNorm (epsilon 1e-6); fused Octonion QKV D->3D; causal scaled dot-product attention; Octonion attention output; Octonion FFN D->4D->D with GELU; residual connections; independent dense bias-free LM head; embeddings and LM head initialized Normal(0, 0.02); Octonion weights initialized Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned()
