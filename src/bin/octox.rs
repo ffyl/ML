@@ -14,6 +14,9 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use burn::prelude::Device;
+use octox::{data::wiki::{BOS_ID, EOS_ID, PAD_ID}, models::generation::{greedy_generate, load_inference_checkpoint}};
+use tokenizers::Tokenizer;
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
@@ -354,6 +357,137 @@ fn checkpoint_manager(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, out
     Ok(())
 }
 
+
+fn render_inference_playground(
+    frame: &mut Frame,
+    checkpoint: &str,
+    transcript: &str,
+    input: &str,
+    status: &str,
+) {
+    let area = frame.area();
+    let chunks = Layout::default().direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(5), Constraint::Length(5), Constraint::Length(3)])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" OCTOX ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+            Span::raw("INFERENCE PLAYGROUND"),
+        ])).block(Block::default().borders(Borders::BOTTOM)),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(transcript).wrap(Wrap { trim: false })
+            .block(Block::default().title(format!(" MODEL: {checkpoint} ")).borders(Borders::ALL)),
+        chunks[1],
+    );
+    frame.render_widget(
+        Paragraph::new(input).wrap(Wrap { trim: false })
+            .block(Block::default().title(" PROMPT (Enter to generate) ").borders(Borders::ALL)),
+        chunks[2],
+    );
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(status, Style::default().fg(Color::Yellow))),
+            Line::from(Span::styled("Type prompt  Enter Generate  Esc Back", Style::default().fg(Color::DarkGray))),
+        ]).block(Block::default().borders(Borders::TOP)),
+        chunks[3],
+    );
+}
+
+fn inference_playground(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    settings: &Settings,
+) -> Result<(), String> {
+    let entries = checkpoint_entries(Path::new(&settings.output)).map_err(|e| e.to_string())?;
+    if entries.is_empty() {
+        return Err(format!("no checkpoints found in {}", settings.output));
+    }
+    let chosen = entries.iter().find(|entry| entry.is_best)
+        .or_else(|| entries.last()).ok_or("no usable checkpoint")?;
+    let checkpoint_path = Path::new(&settings.output).join(format!("checkpoint-{:06}", chosen.step));
+    let checkpoint_label = format!("checkpoint-{:06}", chosen.step);
+
+    terminal.draw(|frame| {
+        let area = frame.area();
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(format!("Loading {checkpoint_label} onto CUDA device 0..."))
+                .block(Block::default().title(" OCTOX INFERENCE ").borders(Borders::ALL)),
+            area,
+        );
+    }).map_err(|e| e.to_string())?;
+
+    let device = Device::cuda(0);
+    let checkpoint = load_inference_checkpoint(&checkpoint_path, &device).map_err(|e| e.to_string())?;
+    let tokenizer_path = Path::new(&settings.data).join("tokenizer.json");
+    let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| e.to_string())?;
+    if tokenizer.get_vocab_size(true) != checkpoint.run.vocab_size {
+        return Err("dataset tokenizer vocabulary does not match checkpoint".into());
+    }
+
+    let mut transcript = format!(
+        "Loaded {}\nModel tensors: {}\nGreedy decoding; max context: {} tokens.\n\n",
+        checkpoint.checkpoint_identity,
+        checkpoint.model_parameter_tensor_count,
+        checkpoint.run.sequence_length,
+    );
+    let mut input = String::new();
+    let mut status = "Inference ready. This is raw causal generation, not instruction-tuned chat.".to_string();
+    loop {
+        terminal.draw(|frame| render_inference_playground(
+            frame, &checkpoint_label, &transcript, &input, &status,
+        )).map_err(|e| e.to_string())?;
+        if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? { continue; }
+        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else { continue; };
+        if key.kind != KeyEventKind::Press { continue; }
+        match key.code {
+            KeyCode::Esc => break,
+            KeyCode::Backspace => { input.pop(); }
+            KeyCode::Enter => {
+                let prompt = input.trim().to_owned();
+                if prompt.is_empty() { continue; }
+                input.clear();
+                let encoding = tokenizer.encode(prompt.as_str(), false).map_err(|e| e.to_string())?;
+                let available = checkpoint.run.sequence_length.saturating_sub(encoding.len().saturating_add(1));
+                if available == 0 {
+                    status = format!("Prompt is too long for the {}-token context.", checkpoint.run.sequence_length);
+                    continue;
+                }
+                let max_new_tokens = available.min(48);
+                status = format!("Generating up to {max_new_tokens} tokens...");
+                terminal.draw(|frame| render_inference_playground(
+                    frame, &checkpoint_label, &transcript, &input, &status,
+                )).map_err(|e| e.to_string())?;
+                match greedy_generate(
+                    &checkpoint.model,
+                    &tokenizer,
+                    &prompt,
+                    max_new_tokens,
+                    checkpoint.run.sequence_length,
+                    PAD_ID,
+                    BOS_ID,
+                    EOS_ID,
+                    &device,
+                ) {
+                    Ok(generation) => {
+                        transcript.push_str("PROMPT\n");
+                        transcript.push_str(&prompt);
+                        transcript.push_str("\n\nGENERATION\n");
+                        transcript.push_str(&generation.text);
+                        transcript.push_str(if generation.stopped_on_eos { "\n\n[EOS]\n\n" } else { "\n\n" });
+                        status = format!("Generated {} tokens.", generation.token_ids.len());
+                    }
+                    Err(error) => status = format!("Generation failed: {error}"),
+                }
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => input.push(ch),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str) {
     let area = frame.area();
     let outer = Layout::default().direction(Direction::Vertical)
@@ -445,7 +579,7 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
 
     let footer = Paragraph::new(vec![
         Line::from(Span::styled(message, Style::default().fg(Color::Green))),
-        Line::from(Span::styled("↑/↓ Navigate  Enter Edit  Space Toggle  ←/→ Change kernel  S Start  C Checkpoints  Q Quit",
+        Line::from(Span::styled("↑/↓ Navigate  Enter Edit  Space Toggle  ←/→ Kernel  S Start  C Checkpoints  I Inference  Q Quit",
             Style::default().fg(Color::DarkGray))),
     ]).block(Block::default().borders(Borders::TOP));
     frame.render_widget(footer, outer[3]);
@@ -513,6 +647,10 @@ fn tui() -> Result<(), String> {
         if key.kind != KeyEventKind::Press { continue; }
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => { save(&settings); break; }
+            KeyCode::Char('i') | KeyCode::Char('I') => {
+                inference_playground(&mut terminal, &settings)?;
+                message = "Returned from Inference Playground.".into();
+            }
             KeyCode::Char('c') | KeyCode::Char('C') => {
                 checkpoint_manager(&mut terminal, Path::new(&settings.output))?;
                 message = "Returned from Checkpoint Manager.".into();
