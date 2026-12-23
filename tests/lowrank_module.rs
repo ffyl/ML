@@ -3,7 +3,10 @@ use burn::tensor::TensorData;
 use octox::layers::lowrank_module::{LowRankLinearError, LowRankLinearModule};
 
 fn read_f32<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
-    tensor.into_data().try_to_vec::<f32>().expect("FP32 CUDA tensor")
+    tensor
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("FP32 CUDA tensor")
 }
 
 #[test]
@@ -39,10 +42,7 @@ fn lowrank_linear_forward_and_factor_gradients_are_valid() {
     assert!(read_f32(output).iter().all(|value| value.is_finite()));
 
     let input = Tensor::<2>::from_data(
-        TensorData::new(
-            (0..64).map(|i| (i as f32 - 17.0) / 31.0).collect(),
-            [4, 16],
-        ),
+        TensorData::new((0..64).map(|i| (i as f32 - 17.0) / 31.0).collect(), [4, 16]),
         &device,
     );
     let target = Tensor::<2>::zeros([4, 24], &device);
