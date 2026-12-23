@@ -305,6 +305,13 @@ fn best_checkpoint_step(output_dir: &Path) -> Option<usize> {
         .map(|(step, _)| step)
 }
 
+fn checkpoint_step_exists(output_dir: &Path, step: usize) -> bool {
+    fs::read_dir(output_dir).ok().into_iter().flatten().flatten().any(|entry| {
+        entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+            && entry.file_name().to_str().and_then(checkpoint_step) == Some(step)
+    })
+}
+
 fn checkpoint_entries(output_dir: &Path) -> io::Result<Vec<CheckpointEntry>> {
     if !output_dir.is_dir() { return Ok(Vec::new()); }
     let best = best_checkpoint_step(output_dir);
@@ -430,7 +437,7 @@ fn checkpoint_manager(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, out
                         if let Ok(raw) = fs::read_to_string(&summary_path) {
                             if let Ok(mut summary) = serde_json::from_str::<serde_json::Value>(&raw) {
                                 if let Some(inventory) = summary.get_mut("checkpoint_inventory").and_then(|v| v.as_array_mut()) {
-                                    inventory.retain(|item| item.get("step").and_then(|v| v.as_u64()) != Some(step as u64));
+                                    inventory.retain(|item| item.get("step").and_then(|v| v.as_u64()) != Some(step as u64) || checkpoint_step_exists(output_dir, step));
                                     if let Ok(updated) = serde_json::to_vec_pretty(&summary) {
                                         let _ = fs::write(&summary_path, updated);
                                     }
@@ -919,6 +926,12 @@ fn attached_training_monitor(terminal: &mut Terminal<CrosstermBackend<io::Stdout
 }
 
 fn launch(settings: &Settings, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), String> {
+    if let Some(active) = read_active_training() {
+        if process_is_running(active.pid) {
+            return Err(format!("training process {} is already running; press A to attach to it", active.pid));
+        }
+        let _ = fs::remove_file(active_training_path());
+    }
     let d = data_info(&settings.data)?;
     if !(1..=64).contains(&settings.batch) { return Err("batch size must be 1..=64".into()); }
     if !(1..=100).contains(&settings.epochs) { return Err("epochs must be 1..=100".into()); }
