@@ -637,13 +637,6 @@ fn octonion_forward_cuda_tensor_core_impl(
     Ok(output)
 }
 
-fn octonion_forward_selected(
-    input: Tensor<2>,
-    weights: Tensor<3>,
-) -> Result<Tensor<2>, OctonionKernelError> {
-    Ok(octonion_forward_selected_with_cache(input, weights)?.0)
-}
-
 pub(crate) fn selected_forward_kernel() -> &'static str {
     static FORWARD_KERNEL: OnceLock<String> = OnceLock::new();
     FORWARD_KERNEL
@@ -664,9 +657,22 @@ pub(crate) fn octonion_forward_selected_with_cache(
 
         #[cfg(feature = "cublas-gemm")]
         "dense_fp16_cublas" => {
-            let (output, dense_weights, input_f16) =
-                octonion_forward_cuda_dense_fp16_cublas_cached(input, weights)?;
-            Ok((output, Some(dense_weights), Some(input_f16)))
+            // Some Burn/CubeCL operations produce storage-tiled tensors. cuBLAS
+            // accepts only contiguous row-major buffers, so retain the fast path
+            // where possible and fall back to the equivalent CubeCL GEMM otherwise.
+            let fallback_input = input.clone();
+            let fallback_weights = weights.clone();
+            match octonion_forward_cuda_dense_fp16_cublas_cached(input, weights) {
+                Ok((output, dense_weights, input_f16)) => {
+                    Ok((output, Some(dense_weights), Some(input_f16)))
+                }
+                Err(OctonionKernelError::UnsupportedLayout(_)) => {
+                    let (output, dense_weights, input_f16) =
+                        octonion_forward_cuda_dense_fp16_cached(fallback_input, fallback_weights)?;
+                    Ok((output, Some(dense_weights), Some(input_f16)))
+                }
+                Err(error) => Err(error),
+            }
         }
         _ => Ok((octonion_forward_cuda(input, weights)?, None, None)),
     }
