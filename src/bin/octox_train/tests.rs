@@ -466,6 +466,36 @@ mod stage7_tests {
     }
 
     #[test]
+    fn gpu_global_gradient_clipping_scales_gradients_on_device() -> AppResult<()> {
+        let _guard = CUDA_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = Device::cuda(0).autodiff();
+        device.seed(88_082);
+        let model = OctonionTransformer::new(small_config(), &device)?.train();
+        let batch = test_batch(&device, 1);
+        let loss = model.next_token_loss(model.forward(batch.clone())?, batch)?;
+        let mut gradients = loss.backward();
+
+        let (norm_before, norm_after) =
+            clip_global_gradient_norm(&model, &mut gradients, 0.01, &HashSet::new())?;
+        let norm_before = read_float_scalar(norm_before)?;
+        let norm_after = read_float_scalar(norm_after)?;
+        let actual_norm = gradient_norm(&model, &gradients, &HashSet::new())?;
+
+        assert!(norm_before > 0.01, "test gradient norm was not above clip threshold");
+        assert!(
+            (norm_after - 0.01).abs() < 1e-4,
+            "reported clipped norm was {norm_after}"
+        );
+        assert!(
+            (actual_norm - 0.01).abs() < 1e-4,
+            "actual clipped gradient norm was {actual_norm}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn deterministic_training_resume_restores_model_optimizer_and_sampler() -> AppResult<()> {
         let _guard = CUDA_TEST_LOCK
             .lock()
