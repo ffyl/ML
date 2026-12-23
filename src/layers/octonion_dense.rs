@@ -228,6 +228,7 @@ fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTen
 
 fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
     let primitive = tensor
+        .without_autodiff()
         .try_into_primitive::<Cuda>()
         .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
     Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
@@ -235,6 +236,7 @@ fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTen
 
 fn materialize_cuda_1d_int(tensor: Tensor<1, Int>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
     let primitive = tensor
+        .without_autodiff()
         .try_into_primitive::<Cuda>()
         .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
     Ok(primitive.client.clone().resolve_tensor_int::<burn_cubecl::CubeBackend>(primitive))
