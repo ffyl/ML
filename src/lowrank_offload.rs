@@ -178,6 +178,7 @@ impl LowRankResidencyManager {
     }
 
     pub fn is_resident(&self, id: FactorId) -> bool { self.resident.contains_key(&id) }
+    pub fn is_pinned(&self, id: FactorId) -> bool { self.resident.get(&id).is_some_and(|entry| entry.pinned) }
     pub fn resident_count(&self) -> usize { self.resident.len() }
     pub fn pinned_count(&self) -> usize { self.resident.values().filter(|entry| entry.pinned).count() }
     pub fn budget_bytes(&self) -> usize { self.budget_bytes }
@@ -187,6 +188,7 @@ impl LowRankResidencyManager {
     fn tick(&mut self) { self.clock = self.clock.wrapping_add(1); }
 }
 
+include!("lowrank_offload_cuda.rs");
 include!("lowrank_offload_adamw.rs");
 include!("lowrank_offload_runtime.rs");
 
@@ -631,6 +633,160 @@ mod tests {
         let g1 = opt.params[m.blocks[0].qkv_projection.a_opt_idx].grad.clone();
         let expected: Vec<f32> = g1.iter().zip(&g2).map(|(a, b)| a + b).collect();
         assert_close(&g_acc, &expected, 1e-5);
+    }
+
+    #[test]
+    fn cuda_event_ordering_and_elapsed_time() {
+        let _guard = cuda_test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _device = Device::cuda(0).autodiff();
+        let s1 = CudaTransferStream::new_non_blocking().unwrap();
+        let s2 = CudaTransferStream::new_non_blocking().unwrap();
+        let start = CudaEventHandle::new_timed().unwrap();
+        let mid = CudaEventHandle::new_timed().unwrap();
+        let end = CudaEventHandle::new_timed().unwrap();
+
+        start.record(s1.raw()).unwrap();
+        mid.record(s1.raw()).unwrap();
+        // Order s2 strictly after s1's `mid` event without blocking the CPU.
+        mid.wait_on_stream(s2.raw()).unwrap();
+        end.record(s2.raw()).unwrap();
+        end.synchronize().unwrap();
+
+        assert!(start.is_complete().unwrap());
+        assert!(mid.is_complete().unwrap());
+        assert!(end.is_complete().unwrap());
+        let elapsed = start.elapsed_ms(&mid).unwrap();
+        assert!(elapsed.is_finite() && elapsed >= 0.0);
+    }
+
+    #[test]
+    fn pinned_double_buffer_async_roundtrip_and_event_reuse() {
+        let _guard = cuda_test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = Device::cuda(0).autodiff();
+        let mut cuda = OffloadCudaContext::new(OffloadProfile::new(true)).unwrap();
+
+        // Issue more roundtrips than H2D pool slots (2) to force event-guarded reuse
+        // and dynamic pinned buffer growth.
+        for iter in 0..8usize {
+            let n = if iter < 3 { 128 } else { 2048 };
+            let src: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 + (iter as f32) * 10.0).collect();
+            let t = cuda.upload_f32_async(&src, [n], &device).unwrap();
+            // Run a compute op on the uploaded tensor to prove compute_stream waited on h2d_done.
+            let doubled = t * 2.0;
+            let pending = enqueue_d2h_t1(&mut cuda, doubled).unwrap();
+            let dst = cuda.finish_d2h_vec(pending).unwrap();
+            let expected: Vec<f32> = src.iter().map(|v| v * 2.0).collect();
+            assert_close(&dst, &expected, 1e-5);
+        }
+        cuda.drain_transfers().unwrap();
+        assert_eq!(cuda.profile.h2d_count, 8);
+        assert_eq!(cuda.profile.d2h_count, 8);
+        assert!(cuda.profile.h2d_bytes > 0);
+        assert!(cuda.profile.d2h_bytes > 0);
+        assert!(cuda.profile.peak_pinned_bytes > 0);
+    }
+
+    #[test]
+    fn busy_factor_cannot_be_evicted_during_async_use() {
+        let _guard = cuda_test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = Device::cuda(0).autodiff();
+        let mut cuda = OffloadCudaContext::new(OffloadProfile::new(false)).unwrap();
+        let mut cache = GpuFactorCache::new(32); // holds exactly two 4-element FP32 factors
+
+        for id in 1..=3u64 {
+            cache
+                .insert_host(FactorId(id), HostFactor::new(1, 4, vec![id as f32; 4]).unwrap())
+                .unwrap();
+        }
+        let t1 = cache.admit_and_pin_async(FactorId(1), &device, &mut cuda).unwrap();
+        let _t2 = cache.admit_and_pin_async(FactorId(2), &device, &mut cuda).unwrap();
+        // While both factors are pinned, admitting factor 3 must be refused.
+        assert!(matches!(
+            cache.admit_and_pin_async(FactorId(3), &device, &mut cuda),
+            Err(OffloadError::Residency(ResidencyError::PinnedFactorsExceedBudget { .. }))
+        ));
+        // Unpin factor 2 only: factor 1 remains pinned, so admitting factor 3 must evict 2, never 1.
+        cache.unpin(FactorId(2)).unwrap();
+        let _t3 = cache.admit_and_pin_async(FactorId(3), &device, &mut cuda).unwrap();
+        assert!(cache.residency.is_resident(FactorId(1)));
+        assert!(!cache.residency.is_resident(FactorId(2)));
+        assert!(cache.residency.is_resident(FactorId(3)));
+        // Explicitly attempting to evict a pinned factor must fail.
+        assert!(cache.evict(FactorId(1)).is_err());
+        // Verify factor 1's GPU data remained intact.
+        let p = enqueue_d2h_t2(&mut cuda, t1).unwrap();
+        assert_close(&cuda.finish_d2h_vec(p).unwrap(), &[1.0; 4], 1e-6);
+        cache.unpin(FactorId(1)).unwrap();
+        cache.unpin(FactorId(3)).unwrap();
+        cache.evict(FactorId(1)).unwrap();
+        assert!(!cache.residency.is_resident(FactorId(1)));
+    }
+
+    #[test]
+    fn weight_update_invalidates_stale_gpu_factors_and_updates_profile() {
+        let _guard = cuda_test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = Device::cuda(0).autodiff();
+        device.seed(4242);
+        let config = OctonionTransformerConfig {
+            vocab_size: 32,
+            d_model: 16,
+            n_heads: 2,
+            seq_len: 8,
+            d_ff: 64,
+            n_layers: 2,
+            pad_token_id: 0,
+            tie_weights: true,
+            moe_enabled: false,
+            moe_experts: 4,
+            moe_start_layer: 0,
+        };
+        let rank = 4;
+        let budget = min_block_vram_budget_bytes(&config, rank);
+        let (mut m, mut opt) =
+            OffloadedLowRankModel::new_initialized(config, rank, &device, budget, 0.95, 0.1, true)
+                .unwrap();
+        m.set_profiling(true).unwrap();
+
+        let batch = Tensor::<2, Int>::from_data(
+            TensorData::new((0..16).map(|i| (i % 31 + 1) as i32).collect::<Vec<_>>(), [2, 8]),
+            &device,
+        );
+        let before_w = m
+            .factors
+            .residency
+            .host_factor(m.blocks[0].qkv_projection.a_id)
+            .unwrap()
+            .values()
+            .to_vec();
+
+        opt.zero_grad();
+        let out = m.forward_backward_step(batch.clone(), &device, &mut opt).unwrap();
+        assert_eq!(out.missing_grads, 0);
+        m.apply_optimizer_step(&mut opt, 0.05).unwrap();
+
+        // After optimizer step, all cached GPU copies must be invalidated.
+        assert_eq!(m.factors.resident_tensor_count(), 0);
+        let after_w = m
+            .factors
+            .residency
+            .host_factor(m.blocks[0].qkv_projection.a_id)
+            .unwrap()
+            .values()
+            .to_vec();
+        let max_delta = before_w
+            .iter()
+            .zip(&after_w)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_delta > 0.0, "expected weights to change after optimizer step");
+
+        let prof = m.offload_profile().expect("profile should exist");
+        assert!(prof.enabled);
+        assert_eq!(prof.steps, 1);
+        assert!(prof.h2d_count > 0);
+        assert!(prof.d2h_count > 0);
+        assert!(prof.h2d_bytes > 0);
+        assert!(prof.d2h_bytes > 0);
     }
 
     fn cuda_test_lock() -> &'static std::sync::Mutex<()> {

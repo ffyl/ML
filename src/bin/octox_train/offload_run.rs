@@ -637,6 +637,25 @@ fn run_offload_training(
         obj.insert("offload_cache_hits".to_owned(), serde_json::json!(model.factors.stats.cache_hits));
         obj.insert("offload_evictions".to_owned(), serde_json::json!(model.factors.stats.evictions));
         obj.insert("offload_uploads".to_owned(), serde_json::json!(model.factors.stats.uploads));
+        if let Some(prof) = model.offload_profile() {
+            obj.insert(
+                "offload_profile".to_owned(),
+                serde_json::json!({
+                    "enabled": prof.enabled,
+                    "steps": prof.steps,
+                    "h2d_gpu_ms": prof.h2d_gpu_ms,
+                    "d2h_gpu_ms": prof.d2h_gpu_ms,
+                    "sync_wait_ms": prof.sync_wait_ms,
+                    "h2d_bytes": prof.h2d_bytes,
+                    "d2h_bytes": prof.d2h_bytes,
+                    "h2d_count": prof.h2d_count,
+                    "d2h_count": prof.d2h_count,
+                    "prefetch_issued": prof.prefetch_issued,
+                    "prefetch_hits": prof.prefetch_hits,
+                    "peak_pinned_bytes": prof.peak_pinned_bytes,
+                }),
+            );
+        }
     }
     let summary_file = OpenOptions::new()
         .write(true)

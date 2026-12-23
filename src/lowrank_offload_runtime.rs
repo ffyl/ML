@@ -17,7 +17,6 @@
 //   factor copies so the next step always uploads fresh weights.
 
 use std::path::Path;
-use std::time::Instant;
 
 use burn::module::Param;
 use burn::nn::{
@@ -148,6 +147,45 @@ impl GpuFactorCache {
         Ok(tensor)
     }
 
+    /// Async, event-guarded variant of [`admit_and_pin`] using a dedicated non-blocking
+    /// CUDA transfer stream and double-buffered pinned host memory.
+    pub fn admit_and_pin_async(
+        &mut self,
+        id: FactorId,
+        device: &Device,
+        cuda: &mut OffloadCudaContext,
+    ) -> Result<Tensor<2>, OffloadError> {
+        let victims = self.residency.admit(id)?;
+        for victim in victims {
+            if self.device_tensors.remove(&victim).is_some() {
+                self.stats.evictions += 1;
+            }
+        }
+        let tensor = if let Some(existing) = self.device_tensors.get(&id) {
+            self.stats.cache_hits += 1;
+            existing.clone()
+        } else {
+            let host = self.residency.host_factor(id)?;
+            let shape = host.shape();
+            let byte_len = host.byte_len() as u64;
+            let t = cuda.upload_f32_async(host.values(), shape, device)?;
+            self.device_tensors.insert(id, t.clone());
+            self.stats.uploads += 1;
+            self.stats.bytes_uploaded += byte_len;
+            t
+        };
+        self.residency.pin(id)?;
+        let res_bytes = self.residency.resident_bytes();
+        if res_bytes > self.stats.peak_resident_bytes {
+            self.stats.peak_resident_bytes = res_bytes;
+        }
+        let res_count = self.device_tensors.len();
+        if res_count > self.stats.peak_resident_factors {
+            self.stats.peak_resident_factors = res_count;
+        }
+        Ok(tensor)
+    }
+
     /// Releases the eviction pin on `id` after compute using its GPU handle has finished.
     pub fn unpin(&mut self, id: FactorId) -> Result<(), OffloadError> {
         self.residency.unpin(id)?;
@@ -156,8 +194,15 @@ impl GpuFactorCache {
 
     /// Evicts a single factor from VRAM (must be unpinned).
     pub fn evict(&mut self, id: FactorId) -> Result<(), OffloadError> {
-        if self.device_tensors.remove(&id).is_some() {
+        if self.residency.is_pinned(id) {
+            return Err(OffloadError::InvalidParameter(format!(
+                "cannot evict pinned factor {}",
+                id.0
+            )));
+        }
+        if self.device_tensors.contains_key(&id) {
             self.residency.release(id)?;
+            self.device_tensors.remove(&id);
             self.stats.evictions += 1;
         }
         Ok(())
@@ -296,6 +341,9 @@ pub struct OffloadedLowRankModel {
     /// Optional explicit per-block factor eviction immediately after unpinning.
     /// Useful when strictly minimizing peak VRAM.
     pub eager_evict_after_block: bool,
+    /// Lazily initialized CUDA transfer stream, event handles, pinned double-buffer
+    /// pools, and optional CUDA-event profiler.
+    pub cuda: Option<OffloadCudaContext>,
 }
 
 fn should_exclude_wd(name: &str, exclude: bool) -> bool {
@@ -315,6 +363,7 @@ fn read_tensor_vec<const D: usize>(t: Tensor<D>) -> Result<Vec<f32>, OffloadErro
         .map_err(|e| OffloadError::Tensor(format!("tensor f32 decode failed: {e}")))
 }
 
+#[allow(dead_code)]
 fn read_scalar_f32(t: Tensor<1>) -> Result<f32, OffloadError> {
     let v = read_tensor_vec(t)?;
     if v.len() != 1 {
@@ -607,6 +656,7 @@ impl OffloadedLowRankModel {
                 blocks,
                 factors,
                 eager_evict_after_block: false,
+                cuda: None,
             },
             optimizer,
         ))
@@ -795,9 +845,29 @@ impl OffloadedLowRankModel {
                 blocks,
                 factors,
                 eager_evict_after_block: false,
+                cuda: None,
             },
             optimizer,
         ))
+    }
+
+    /// Lazily initializes the dedicated CUDA transfer stream and pinned double-buffer pools.
+    pub fn ensure_cuda_context(&mut self) -> Result<&mut OffloadCudaContext, OffloadError> {
+        if self.cuda.is_none() {
+            let profile = OffloadProfile::from_env();
+            self.cuda = Some(OffloadCudaContext::new(profile)?);
+        }
+        Ok(self.cuda.as_mut().expect("cuda context initialized"))
+    }
+
+    pub fn offload_profile(&self) -> Option<&OffloadProfile> {
+        self.cuda.as_ref().map(|c| &c.profile)
+    }
+
+    pub fn set_profiling(&mut self, enabled: bool) -> Result<(), OffloadError> {
+        let cuda = OffloadCudaContext::new(OffloadProfile::new(enabled))?;
+        self.cuda = Some(cuda);
+        Ok(())
     }
 
     pub fn host_parameter_bytes(&self) -> usize {
@@ -930,6 +1000,41 @@ impl OffloadedLowRankModel {
         Ok([qkv_a, qkv_b, out_a, out_b, exp_a, exp_b, con_a, con_b])
     }
 
+    fn admit_block_factors_async(
+        &mut self,
+        layer: usize,
+        device: &Device,
+    ) -> Result<[Tensor<2>; 8], OffloadError> {
+        let meta = &self.blocks[layer];
+        let ids = [
+            meta.qkv_projection.a_id,
+            meta.qkv_projection.b_id,
+            meta.attention_output.a_id,
+            meta.attention_output.b_id,
+            meta.ffn_expand.a_id,
+            meta.ffn_expand.b_id,
+            meta.ffn_contract.a_id,
+            meta.ffn_contract.b_id,
+        ];
+        let mut cuda = match self.cuda.take() {
+            Some(c) => c,
+            None => OffloadCudaContext::new(OffloadProfile::from_env())?,
+        };
+        let res = (|| {
+            let qkv_a = self.factors.admit_and_pin_async(ids[0], device, &mut cuda)?;
+            let qkv_b = self.factors.admit_and_pin_async(ids[1], device, &mut cuda)?;
+            let out_a = self.factors.admit_and_pin_async(ids[2], device, &mut cuda)?;
+            let out_b = self.factors.admit_and_pin_async(ids[3], device, &mut cuda)?;
+            let exp_a = self.factors.admit_and_pin_async(ids[4], device, &mut cuda)?;
+            let exp_b = self.factors.admit_and_pin_async(ids[5], device, &mut cuda)?;
+            let con_a = self.factors.admit_and_pin_async(ids[6], device, &mut cuda)?;
+            let con_b = self.factors.admit_and_pin_async(ids[7], device, &mut cuda)?;
+            Ok([qkv_a, qkv_b, out_a, out_b, exp_a, exp_b, con_a, con_b])
+        })();
+        self.cuda = Some(cuda);
+        res
+    }
+
     fn unpin_block_factors(&mut self, layer: usize) -> Result<(), OffloadError> {
         let meta = &self.blocks[layer];
         let ids = [
@@ -1056,26 +1161,61 @@ impl OffloadedLowRankModel {
         }
         let n_layers = self.blocks.len();
         let d_model = self.config.d_model;
+        self.ensure_cuda_context()?;
         let forward_started = Instant::now();
 
         let pos_ids = Tensor::<1, Int>::arange(0..seq_len as i64, device)
             .reshape([1, seq_len])
             .repeat_dim(0, batch);
-        let tok_w = self.token_embedding.to_tensor_2d(device)?;
-        let pos_w = self.position_embedding.to_tensor_2d(device)?;
-        let mut hidden =
-            (tensor_embedding(tok_w, token_ids.clone()) + tensor_embedding(pos_w, pos_ids.clone()))
-                .detach();
+        // Step-scoped detached embedding tensors: uploaded ONCE via async pinned H2D
+        // and reused across forward, tied head backward, and embedding backward.
+        let (tok_w_detached, pos_w_detached) = {
+            let cuda = self.cuda.as_mut().expect("cuda initialized");
+            let tw = cuda.upload_f32_async(
+                &self.token_embedding.values,
+                [self.token_embedding.shape[0], self.token_embedding.shape[1]],
+                device,
+            )?;
+            let pw = cuda.upload_f32_async(
+                &self.position_embedding.values,
+                [
+                    self.position_embedding.shape[0],
+                    self.position_embedding.shape[1],
+                ],
+                device,
+            )?;
+            (tw, pw)
+        };
+        let mut hidden = (tensor_embedding(tok_w_detached.clone(), token_ids.clone())
+            + tensor_embedding(pos_w_detached.clone(), pos_ids.clone()))
+        .detach();
         let causal_mask = generate_autoregressive_mask(batch, seq_len, device);
 
         // Save only block input activations in CPU RAM (activation checkpointing).
-        let mut checkpoints_cpu: Vec<Vec<f32>> = Vec::with_capacity(n_layers);
+        // Enqueue each checkpoint D2H asynchronously so it overlaps with the next
+        // block's forward compute on `compute_stream`.
+        let mut pending_checkpoints: Vec<PendingD2H> = Vec::with_capacity(n_layers);
         for layer in 0..n_layers {
-            checkpoints_cpu.push(read_tensor_vec(hidden.clone())?);
-            let attn_g = self.blocks[layer].attention_norm.to_tensor_1d(device)?;
-            let ffn_g = self.blocks[layer].ffn_norm.to_tensor_1d(device)?;
+            {
+                let cuda = self.cuda.as_mut().expect("cuda initialized");
+                pending_checkpoints.push(enqueue_d2h_t3(cuda, hidden.clone())?);
+            }
+            let (attn_g, ffn_g) = {
+                let cuda = self.cuda.as_mut().expect("cuda initialized");
+                let ag = cuda.upload_f32_async(
+                    &self.blocks[layer].attention_norm.values,
+                    [self.blocks[layer].attention_norm.shape[0]],
+                    device,
+                )?;
+                let fg = cuda.upload_f32_async(
+                    &self.blocks[layer].ffn_norm.values,
+                    [self.blocks[layer].ffn_norm.shape[0]],
+                    device,
+                )?;
+                (ag, fg)
+            };
             let [qkv_a, qkv_b, out_a, out_b, exp_a, exp_b, con_a, con_b] =
-                self.admit_block_factors(layer, device)?;
+                self.admit_block_factors_async(layer, device)?;
             hidden = self
                 .run_block_forward(
                     layer,
@@ -1096,7 +1236,8 @@ impl OffloadedLowRankModel {
                 .detach();
             self.unpin_block_factors(layer)?;
         }
-        let h_last_cpu = read_tensor_vec(hidden)?;
+        // Keep `h_last` on GPU directly — eliminates the useless GPU->CPU->GPU roundtrip!
+        let h_var = hidden.detach().require_grad();
         let forward_seconds = forward_started.elapsed().as_secs_f64();
 
         // === Phase 2: Reverse-mode checkpointed backward ===
@@ -1104,23 +1245,27 @@ impl OffloadedLowRankModel {
         let mut missing_grads = 0usize;
 
         // 2a. Head backward (final_norm + lm_head / tied token_embedding + loss)
-        let h_var = Tensor::<3>::from_data(
-            TensorData::new(h_last_cpu, [batch, seq_len, d_model]),
-            device,
-        )
-        .require_grad();
-        let final_g_var = self.final_norm.to_tensor_1d(device)?.require_grad();
+        let final_g_var = {
+            let cuda = self.cuda.as_mut().expect("cuda initialized");
+            cuda.upload_f32_async(&self.final_norm.values, [self.final_norm.shape[0]], device)?
+                .require_grad()
+        };
         let norm_out = rms_norm_forward(h_var.clone(), final_g_var.clone(), 1e-6);
 
         let (logits, head_w_var_opt, tied_tok_var_opt) = if let Some((head, _)) = &self.lm_head {
-            let w_var = head.to_tensor_2d(device)?.require_grad();
+            let w_var = {
+                let cuda = self.cuda.as_mut().expect("cuda initialized");
+                cuda.upload_f32_async(&head.values, [head.shape[0], head.shape[1]], device)?
+                    .require_grad()
+            };
             let l = norm_out
                 .reshape([batch * seq_len, d_model])
                 .matmul(w_var.clone())
                 .reshape([batch, seq_len, self.config.vocab_size]);
             (l, Some(w_var), None)
         } else {
-            let tok_var = self.token_embedding.to_tensor_2d(device)?.require_grad();
+            // Reuse step-scoped `tok_w_detached` — saves 64 MiB clone + H2D upload!
+            let tok_var = tok_w_detached.clone().require_grad();
             let l = norm_out
                 .reshape([batch * seq_len, d_model])
                 .matmul(tok_var.clone().transpose())
@@ -1132,59 +1277,127 @@ impl OffloadedLowRankModel {
         let loss_for_val = loss.clone().detach();
         let head_grads = loss.backward();
 
-        let loss_value = read_scalar_f32(loss_for_val)?;
-        if let Some(g) = final_g_var.grad(&head_grads) {
-            optimizer.accumulate_grad(self.final_norm_opt_idx, &read_tensor_vec(g)?)?;
-        } else {
-            missing_grads += 1;
+        // Enqueue head backward D2H transfers back-to-back asynchronously so DMA
+        // overlaps across all head gradients.
+        let (pending_loss, pending_final_g, pending_head_w, pending_tied_tok, pending_grad_h) = {
+            let cuda = self.cuda.as_mut().expect("cuda initialized");
+            let p_loss = enqueue_d2h_t1(cuda, loss_for_val)?;
+            let p_final_g = match final_g_var.grad(&head_grads) {
+                Some(g) => Some(enqueue_d2h_t1(cuda, g)?),
+                None => {
+                    missing_grads += 1;
+                    None
+                }
+            };
+            let p_head_w = if let Some(w_var) = &head_w_var_opt {
+                match w_var.grad(&head_grads) {
+                    Some(g) => Some(enqueue_d2h_t2(cuda, g)?),
+                    None => {
+                        missing_grads += 1;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let p_tied_tok = if let Some(tok_var) = &tied_tok_var_opt {
+                match tok_var.grad(&head_grads) {
+                    Some(g) => Some(enqueue_d2h_t2(cuda, g)?),
+                    None => {
+                        missing_grads += 1;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let p_grad_h = match h_var.grad(&head_grads) {
+                Some(g) => enqueue_d2h_t3(cuda, g)?,
+                None => {
+                    return Err(OffloadError::Tensor(
+                        "head backward produced no gradient for final block output".to_owned(),
+                    ));
+                }
+            };
+            (p_loss, p_final_g, p_head_w, p_tied_tok, p_grad_h)
+        };
+
+        let loss_value = {
+            let cuda = self.cuda.as_mut().expect("cuda initialized");
+            cuda.finish_d2h_with(pending_loss, |slice| {
+                if slice.len() != 1 {
+                    return Err(OffloadError::Tensor(format!(
+                        "expected scalar tensor, got {} values",
+                        slice.len()
+                    )));
+                }
+                Ok(slice[0])
+            })??
+        };
+        if let Some(p) = pending_final_g {
+            let cuda = self.cuda.as_mut().expect("cuda initialized");
+            cuda.finish_d2h_with(p, |slice| {
+                optimizer.accumulate_grad(self.final_norm_opt_idx, slice)
+            })??;
         }
-        if let Some(w_var) = head_w_var_opt {
+        if let Some(p) = pending_head_w {
             let head_opt_idx = self.lm_head.as_ref().expect("lm_head exists").1;
-            if let Some(g) = w_var.grad(&head_grads) {
-                optimizer.accumulate_grad(head_opt_idx, &read_tensor_vec(g)?)?;
-            } else {
-                missing_grads += 1;
-            }
+            let cuda = self.cuda.as_mut().expect("cuda initialized");
+            cuda.finish_d2h_with(p, |slice| optimizer.accumulate_grad(head_opt_idx, slice))??;
         }
-        if let Some(tok_var) = tied_tok_var_opt {
-            if let Some(g) = tok_var.grad(&head_grads) {
-                optimizer.accumulate_grad(self.token_embedding_opt_idx, &read_tensor_vec(g)?)?;
-            } else {
-                missing_grads += 1;
-            }
+        if let Some(p) = pending_tied_tok {
+            let cuda = self.cuda.as_mut().expect("cuda initialized");
+            cuda.finish_d2h_with(p, |slice| {
+                optimizer.accumulate_grad(self.token_embedding_opt_idx, slice)
+            })??;
         }
-        let mut grad_h_cpu = if let Some(g) = h_var.grad(&head_grads) {
-            read_tensor_vec(g)?
-        } else {
-            return Err(OffloadError::Tensor(
-                "head backward produced no gradient for final block output".to_owned(),
-            ));
+        let mut grad_h_cpu = {
+            let cuda = self.cuda.as_mut().expect("cuda initialized");
+            cuda.finish_d2h_vec(pending_grad_h)?
         };
         drop(head_grads);
         drop(h_var);
         drop(final_g_var);
+        drop(head_w_var_opt);
+        drop(tied_tok_var_opt);
+
+        // Drain any remaining forward activation checkpoint D2H events into CPU RAM
+        // right before block backward begins reusing the D2H pinned buffer pool.
+        let mut checkpoints_cpu: Vec<Vec<f32>> = Vec::with_capacity(n_layers);
+        {
+            let cuda = self.cuda.as_mut().expect("cuda initialized");
+            for pending in pending_checkpoints {
+                checkpoints_cpu.push(cuda.finish_d2h_vec(pending)?);
+            }
+        }
 
         // 2b. Per-block recomputation & backward in reverse order (L-1 ..= 0).
         for layer in (0..n_layers).rev() {
             let h_in_cpu = checkpoints_cpu.pop().expect("checkpoint per layer");
-            let h_in_var = Tensor::<3>::from_data(
-                TensorData::new(h_in_cpu, [batch, seq_len, d_model]),
-                device,
-            )
-            .require_grad();
-            let grad_h_tensor = Tensor::<3>::from_data(
-                TensorData::new(grad_h_cpu, [batch, seq_len, d_model]),
-                device,
-            );
-
             let meta = self.blocks[layer].clone();
-            let attn_g_var = meta.attention_norm.to_tensor_1d(device)?.require_grad();
-            let ffn_g_var = meta.ffn_norm.to_tensor_1d(device)?.require_grad();
+            let (h_in_var, grad_h_tensor, attn_g_var, ffn_g_var) = {
+                let cuda = self.cuda.as_mut().expect("cuda initialized");
+                let h_in = cuda
+                    .upload_f32_async(&h_in_cpu, [batch, seq_len, d_model], device)?
+                    .require_grad();
+                let gh = cuda.upload_f32_async(&grad_h_cpu, [batch, seq_len, d_model], device)?;
+                let ag = cuda
+                    .upload_f32_async(
+                        &meta.attention_norm.values,
+                        [meta.attention_norm.shape[0]],
+                        device,
+                    )?
+                    .require_grad();
+                let fg = cuda
+                    .upload_f32_async(&meta.ffn_norm.values, [meta.ffn_norm.shape[0]], device)?
+                    .require_grad();
+                (h_in, gh, ag, fg)
+            };
 
             // Pin LowRank factors in GPU cache BEFORE creating autograd variables,
             // and keep them pinned until `block_grads` is fully extracted and dropped.
             let [qkv_a_base, qkv_b_base, out_a_base, out_b_base, exp_a_base, exp_b_base, con_a_base, con_b_base] =
-                self.admit_block_factors(layer, device)?;
+                self.admit_block_factors_async(layer, device)?;
             let qkv_a = qkv_a_base.require_grad();
             let qkv_b = qkv_b_base.require_grad();
             let out_a = out_a_base.require_grad();
@@ -1215,40 +1428,62 @@ impl OffloadedLowRankModel {
             let surrogate = (h_out * grad_h_tensor).sum();
             let block_grads = surrogate.backward();
 
-            for (var, opt_idx) in [
-                (&attn_g_var, meta.attention_norm_opt_idx),
-                (&ffn_g_var, meta.ffn_norm_opt_idx),
-            ] {
-                if let Some(g) = var.grad(&block_grads) {
-                    optimizer.accumulate_grad(opt_idx, &read_tensor_vec(g)?)?;
-                } else {
-                    missing_grads += 1;
+            // Enqueue all 11 block gradient D2H transfers back-to-back on the
+            // dedicated non-blocking transfer stream (overlapped DMA!).
+            let mut pending_1d: Vec<(usize, PendingD2H)> = Vec::with_capacity(2);
+            let mut pending_2d: Vec<(usize, PendingD2H)> = Vec::with_capacity(8);
+            let pending_in_grad = {
+                let cuda = self.cuda.as_mut().expect("cuda initialized");
+                for (var, opt_idx) in [
+                    (&attn_g_var, meta.attention_norm_opt_idx),
+                    (&ffn_g_var, meta.ffn_norm_opt_idx),
+                ] {
+                    if let Some(g) = var.grad(&block_grads) {
+                        pending_1d.push((opt_idx, enqueue_d2h_t1(cuda, g)?));
+                    } else {
+                        missing_grads += 1;
+                    }
                 }
-            }
-            for (var, opt_idx) in [
-                (&qkv_a, meta.qkv_projection.a_opt_idx),
-                (&qkv_b, meta.qkv_projection.b_opt_idx),
-                (&out_a, meta.attention_output.a_opt_idx),
-                (&out_b, meta.attention_output.b_opt_idx),
-                (&exp_a, meta.ffn_expand.a_opt_idx),
-                (&exp_b, meta.ffn_expand.b_opt_idx),
-                (&con_a, meta.ffn_contract.a_opt_idx),
-                (&con_b, meta.ffn_contract.b_opt_idx),
-            ] {
-                if let Some(g) = var.grad(&block_grads) {
-                    optimizer.accumulate_grad(opt_idx, &read_tensor_vec(g)?)?;
-                } else {
-                    missing_grads += 1;
+                for (var, opt_idx) in [
+                    (&qkv_a, meta.qkv_projection.a_opt_idx),
+                    (&qkv_b, meta.qkv_projection.b_opt_idx),
+                    (&out_a, meta.attention_output.a_opt_idx),
+                    (&out_b, meta.attention_output.b_opt_idx),
+                    (&exp_a, meta.ffn_expand.a_opt_idx),
+                    (&exp_b, meta.ffn_expand.b_opt_idx),
+                    (&con_a, meta.ffn_contract.a_opt_idx),
+                    (&con_b, meta.ffn_contract.b_opt_idx),
+                ] {
+                    if let Some(g) = var.grad(&block_grads) {
+                        pending_2d.push((opt_idx, enqueue_d2h_t2(cuda, g)?));
+                    } else {
+                        missing_grads += 1;
+                    }
                 }
-            }
-
-            grad_h_cpu = if let Some(g) = h_in_var.grad(&block_grads) {
-                read_tensor_vec(g)?
-            } else {
-                return Err(OffloadError::Tensor(format!(
-                    "block {layer} backward produced no gradient for block input"
-                )));
+                if let Some(g) = h_in_var.grad(&block_grads) {
+                    enqueue_d2h_t3(cuda, g)?
+                } else {
+                    return Err(OffloadError::Tensor(format!(
+                        "block {layer} backward produced no gradient for block input"
+                    )));
+                }
             };
+
+            // Accumulate directly from pinned host memory as each transfer event completes.
+            {
+                let cuda = self.cuda.as_mut().expect("cuda initialized");
+                for (opt_idx, pending) in pending_1d {
+                    cuda.finish_d2h_with(pending, |slice| {
+                        optimizer.accumulate_grad(opt_idx, slice)
+                    })??;
+                }
+                for (opt_idx, pending) in pending_2d {
+                    cuda.finish_d2h_with(pending, |slice| {
+                        optimizer.accumulate_grad(opt_idx, slice)
+                    })??;
+                }
+                grad_h_cpu = cuda.finish_d2h_vec(pending_in_grad)?;
+            }
 
             // Explicitly destroy the block autograd graph BEFORE unpinning its factors.
             drop(block_grads);
@@ -1267,27 +1502,49 @@ impl OffloadedLowRankModel {
             self.unpin_block_factors(layer)?;
         }
 
-        // 2c. Embeddings backward (accumulates into token_embedding if tie_weights is true)
-        let tok_var = self.token_embedding.to_tensor_2d(device)?.require_grad();
-        let pos_var = self.position_embedding.to_tensor_2d(device)?.require_grad();
+        // 2c. Embeddings backward (reuses step-scoped `tok_w_detached` and `pos_w_detached`!)
+        let tok_var = tok_w_detached.require_grad();
+        let pos_var = pos_w_detached.require_grad();
         let emb_out =
             tensor_embedding(tok_var.clone(), token_ids) + tensor_embedding(pos_var.clone(), pos_ids);
-        let grad_h_tensor = Tensor::<3>::from_data(
-            TensorData::new(grad_h_cpu, [batch, seq_len, d_model]),
-            device,
-        );
+        let grad_h_tensor = {
+            let cuda = self.cuda.as_mut().expect("cuda initialized");
+            cuda.upload_f32_async(&grad_h_cpu, [batch, seq_len, d_model], device)?
+        };
         let emb_surrogate = (emb_out * grad_h_tensor).sum();
         let emb_grads = emb_surrogate.backward();
 
-        if let Some(g) = tok_var.grad(&emb_grads) {
-            optimizer.accumulate_grad(self.token_embedding_opt_idx, &read_tensor_vec(g)?)?;
-        } else {
-            missing_grads += 1;
-        }
-        if let Some(g) = pos_var.grad(&emb_grads) {
-            optimizer.accumulate_grad(self.position_embedding_opt_idx, &read_tensor_vec(g)?)?;
-        } else {
-            missing_grads += 1;
+        let (p_tok_g, p_pos_g) = {
+            let cuda = self.cuda.as_mut().expect("cuda initialized");
+            let pt = match tok_var.grad(&emb_grads) {
+                Some(g) => Some(enqueue_d2h_t2(cuda, g)?),
+                None => {
+                    missing_grads += 1;
+                    None
+                }
+            };
+            let pp = match pos_var.grad(&emb_grads) {
+                Some(g) => Some(enqueue_d2h_t2(cuda, g)?),
+                None => {
+                    missing_grads += 1;
+                    None
+                }
+            };
+            (pt, pp)
+        };
+        {
+            let cuda = self.cuda.as_mut().expect("cuda initialized");
+            if let Some(p) = p_tok_g {
+                cuda.finish_d2h_with(p, |slice| {
+                    optimizer.accumulate_grad(self.token_embedding_opt_idx, slice)
+                })??;
+            }
+            if let Some(p) = p_pos_g {
+                cuda.finish_d2h_with(p, |slice| {
+                    optimizer.accumulate_grad(self.position_embedding_opt_idx, slice)
+                })??;
+            }
+            cuda.profile.steps += 1;
         }
 
         let backward_seconds = backward_started.elapsed().as_secs_f64();
@@ -1310,6 +1567,11 @@ impl OffloadedLowRankModel {
         optimizer: &mut CpuAdamW,
         lr: f64,
     ) -> Result<(), OffloadError> {
+        // Safety invariant: ensure all async transfers referencing prior weights/grads
+        // have finished before mutating CPU master parameters or invalidating GPU cache.
+        if let Some(cuda) = self.cuda.as_mut() {
+            cuda.drain_transfers()?;
+        }
         optimizer.step_param(
             self.token_embedding_opt_idx,
             lr,
@@ -1528,6 +1790,7 @@ impl OffloadedLowRankModel {
             blocks,
             factors,
             eager_evict_after_block: false,
+            cuda: None,
         })
     }
 }
