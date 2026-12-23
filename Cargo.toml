@@ -30,7 +30,7 @@ lto = false
 codegen-units = 16
 
 [features]
-default = ["cuda"]
+default = ["cuda", "cublas-gemm"]
 cuda = []
 cublas-gemm = ["dep:cubecl-cuda", "cubecl-cuda/cublas-gemm"]
 fusion = ["burn/fusion"]
