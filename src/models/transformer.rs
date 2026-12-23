@@ -5,7 +5,7 @@ use burn::nn::{
     attention::generate_autoregressive_mask, loss::CrossEntropyLoss,
 };
 use burn::prelude::*;
-use burn::tensor::{IndexingUpdateOp, Int, activation::softmax};
+use burn::tensor::{IndexingUpdateOp, Int, TensorData, activation::softmax};
 
 use crate::layers::octonion_module::{OctonionLinearModule, OctonionLinearModuleError};
 
@@ -374,14 +374,26 @@ impl OctonionTransformerBlock {
         let probabilities = softmax(router.forward(flat.clone()), 1);
         let routes = probabilities.clone().argmax(1).reshape([tokens]);
         let device = flat.device();
-        let token_indices = Tensor::<1, Int>::arange(0..tokens as i64, &device);
+        let route_values = routes
+            .try_into_data()
+            .map_err(|_| OctonionTransformerError::InvalidInput("could not read MoE routing decisions"))?
+            .try_to_vec::<i32>()
+            .map_err(|_| OctonionTransformerError::InvalidInput("could not decode MoE routing decisions"))?;
+        let mut expert_token_indices = vec![Vec::<i32>::new(); experts];
+        for (token_index, route) in route_values.into_iter().enumerate() {
+            if route < 0 || route as usize >= experts {
+                return Err(OctonionTransformerError::InvalidInput("router selected an invalid expert"));
+            }
+            expert_token_indices[route as usize].push(token_index as i32);
+        }
         let mut output = Tensor::<2>::zeros([tokens, width], &device);
         let mut balance_loss = Tensor::<1>::zeros([1], &device);
         let experts = self.moe_extra_experts.len() + 1;
-        for expert_index in 0..experts {
-            let indices = token_indices.clone().mask_select(routes.clone().equal_scalar(expert_index as i64));
-            let count = indices.dims()[0];
+        // Compact all expert index lists after a single router readback.
+        for (expert_index, token_ids) in expert_token_indices.into_iter().enumerate() {
+            let count = token_ids.len();
             if count == 0 { continue; }
+            let indices = Tensor::<1, Int>::from_data(TensorData::new(token_ids, [count]), &device);
             let expert_input = flat.clone().select(0, indices.clone());
             let expert_output = if expert_index == 0 {
                 let expanded = self.ffn_expand.forward(expert_input)?.reshape([count, 4 * width]);
