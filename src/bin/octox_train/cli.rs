@@ -5,7 +5,7 @@ fn usage() -> &'static str {
      [--validation-interval POSITIVE_INTEGER] [--validation-batches N (0=full)] \
      [--batch-size 1..=64] [--lr VALUE] [--warmup-steps N] [--min-lr-ratio 0..=1] \
      [--grad-clip VALUE] [--beta2 VALUE] [--weight-decay VALUE] [--seed U64] \
-     [--no-weight-decay-exclusions] [--tie-weights | --untie-weights] [--gradient-checkpointing balanced] [--moe] [--moe-experts 2..=16] [--moe-start-layer N] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
+     [--no-weight-decay-exclusions] [--tie-weights | --untie-weights] [--gradient-checkpointing balanced] [--moe] [--moe-experts 2..=16] [--moe-start-layer N] [--matrix-kernel octonion|lowrank] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
 }
 
 fn parse_options() -> AppResult<Options> {
@@ -40,6 +40,8 @@ where
         moe_enabled: false,
         moe_experts: 4,
         moe_start_layer: 2,
+        matrix_kernel: "octonion".to_owned(),
+        lowrank_rank: 64,
         seed: DEFAULT_SEED,
     };
     let mut updates_were_set = false;
@@ -101,6 +103,7 @@ where
             "--seed" => options.seed = value.parse()?,
             "--moe-experts" => options.moe_experts = value.parse()?,
             "--moe-start-layer" => options.moe_start_layer = value.parse()?,
+            "--matrix-kernel" => options.matrix_kernel = value,
             _ => return Err(format!("unknown option: {argument}\n{}", usage()).into()),
         }
     }
@@ -120,6 +123,12 @@ where
         && (options.updates == 0 || (options.updates > MAX_UPDATES && !is_resume_smoke_step))
     {
         return Err(format!("updates must be in 1..={MAX_UPDATES}").into());
+    }
+    if options.matrix_kernel != "octonion" && options.matrix_kernel != "lowrank" {
+        return Err("matrix kernel must be octonion or lowrank".into());
+    }
+    if options.lowrank_rank == 0 || options.lowrank_rank > D_MODEL.min(D_FF) {
+        return Err("LowRank rank must be in 1..=min(d_model, d_ff)".into());
     }
     if options.moe_enabled && !(2..=16).contains(&options.moe_experts) {
         return Err("MoE expert count must be in 2..=16".into());
