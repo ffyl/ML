@@ -379,6 +379,7 @@ impl OctonionTransformerBlock {
             .map_err(|_| OctonionTransformerError::InvalidInput("could not read MoE routing decisions"))?
             .try_to_vec::<i32>()
             .map_err(|_| OctonionTransformerError::InvalidInput("could not decode MoE routing decisions"))?;
+        let experts = self.moe_extra_experts.len() + 1;
         let mut expert_token_indices = vec![Vec::<i32>::new(); experts];
         for (token_index, route) in route_values.into_iter().enumerate() {
             if route < 0 || route as usize >= experts {
@@ -388,7 +389,6 @@ impl OctonionTransformerBlock {
         }
         let mut output = Tensor::<2>::zeros([tokens, width], &device);
         let mut balance_loss = Tensor::<1>::zeros([1], &device);
-        let experts = self.moe_extra_experts.len() + 1;
         // Compact all expert index lists after a single router readback.
         for (expert_index, token_ids) in expert_token_indices.into_iter().enumerate() {
             let count = token_ids.len();
