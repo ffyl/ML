@@ -144,6 +144,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
             .as_ref()
             .map(|path| path.display().to_string()),
         precision: "FP32".to_owned(),
+        model_record_version: 2,
         architecture: if options.moe_enabled {
             format!("decoder-only; shared Octonion attention; Top-1 sparse MoE FFN; {} experts in layers {}..{}; load-balancing coefficient=0.01; {}", options.moe_experts, options.moe_start_layer, LAYERS - 1, if options.tie_weights { "tied FP32 LM projection" } else { "independent dense bias-free LM head" })
         } else if options.tie_weights {
@@ -236,9 +237,12 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     let (mut model, mut optimizer) = if let (Some(checkpoint_path), Some(metadata)) =
         (options.resume_from.as_deref(), resume_metadata.as_ref())
     {
-        let model = OctonionTransformer::new(model_config, &device)?
-            .try_load_file(checkpoint_path.join("model.bpk"))?
-            .train();
+        let model = load_transformer_checkpoint(
+            checkpoint_path.join("model.bpk"),
+            model_config,
+            &device,
+            metadata.run_config.model_record_version,
+        )?.train();
         let model = restore_parameter_ids(model, &metadata.parameter_ids)?;
         let optimizer = build_optimizer(&options).load(checkpoint_path.join("optimizer.bpk"))?;
         (model, optimizer)
