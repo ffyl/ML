@@ -1,13 +1,13 @@
 use core::fmt;
 
+use burn::module::{ModuleVisitor, Param};
 use burn::nn::{
     Embedding, EmbeddingConfig, Gelu, Initializer, Linear, LinearConfig, RmsNorm, RmsNormConfig,
     attention::generate_autoregressive_mask, loss::CrossEntropyLoss,
 };
-use burn::module::{ModuleVisitor, Param};
 use burn::prelude::*;
-use std::collections::HashSet;
 use burn::tensor::{IndexingUpdateOp, Int, TensorData, activation::softmax};
+use std::collections::HashSet;
 
 use crate::layers::octonion_module::{OctonionLinearModule, OctonionLinearModuleError};
 
@@ -442,7 +442,11 @@ impl OctonionTransformerBlock {
             let contracted = self
                 .ffn_contract
                 .forward(activated.reshape([batch * seq_len, 4 * self.d_model]))?;
-            (contracted, Tensor::<1>::zeros([1], &hidden.device()), Vec::new())
+            (
+                contracted,
+                Tensor::<1>::zeros([1], &hidden.device()),
+                Vec::new(),
+            )
         };
         Ok((
             hidden + contracted.reshape([batch, seq_len, self.d_model]),
@@ -483,7 +487,10 @@ impl OctonionTransformerBlock {
             }
             expert_token_indices[route as usize].push(token_index as i32);
         }
-        let active_experts = expert_token_indices.iter().map(|indices| !indices.is_empty()).collect();
+        let active_experts = expert_token_indices
+            .iter()
+            .map(|indices| !indices.is_empty())
+            .collect();
         let mut output = Tensor::<2>::zeros([tokens, width], &device);
         let mut balance_loss = Tensor::<1>::zeros([1], &device);
         // Compact all expert index lists after a single router readback.

@@ -749,7 +749,8 @@ fn checkpoint_manager(
         terminal,
         "CHECKPOINT MANAGER · SELECT TRAINING RUN",
         &run_rows,
-    )? else {
+    )?
+    else {
         return Ok(None);
     };
     let output_dir = runs[run_index].path.as_path();
@@ -776,9 +777,7 @@ fn checkpoint_manager(
         }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(None),
-            KeyCode::Enter | KeyCode::Char('r') | KeyCode::Char('R')
-                if !entries.is_empty() =>
-            {
+            KeyCode::Enter | KeyCode::Char('r') | KeyCode::Char('R') if !entries.is_empty() => {
                 let item = &entries[selected.min(entries.len() - 1)];
                 let path = output_dir.join(&item.name);
                 let missing = ["checkpoint.json", "model.bpk", "optimizer.bpk"]
@@ -1981,7 +1980,8 @@ fn launch(
     {
         return Err("binary lacks cublas-gemm feature".into());
     }
-    if resume_from.is_none() && settings.moe
+    if resume_from.is_none()
+        && settings.moe
         && (!(2..=16).contains(&settings.moe_experts)
             || settings.moe_start_layer >= trainer::LAYERS)
     {
@@ -1992,20 +1992,29 @@ fn launch(
             .parent()
             .ok_or("checkpoint directory has no parent run directory")?
             .join("run.json");
-        let raw = fs::read(&run_path)
-            .map_err(|e| format!("cannot read source run configuration {}: {e}", run_path.display()))?;
-        Some(serde_json::from_slice::<serde_json::Value>(&raw)
-            .map_err(|e| format!("invalid source run configuration: {e}"))?)
+        let raw = fs::read(&run_path).map_err(|e| {
+            format!(
+                "cannot read source run configuration {}: {e}",
+                run_path.display()
+            )
+        })?;
+        Some(
+            serde_json::from_slice::<serde_json::Value>(&raw)
+                .map_err(|e| format!("invalid source run configuration: {e}"))?,
+        )
     } else {
         None
     };
-    let batch_size = resume_config.as_ref()
+    let batch_size = resume_config
+        .as_ref()
         .and_then(|v| v.get("batch_size"))
         .and_then(|v| v.as_u64())
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(settings.batch);
     if !(1..=64).contains(&batch_size) {
-        return Err(format!("checkpoint batch size must be 1..=64, got {batch_size}"));
+        return Err(format!(
+            "checkpoint batch size must be 1..=64, got {batch_size}"
+        ));
     }
     let steps_per_epoch = d.windows.div_ceil(batch_size as u64) as usize;
     let completed_updates = resume_from
@@ -2067,34 +2076,65 @@ fn launch(
         "baseline".to_string()
     };
     if let Some(config) = resume_config.as_ref() {
-        let string = |key: &str| config.get(key).and_then(|v| v.as_str())
-            .map(str::to_owned).ok_or_else(|| format!("checkpoint run.json is missing {key}"));
-        let number = |key: &str| config.get(key).and_then(|v| v.as_u64())
-            .ok_or_else(|| format!("checkpoint run.json is missing numeric {key}"));
-        let float = |key: &str| config.get(key).and_then(|v| v.as_f64())
-            .ok_or_else(|| format!("checkpoint run.json is missing numeric {key}"));
-        let boolean = |key: &str| config.get(key).and_then(|v| v.as_bool())
-            .ok_or_else(|| format!("checkpoint run.json is missing boolean {key}"));
+        let string = |key: &str| {
+            config
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| format!("checkpoint run.json is missing {key}"))
+        };
+        let number = |key: &str| {
+            config
+                .get(key)
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| format!("checkpoint run.json is missing numeric {key}"))
+        };
+        let float = |key: &str| {
+            config
+                .get(key)
+                .and_then(|v| v.as_f64())
+                .ok_or_else(|| format!("checkpoint run.json is missing numeric {key}"))
+        };
+        let boolean = |key: &str| {
+            config
+                .get(key)
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| format!("checkpoint run.json is missing boolean {key}"))
+        };
         let saved_validation_batches = string("validation_batches")?;
         let validation_batches = if saved_validation_batches.starts_with("full validation") {
             0
         } else {
-            saved_validation_batches.split_whitespace().next()
-                .ok_or("invalid saved validation_batches")?.parse::<usize>()
+            saved_validation_batches
+                .split_whitespace()
+                .next()
+                .ok_or("invalid saved validation_batches")?
+                .parse::<usize>()
                 .map_err(|_| "invalid saved validation_batches")?
         };
         args.extend([
-            "--resume-from".into(), resume_from.unwrap().display().to_string(),
-            "--stage".into(), string("stage")?,
-            "--batch-size".into(), batch_size.to_string(),
-            "--lr".into(), float("learning_rate")?.to_string(),
-            "--warmup-steps".into(), number("warmup_steps")?.to_string(),
-            "--min-lr-ratio".into(), float("min_lr_ratio")?.to_string(),
-            "--validation-interval".into(), number("validation_interval_updates")?.to_string(),
-            "--validation-batches".into(), validation_batches.to_string(),
-            "--seed".into(), number("seed")?.to_string(),
-            "--beta2".into(), float("adamw_beta_2")?.to_string(),
-            "--weight-decay".into(), float("weight_decay")?.to_string(),
+            "--resume-from".into(),
+            resume_from.unwrap().display().to_string(),
+            "--stage".into(),
+            string("stage")?,
+            "--batch-size".into(),
+            batch_size.to_string(),
+            "--lr".into(),
+            float("learning_rate")?.to_string(),
+            "--warmup-steps".into(),
+            number("warmup_steps")?.to_string(),
+            "--min-lr-ratio".into(),
+            float("min_lr_ratio")?.to_string(),
+            "--validation-interval".into(),
+            number("validation_interval_updates")?.to_string(),
+            "--validation-batches".into(),
+            validation_batches.to_string(),
+            "--seed".into(),
+            number("seed")?.to_string(),
+            "--beta2".into(),
+            float("adamw_beta_2")?.to_string(),
+            "--weight-decay".into(),
+            float("weight_decay")?.to_string(),
         ]);
         if let Some(clipping) = config.get("gradient_clipping").and_then(|v| v.as_str()) {
             if let Some(value) = clipping.strip_prefix("global_norm:") {
@@ -2115,8 +2155,10 @@ fn launch(
         if boolean("moe_enabled")? {
             args.extend([
                 "--moe".into(),
-                "--moe-experts".into(), number("moe_experts")?.to_string(),
-                "--moe-start-layer".into(), number("moe_start_layer")?.to_string(),
+                "--moe-experts".into(),
+                number("moe_experts")?.to_string(),
+                "--moe-start-layer".into(),
+                number("moe_start_layer")?.to_string(),
             ]);
         }
         forward_kernel = string("octonion_forward_kernel")?;
@@ -2243,7 +2285,12 @@ fn tui() -> Result<(), String> {
                     Some(checkpoint_path) => {
                         save(&settings);
                         match launch(&settings, &mut terminal, Some(&checkpoint_path)) {
-                            Ok(()) => message = format!("Resumed training from {} successfully.", checkpoint_path.display()),
+                            Ok(()) => {
+                                message = format!(
+                                    "Resumed training from {} successfully.",
+                                    checkpoint_path.display()
+                                )
+                            }
                             Err(error) => message = format!("Resume failed: {error}"),
                         }
                     }

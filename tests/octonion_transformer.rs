@@ -38,8 +38,6 @@ impl ModuleVisitor for ParameterSnapshot {
     }
 }
 
-
-
 struct GradientPresenceVisitor<'a> {
     gradients: &'a Gradients,
     present: usize,
@@ -67,11 +65,20 @@ fn assert_module_gradient_presence<M: Module>(
         missing: 0,
     };
     module.visit(&mut visitor);
-    assert!(visitor.present + visitor.missing > 0, "module had no parameters");
+    assert!(
+        visitor.present + visitor.missing > 0,
+        "module had no parameters"
+    );
     if expect_gradients {
-        assert_eq!(visitor.missing, 0, "active expert parameter missed a gradient");
+        assert_eq!(
+            visitor.missing, 0,
+            "active expert parameter missed a gradient"
+        );
     } else {
-        assert_eq!(visitor.present, 0, "inactive expert unexpectedly received gradients");
+        assert_eq!(
+            visitor.present, 0,
+            "inactive expert unexpectedly received gradients"
+        );
     }
 }
 
@@ -89,9 +96,7 @@ struct NonZeroGradientVisitor<'a> {
 impl ModuleVisitor for NonZeroGradientVisitor<'_> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
         if let Some(gradient) = param.val().grad(self.gradients) {
-            self.found_nonzero |= read_f32(gradient)
-                .iter()
-                .any(|value| value.abs() > 1e-12);
+            self.found_nonzero |= read_f32(gradient).iter().any(|value| value.abs() > 1e-12);
         }
     }
 }
@@ -387,7 +392,6 @@ fn debug_and_small_config_parameter_counts_match_expected_layouts() {
     }
 }
 
-
 #[test]
 fn cuda_sparse_moe_gradients_match_actual_expert_routing() {
     let device = cuda_device(GradientCheckpointingStrategy::Disabled);
@@ -452,10 +456,7 @@ fn cuda_sparse_moe_gradients_match_actual_expert_routing() {
                 module_has_nonzero_gradient(&block.ffn_expand, &gradients)
                     || module_has_nonzero_gradient(&block.ffn_contract, &gradients)
             } else {
-                module_has_nonzero_gradient(
-                    &block.moe_extra_experts[expert_index - 1],
-                    &gradients,
-                )
+                module_has_nonzero_gradient(&block.moe_extra_experts[expert_index - 1], &gradients)
             }
         })
         .collect();
@@ -475,7 +476,10 @@ fn cuda_sparse_moe_gradients_match_actual_expert_routing() {
         assert_eq!(before.len(), after.len());
         let changed = before.iter().zip(&after).any(|(old, new)| old != new);
         if active && expert_has_nonzero_gradient[expert_index] {
-            assert!(changed, "expert {expert_index} has non-zero gradients but did not update");
+            assert!(
+                changed,
+                "expert {expert_index} has non-zero gradients but did not update"
+            );
         } else {
             assert!(
                 !changed,
