@@ -108,7 +108,7 @@ def extract_linux(row: dict[str, Any]) -> str:
         left = clean_text(left, min_chars=8, min_words=2)
         right = clean_text(right, min_chars=8, min_words=2)
         if left and right:
-            return clean_text(f"Linux question: {left} Linux answer: {right}", min_chars=40, min_words=6)
+            return clean_text(f"Linux question: {left} Linux answer: {right}", min_chars=24, min_words=4)
     return ""
 
 
