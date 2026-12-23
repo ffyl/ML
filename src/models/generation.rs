@@ -53,6 +53,8 @@ pub struct InferenceRunConfig {
     pub moe_start_layer: usize,
     #[serde(default)]
     pub moe_aux_loss_coefficient: f32,
+    #[serde(default = "default_model_record_version")]
+    pub model_record_version: u32,
     #[serde(default)]
     pub run_id: Option<String>,
 }
@@ -190,9 +192,9 @@ pub fn load_inference_checkpoint(
         moe_start_layer: run.moe_start_layer,
     };
     model_config.validate()?;
-    let model = OctonionTransformer::new(model_config, device)?
-        .try_load_file(&model_path)?
-        .valid();
+    let model = super::transformer::load_transformer_checkpoint(
+        &model_path, model_config, device, run.model_record_version,
+    )?;
     let model_parameter_tensor_count = validate_finite_parameters(&model)?;
     let model_digest = Sha256::digest(fs::read(&model_path)?);
     let model_sha256 = model_digest
@@ -362,3 +364,5 @@ pub fn compare_fixed_prompts(
 }
 
 fn default_moe_experts() -> usize { 4 }
+
+fn default_model_record_version() -> u32 { 1 }
