@@ -38,6 +38,10 @@ jobs:
     # that has an NVIDIA GPU, driver, and the CUDA Toolkit installed.
     runs-on: [self-hosted, linux, x64, octox-cuda]
     timeout-minutes: 120
+    env:
+      # Keep artifacts outside the checkout: actions/checkout cleans the workspace.
+      CARGO_TARGET_DIR: ${{ runner.workspace }}/../octox-ml-target
+      CARGO_INCREMENTAL: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
