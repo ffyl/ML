@@ -281,7 +281,7 @@ fn octonion_forward_cuda_dense_fp16_cublas_cached(
                         &beta as *const f32 as *const std::ffi::c_void,
                         output_ptr as usize as *mut std::ffi::c_void,
                         cudarc::cublas::sys::cudaDataType::CUDA_R_32F,
-                        output_leading_dim,
+                        out_features_i32,
                         cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                         cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                     )
@@ -364,8 +364,6 @@ fn octonion_forward_cuda_dense_bf16_cublas_cached(
         && output_cuda.meta.shape()[1] == out_features
         && output_strides[0] >= out_features
         && output_strides[1] == 1;
-    let output_leading_dim = i32::try_from(output_strides[0])
-        .map_err(|_| OctonionKernelError::DimensionOverflow)?;
     if input_cuda.dtype != DType::BF16 {
         return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS input dtype is not BF16"));
     }
@@ -381,6 +379,8 @@ fn octonion_forward_cuda_dense_bf16_cublas_cached(
     if !dense_contiguous {
         return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS expanded weights are not contiguous row-major"));
     }
+    let output_leading_dim = i32::try_from(output_strides[0])
+        .map_err(|_| OctonionKernelError::DimensionOverflow)?;
     if !output_row_major {
         return Err(OctonionKernelError::UnsupportedLayoutDetails(format!(
             "BF16 cuBLAS output layout mismatch: shape={:?}, strides={:?}, dtype={:?}, expected shape=[{}, {}], strides=[ld >= {}, 1]",
@@ -429,7 +429,7 @@ fn octonion_forward_cuda_dense_bf16_cublas_cached(
                         &beta as *const f32 as *const std::ffi::c_void,
                         output_ptr as usize as *mut std::ffi::c_void,
                         cudarc::cublas::sys::cudaDataType::CUDA_R_32F,
-                        out_features_i32,
+                        output_leading_dim,
                         cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                         cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                     )
