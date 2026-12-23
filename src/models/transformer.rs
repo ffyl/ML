@@ -9,7 +9,10 @@ use burn::prelude::*;
 use burn::tensor::{IndexingUpdateOp, Int, TensorData, activation::softmax};
 use std::collections::HashSet;
 
-use crate::layers::octonion_module::{OctonionLinearModule, OctonionLinearModuleError};
+use crate::layers::{
+    lowrank_module::{LowRankLinearError, LowRankLinearModule},
+    octonion_module::{OctonionLinearModule, OctonionLinearModuleError},
+};
 
 #[derive(Clone, Debug)]
 pub struct OctonionTransformerConfig {
@@ -103,11 +106,71 @@ impl OctonionTransformerConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatrixKernel {
+    #[default]
+    Octonion,
+    LowRank,
+}
+
+impl MatrixKernel {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Octonion => "octonion", Self::LowRank => "lowrank" }
+    }
+}
+
+#[derive(Module, Debug)]
+pub struct MatrixLinearModule {
+    pub octonion: Option<OctonionLinearModule>,
+    pub lowrank: Option<LowRankLinearModule>,
+    #[module(skip)]
+    pub matrix_kernel: MatrixKernel,
+    #[module(skip)]
+    pub in_features: usize,
+    #[module(skip)]
+    pub out_features: usize,
+}
+
+impl MatrixLinearModule {
+    pub fn new(
+        in_features: usize,
+        out_features: usize,
+        matrix_kernel: MatrixKernel,
+        lowrank_rank: usize,
+        device: &Device,
+    ) -> Result<Self, OctonionTransformerError> {
+        let (octonion, lowrank) = match matrix_kernel {
+            MatrixKernel::Octonion => (
+                Some(OctonionLinearModule::new(in_features, out_features, device)?),
+                None,
+            ),
+            MatrixKernel::LowRank => (
+                None,
+                Some(LowRankLinearModule::new(in_features, out_features, lowrank_rank, device)?),
+            ),
+        };
+        Ok(Self { octonion, lowrank, matrix_kernel, in_features, out_features })
+    }
+
+    pub fn from_octonion(module: OctonionLinearModule, in_features: usize, out_features: usize) -> Self {
+        Self { octonion: Some(module), lowrank: None, matrix_kernel: MatrixKernel::Octonion, in_features, out_features }
+    }
+
+    pub fn forward(&self, input: Tensor<2>) -> Result<Tensor<2>, OctonionTransformerError> {
+        match (&self.octonion, &self.lowrank) {
+            (Some(module), None) => Ok(module.forward(input)?),
+            (None, Some(module)) => Ok(module.forward(input)?),
+            _ => Err(OctonionTransformerError::InvalidInput("matrix projection has an invalid implementation state")),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum OctonionTransformerError {
     InvalidConfig(&'static str),
     InvalidInput(&'static str),
     Octonion(OctonionLinearModuleError),
+    LowRank(LowRankLinearError),
 }
 
 impl fmt::Display for OctonionTransformerError {
@@ -116,8 +179,13 @@ impl fmt::Display for OctonionTransformerError {
             Self::InvalidConfig(message) => write!(f, "invalid Transformer config: {message}"),
             Self::InvalidInput(message) => write!(f, "invalid Transformer input: {message}"),
             Self::Octonion(error) => write!(f, "{error}"),
+            Self::LowRank(error) => write!(f, "{error}"),
         }
     }
+}
+
+impl From<LowRankLinearError> for OctonionTransformerError {
+    fn from(error: LowRankLinearError) -> Self { Self::LowRank(error) }
 }
 
 impl std::error::Error for OctonionTransformerError {}
@@ -144,6 +212,15 @@ impl OctonionTransformer {
         config: OctonionTransformerConfig,
         device: &Device,
     ) -> Result<Self, OctonionTransformerError> {
+        Self::new_with_matrix_kernel(config, device, MatrixKernel::Octonion, 64)
+    }
+
+    pub fn new_with_matrix_kernel(
+        config: OctonionTransformerConfig,
+        device: &Device,
+        matrix_kernel: MatrixKernel,
+        lowrank_rank: usize,
+    ) -> Result<Self, OctonionTransformerError> {
         config.validate()?;
 
         let embedding_initializer = Initializer::Normal {
@@ -158,7 +235,7 @@ impl OctonionTransformer {
             .init(device);
         let norm_config = RmsNormConfig::new(config.d_model).with_epsilon(1e-6);
         let blocks = (0..config.n_layers)
-            .map(|layer| OctonionTransformerBlock::new(&config, layer, device))
+            .map(|layer| OctonionTransformerBlock::new(&config, layer, device, matrix_kernel, lowrank_rank))
             .collect::<Result<Vec<_>, _>>()?;
         let final_norm = norm_config.init(device);
         let lm_head = if config.tie_weights {
@@ -327,11 +404,11 @@ impl OctonionTransformer {
 #[derive(Module, Debug)]
 pub struct OctonionTransformerBlock {
     pub attention_norm: RmsNorm,
-    pub qkv_projection: OctonionLinearModule,
-    pub attention_output: OctonionLinearModule,
+    pub qkv_projection: MatrixLinearModule,
+    pub attention_output: MatrixLinearModule,
     pub ffn_norm: RmsNorm,
-    pub ffn_expand: OctonionLinearModule,
-    pub ffn_contract: OctonionLinearModule,
+    pub ffn_expand: MatrixLinearModule,
+    pub ffn_contract: MatrixLinearModule,
     pub activation: Gelu,
     #[module(skip)]
     d_model: usize,
@@ -349,6 +426,8 @@ impl OctonionTransformerBlock {
         config: &OctonionTransformerConfig,
         layer_index: usize,
         device: &Device,
+        matrix_kernel: MatrixKernel,
+        lowrank_rank: usize,
     ) -> Result<Self, OctonionTransformerError> {
         let head_dim = config.d_model / config.n_heads;
         let use_moe = config.moe_enabled && layer_index >= config.moe_start_layer;
@@ -363,7 +442,7 @@ impl OctonionTransformerBlock {
         };
         let moe_extra_experts = if use_moe {
             (1..config.moe_experts)
-                .map(|_| OctonionExpert::new(config.d_model, config.d_ff, device))
+                .map(|_| OctonionExpert::new(config.d_model, config.d_ff, device, matrix_kernel, lowrank_rank))
                 .collect::<Result<Vec<_>, _>>()?
         } else {
             Vec::new()
@@ -372,13 +451,13 @@ impl OctonionTransformerBlock {
             attention_norm: RmsNormConfig::new(config.d_model)
                 .with_epsilon(1e-6)
                 .init(device),
-            qkv_projection: OctonionLinearModule::new(config.d_model, config.d_model * 3, device)?,
-            attention_output: OctonionLinearModule::new(config.d_model, config.d_model, device)?,
+            qkv_projection: MatrixLinearModule::new(config.d_model, config.d_model * 3, matrix_kernel, lowrank_rank, device)?,
+            attention_output: MatrixLinearModule::new(config.d_model, config.d_model, matrix_kernel, lowrank_rank, device)?,
             ffn_norm: RmsNormConfig::new(config.d_model)
                 .with_epsilon(1e-6)
                 .init(device),
-            ffn_expand: OctonionLinearModule::new(config.d_model, config.d_ff, device)?,
-            ffn_contract: OctonionLinearModule::new(config.d_ff, config.d_model, device)?,
+            ffn_expand: MatrixLinearModule::new(config.d_model, config.d_ff, matrix_kernel, lowrank_rank, device)?,
+            ffn_contract: MatrixLinearModule::new(config.d_ff, config.d_model, matrix_kernel, lowrank_rank, device)?,
             activation: Gelu::new(),
             d_model: config.d_model,
             n_heads: config.n_heads,
@@ -543,15 +622,21 @@ impl ModuleVisitor for ParameterIdCollector {
 /// Additional experts use the same compact Octonion FFN parameterization as expert zero.
 #[derive(Module, Debug)]
 pub struct OctonionExpert {
-    expand: OctonionLinearModule,
-    contract: OctonionLinearModule,
+    expand: MatrixLinearModule,
+    contract: MatrixLinearModule,
     activation: Gelu,
 }
 impl OctonionExpert {
-    fn new(d_model: usize, d_ff: usize, device: &Device) -> Result<Self, OctonionTransformerError> {
+    fn new(
+        d_model: usize,
+        d_ff: usize,
+        device: &Device,
+        matrix_kernel: MatrixKernel,
+        lowrank_rank: usize,
+    ) -> Result<Self, OctonionTransformerError> {
         Ok(Self {
-            expand: OctonionLinearModule::new(d_model, d_ff, device)?,
-            contract: OctonionLinearModule::new(d_ff, d_model, device)?,
+            expand: MatrixLinearModule::new(d_model, d_ff, matrix_kernel, lowrank_rank, device)?,
+            contract: MatrixLinearModule::new(d_ff, d_model, matrix_kernel, lowrank_rank, device)?,
             activation: Gelu::new(),
         })
     }
