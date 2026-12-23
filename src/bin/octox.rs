@@ -49,6 +49,8 @@ struct Settings {
     checkpoint: bool,
     kernel: String,
     matrix_kernel: String,
+    #[serde(default)]
+    lowrank_cpu_offload: bool,
     moe: bool,
     moe_experts: usize,
     moe_start_layer: usize,
@@ -69,6 +71,7 @@ impl Default for Settings {
             checkpoint: true,
             kernel: "dense_fp16_cublas".into(),
             matrix_kernel: "octonion".into(),
+            lowrank_cpu_offload: false,
             moe: false,
             moe_experts: 4,
             moe_start_layer: 2,
@@ -224,6 +227,11 @@ fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> 
                     .unwrap_or("octonion")
                     == settings.matrix_kernel.as_str()
                 && config
+                    .get("lowrank_cpu_offload")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    == settings.lowrank_cpu_offload
+                && config
                     .get("octonion_forward_kernel")
                     .and_then(|v| v.as_str())
                     == Some(settings.kernel.as_str())
@@ -334,15 +342,21 @@ fn toggle(settings: &mut Settings, selected: usize) {
             }
         }
         10 => {
-            settings.matrix_kernel = if settings.matrix_kernel == "octonion" {
-                "lowrank".into()
+            if settings.matrix_kernel == "octonion" {
+                settings.matrix_kernel = "lowrank".into();
             } else {
-                "octonion".into()
+                settings.matrix_kernel = "octonion".into();
+                settings.lowrank_cpu_offload = false;
             }
         }
-        11 => settings.tied = !settings.tied,
-        12 => settings.checkpoint = !settings.checkpoint,
-        13 => settings.moe = !settings.moe,
+        11 => {
+            if settings.matrix_kernel == "lowrank" {
+                settings.lowrank_cpu_offload = !settings.lowrank_cpu_offload;
+            }
+        }
+        12 => settings.tied = !settings.tied,
+        13 => settings.checkpoint = !settings.checkpoint,
+        14 => settings.moe = !settings.moe,
         _ => {}
     }
 }
@@ -366,6 +380,16 @@ fn setting_rows(s: &Settings) -> Vec<(&'static str, String)> {
         ("Random seed", s.seed.to_string()),
         ("Octonion forward kernel / precision", s.kernel.clone()),
         ("Matrix kernel", s.matrix_kernel.clone()),
+        (
+            "LowRank CPU offload (exp)",
+            if s.lowrank_cpu_offload {
+                "ON".into()
+            } else if s.matrix_kernel == "lowrank" {
+                "OFF".into()
+            } else {
+                "OFF (requires lowrank)".into()
+            },
+        ),
         ("Tied embeddings", if s.tied { "ON" } else { "OFF" }.into()),
         (
             "Activation checkpointing",
@@ -385,7 +409,7 @@ fn edit_setting(
     let Some((label, current)) = rows.get(index) else {
         return Ok(());
     };
-    if index >= 9 && index != 14 && index != 15 {
+    if index >= 9 && index != 15 && index != 16 {
         toggle(settings, index);
         return Ok(());
     }
@@ -454,14 +478,14 @@ fn edit_setting(
                                 settings.seed = v;
                             }
                         }
-                        13 => {
+                        15 => {
                             if let Ok(v) = value.parse::<usize>() {
                                 if (2..=16).contains(&v) {
                                     settings.moe_experts = v;
                                 }
                             }
                         }
-                        14 => {
+                        16 => {
                             if let Ok(v) = value.parse::<usize>() {
                                 settings.moe_start_layer = v;
                             }
@@ -2083,6 +2107,9 @@ fn launch(
         "--matrix-kernel".into(),
         settings.matrix_kernel.clone(),
     ];
+    if resume_config.is_none() && settings.lowrank_cpu_offload {
+        args.push("--lowrank-cpu-offload".into());
+    }
     if resume_config.is_none() && settings.tied {
         args.push("--tie-weights".into());
     }
@@ -2204,6 +2231,18 @@ fn launch(
             ));
         }
         args.extend(["--matrix-kernel".into(), saved_matrix_kernel.to_owned()]);
+        let saved_offload = config
+            .get("lowrank_cpu_offload")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if settings.lowrank_cpu_offload != saved_offload {
+            return Err(format!(
+                "checkpoint uses lowrank_cpu_offload={saved_offload}; match the same setting before resuming"
+            ));
+        }
+        if saved_offload {
+            args.push("--lowrank-cpu-offload".into());
+        }
     }
     let start_wall = std::time::SystemTime::now();
     let mut child = Command::new("setsid")
