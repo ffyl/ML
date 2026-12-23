@@ -1,17 +1,18 @@
 fn gradient_norm<M: Module>(
     model: &M,
     gradients: &Gradients,
-    allow_missing_sparse_gradients: bool,
+    allowed_missing_parameter_ids: &HashSet<u64>,
 ) -> AppResult<f32> {
     let mut visitor = GradientNormVisitor {
         gradients,
+        allowed_missing_parameter_ids,
         squared_norm: None,
         missing: 0,
     };
     model.visit(&mut visitor);
-    if visitor.missing != 0 && !allow_missing_sparse_gradients {
+    if visitor.missing != 0 {
         return Err(format!(
-            "{} trainable parameters did not receive gradients",
+            "{} trainable parameters outside inactive MoE experts did not receive gradients",
             visitor.missing
         )
         .into());
