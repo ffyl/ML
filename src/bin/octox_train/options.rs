@@ -300,6 +300,7 @@ struct RuntimeVersions {
 
 struct GradientNormVisitor<'a> {
     gradients: &'a Gradients,
+    allowed_missing_parameter_ids: &'a HashSet<u64>,
     squared_norm: Option<Tensor<1>>,
     missing: usize,
 }
@@ -307,7 +308,9 @@ struct GradientNormVisitor<'a> {
 impl ModuleVisitor for GradientNormVisitor<'_> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
         let Some(gradient) = param.val().grad(self.gradients) else {
-            self.missing += 1;
+            if !self.allowed_missing_parameter_ids.contains(&param.id.val()) {
+                self.missing += 1;
+            }
             return;
         };
         let squared_norm = gradient.square().sum();
