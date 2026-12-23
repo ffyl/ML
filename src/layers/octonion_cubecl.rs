@@ -33,6 +33,7 @@ pub enum OctonionKernelError {
     DeviceMismatch,
     UnsupportedDType(&'static str),
     UnsupportedLayout(&'static str),
+    UnsupportedLayoutDetails(String),
     BackendConversion(String),
     AutodiffStrategyMismatch,
     DimensionOverflow,
@@ -47,6 +48,7 @@ impl fmt::Display for OctonionKernelError {
             Self::UnsupportedLayout(name) => {
                 write!(f, "{name} uses an unsupported storage-tiled layout")
             }
+            Self::UnsupportedLayoutDetails(details) => write!(f, "{details}"),
             Self::BackendConversion(error) => write!(f, "cannot access raw CUDA tensor: {error}"),
             Self::AutodiffStrategyMismatch => {
                 write!(
@@ -372,7 +374,15 @@ fn octonion_forward_cuda_dense_bf16_cublas_cached(
         return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS expanded weights are not contiguous row-major"));
     }
     if !output_contiguous {
-        return Err(OctonionKernelError::UnsupportedLayout("BF16 cuBLAS output is not contiguous row-major"));
+        return Err(OctonionKernelError::UnsupportedLayoutDetails(format!(
+            "BF16 cuBLAS output layout mismatch: shape={:?}, strides={:?}, dtype={:?}, expected shape=[{}, {}], expected strides=[{}, 1]",
+            output_cuda.meta.shape(),
+            output_cuda.meta.strides(),
+            output_cuda.dtype,
+            batch,
+            out_features,
+            out_features,
+        )));
     }
 
     // Row-major Y[B,N] = X[B,K] * W[N,K]^T is the same memory operation as
