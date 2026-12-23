@@ -1,5 +1,5 @@
 fn usage() -> &'static str {
-    "usage: octox_train [--data-dir PATH] [--output-dir PATH] \
+    "usage: octox [--data-dir PATH] [--output-dir PATH] \
      [--stage LABEL] \
      [--resume-from CHECKPOINT_DIR] [--updates 1..=5000 | --epochs 1..=100] \
      [--validation-interval POSITIVE_INTEGER] [--validation-batches N (0=full)] \
