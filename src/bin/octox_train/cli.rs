@@ -5,7 +5,7 @@ fn usage() -> &'static str {
      [--validation-interval POSITIVE_INTEGER] [--validation-batches N (0=full)] \
      [--batch-size 1..=64] [--lr VALUE] [--warmup-steps N] [--min-lr-ratio 0..=1] \
      [--grad-clip VALUE] [--beta2 VALUE] [--weight-decay VALUE] [--seed U64] \
-     [--no-weight-decay-exclusions] [--tie-weights | --untie-weights] [--gradient-checkpointing balanced] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
+     [--no-weight-decay-exclusions] [--tie-weights | --untie-weights] [--gradient-checkpointing balanced] [--moe] [--moe-experts 2..=16] [--moe-start-layer N] [--allow-resume-lr-change] [--allow-resume-smoke-update]"
 }
 
 fn parse_options() -> AppResult<Options> {
@@ -37,6 +37,9 @@ where
         allow_resume_lr_change: false,
         tie_weights: true,
         gradient_checkpointing: false,
+        moe_enabled: false,
+        moe_experts: 4,
+        moe_start_layer: 2,
         seed: DEFAULT_SEED,
     };
     let mut updates_were_set = false;
@@ -51,6 +54,10 @@ where
         }
         if argument == "--no-weight-decay-exclusions" {
             options.exclude_weight_decay = false;
+            continue;
+        }
+        if argument == "--moe" {
+            options.moe_enabled = true;
             continue;
         }
         if argument == "--tie-weights" {
@@ -92,6 +99,8 @@ where
             "--beta2" => options.beta_2 = value.parse()?,
             "--weight-decay" => options.weight_decay = value.parse()?,
             "--seed" => options.seed = value.parse()?,
+            "--moe-experts" => options.moe_experts = value.parse()?,
+            "--moe-start-layer" => options.moe_start_layer = value.parse()?,
             _ => return Err(format!("unknown option: {argument}\n{}", usage()).into()),
         }
     }
@@ -111,6 +120,9 @@ where
         && (options.updates == 0 || (options.updates > MAX_UPDATES && !is_resume_smoke_step))
     {
         return Err(format!("updates must be in 1..={MAX_UPDATES}").into());
+    }
+    if options.moe_enabled && !(2..=16).contains(&options.moe_experts) {
+        return Err("MoE expert count must be in 2..=16".into());
     }
     if options.validation_interval == 0 {
         return Err("validation interval must be positive".into());
