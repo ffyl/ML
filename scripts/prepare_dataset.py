@@ -51,17 +51,16 @@ WS = re.compile(r"\s+")
 def clean_code(value: Any, min_chars: int = 80) -> str:
     if not isinstance(value, str):
         return ""
-    text = value.replace("\\r\\n", "\\n").replace("\\r", "\\n").replace("\\x00", " ")
-    text = "\\n".join(line.rstrip() for line in text.split("\\n")).strip()
+    text = value.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", " ")
+    text = "\n".join(line.rstrip() for line in text.split("\n")).strip()
     if len(text) < min_chars or len(text) > 20_000:
         return ""
-    if sum(ch.isprintable() or ch in "\\n\\t" for ch in text) / max(1, len(text)) < 0.98:
+    if sum(ch.isprintable() or ch in "\n\t" for ch in text) / max(1, len(text)) < 0.98:
         return ""
     nonempty = [line for line in text.splitlines() if line.strip()]
     if len(nonempty) < 3:
         return ""
     return text
-
 
 def clean_text(value: Any, min_chars: int = 120, min_words: int = 20):
     if not isinstance(value, str):
@@ -89,8 +88,6 @@ def host_is_linux(url: Any) -> bool:
 
 def stream(dataset: str, config: str | None, split: str, seed: int):
     kwargs: dict[str, Any] = {"split": split, "streaming": True}
-    if config:
-        kwargs["name"] = config
     ds = load_dataset(dataset, config, **kwargs) if config else load_dataset(dataset, **kwargs)
     try:
         return ds.shuffle(seed=seed, buffer_size=10_000)
@@ -247,7 +244,7 @@ def collect_other_code(quota: int, seen: set[str], stats: Counter, seed: int, sc
         if not code:
             stats["other_code.rejected"] += 1
             continue
-        text = f"Language: {row.get('language', 'code')} File: {row.get('path', '')}\\n{code}"
+        text = f"Language: {row.get('language', 'code')} File: {row.get('path', '')}\n{code}"
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if digest in seen:
             stats["other_code.duplicates"] += 1
@@ -475,7 +472,7 @@ def build(args: argparse.Namespace) -> int:
         )
     with raw_path.open("w", encoding="utf-8", newline="\n") as handle:
         for _, text in ordered:
-            handle.write(text.replace("\n", " ").replace("\r", " ") + "\n")
+            handle.write(text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").replace("\t", "\\t") + "\n")
 
     counts = Counter(category for category, _ in ordered)
     metadata = {
@@ -489,7 +486,9 @@ def build(args: argparse.Namespace) -> int:
             {"id": "NickIBrody/rust-code-suite", "purpose": "Rust source files; permissive per-file licenses only", "license": "Per-record license metadata"},
             {"id": "Convence/Rust-Coder", "purpose": "Rust instructions, code and explanations", "license": "Apache-2.0"},
             {"id": "codeparrot/github-code", "purpose": "Other languages; permissive per-record licenses only", "license": "Per-record license metadata"},
-            {"id": "NickIBrody/linux-shell-corpus-ru-en", "purpose": "Bilingual Linux shell assistant dialogues", "license": "CC-BY-4.0"},\n            {"id": "mecha-org/linux-command-dataset", "purpose": "Natural-language Linux command examples", "license": "Apache-2.0"},\n            {"id": "sentence-transformers/askubuntu-questions", "purpose": "AskUbuntu technical questions", "license": "See source dataset card"},
+            {"id": "NickIBrody/linux-shell-corpus-ru-en", "purpose": "Bilingual Linux shell assistant dialogues", "license": "CC-BY-4.0"},
+            {"id": "mecha-org/linux-command-dataset", "purpose": "Natural-language Linux command examples", "license": "Apache-2.0"},
+            {"id": "sentence-transformers/askubuntu-questions", "purpose": "AskUbuntu technical questions", "license": "See source dataset card"},
             {"id": "HuggingFaceFW/fineweb-edu", "purpose": "English educational and general knowledge", "license": "ODC-By-1.0; Common Crawl terms apply"},
             {"id": "OpenAssistant/oasst1", "purpose": "English, Russian and other-language conversations", "license": "Apache-2.0"},
             {"id": "SonexaAI/ru_eng-dataset", "purpose": "Optional Russian prompt-response fallback", "license": "CC-BY-4.0"},
