@@ -764,7 +764,94 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
     if dense_weights.dtype() != DType::F16 {
         return Err(OctonionKernelError::UnsupportedDType("dense weights"));
     }
-    Ok(grad.cast(DType::F16).matmul(dense_weights).cast(DType::F32))
+    #[cfg(not(feature = "cublas-gemm"))]
+    {
+        return Ok(grad.cast(DType::F16).matmul(dense_weights).cast(DType::F32));
+    }
+
+    #[cfg(feature = "cublas-gemm")]
+    {
+        let batch_i32 =
+            i32::try_from(batch).map_err(|_| OctonionKernelError::DimensionOverflow)?;
+        let out_features_i32 =
+            i32::try_from(out_features).map_err(|_| OctonionKernelError::DimensionOverflow)?;
+        let in_features_i32 =
+            i32::try_from(in_features).map_err(|_| OctonionKernelError::DimensionOverflow)?;
+
+        let device = grad.device().without_autodiff();
+        let grad_f16 = grad.cast(DType::F16);
+        let output = Tensor::<2>::empty([batch, in_features], &device);
+        let grad_cuda = materialize_cuda_2d(grad_f16)?;
+        let weights_cuda = materialize_cuda_2d(dense_weights)?;
+        let output_cuda = materialize_cuda_2d(output.clone())?;
+
+        let is_contiguous =
+            |tensor: &burn_cubecl::tensor::CubeTensor, rows: usize, cols: usize| {
+                let shape = tensor.meta.shape();
+                let strides = tensor.meta.strides();
+                shape[0] == rows && shape[1] == cols && strides[0] == cols && strides[1] == 1
+            };
+        if grad_cuda.dtype != DType::F16
+            || weights_cuda.dtype != DType::F16
+            || output_cuda.dtype != DType::F32
+            || !is_contiguous(&grad_cuda, batch, out_features)
+            || !is_contiguous(&weights_cuda, out_features, in_features)
+            || !is_contiguous(&output_cuda, batch, in_features)
+        {
+            return Err(OctonionKernelError::UnsupportedLayout(
+                "cuBLAS dX GEMM requires contiguous row-major FP16 inputs and FP32 output",
+            ));
+        }
+
+        // Row-major dX[B,K] = grad[B,N] * W[N,K]. In column-major form,
+        // dX^T[K,B] = W^T[K,N] * grad^T[N,B]; row-major buffers are already
+        // the corresponding column-major transposes, so both operations are N.
+        let handles = [
+            weights_cuda.handle.clone(),
+            grad_cuda.handle.clone(),
+            output_cuda.handle.clone(),
+        ];
+        let client = grad_cuda.client.clone();
+        let server_result = client
+            .execute_on_server::<CudaServer, _, _>(move |server, stream_id| {
+                server.with_cublas_buffers(stream_id, handles, move |handle, _stream, pointers| {
+                    let [weights_ptr, grad_ptr, output_ptr] = pointers;
+                    let alpha = 1.0f32;
+                    let beta = 0.0f32;
+
+                    // SAFETY: CubeCL pins all buffers and the cuBLAS handle uses
+                    // this exact CubeCL stream, matching the forward GEMM path.
+                    unsafe {
+                        cudarc::cublas::result::gemm_ex(
+                            handle,
+                            cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_N,
+                            cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_N,
+                            in_features_i32,
+                            batch_i32,
+                            out_features_i32,
+                            &alpha as *const f32 as *const std::ffi::c_void,
+                            weights_ptr as usize as *const std::ffi::c_void,
+                            cudarc::cublas::sys::cudaDataType::CUDA_R_16F,
+                            in_features_i32,
+                            grad_ptr as usize as *const std::ffi::c_void,
+                            cudarc::cublas::sys::cudaDataType::CUDA_R_16F,
+                            out_features_i32,
+                            &beta as *const f32 as *const std::ffi::c_void,
+                            output_ptr as usize as *mut std::ffi::c_void,
+                            cudarc::cublas::sys::cudaDataType::CUDA_R_32F,
+                            in_features_i32,
+                            cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                            cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        )
+                    }
+                    .map_err(|error| error.to_string())
+                })
+            })
+            .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
+        server_result.map_err(OctonionKernelError::BackendConversion)?;
+
+        Ok(output)
+    }
 }
 
 /// Computes the structured weight gradient for an OctonionLinear operation.
