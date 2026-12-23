@@ -81,6 +81,8 @@ struct RunConfig {
     precision: String,
     #[serde(default)]
     architecture: String,
+    #[serde(default = "default_model_record_version")]
+    model_record_version: u32,
     #[serde(default = "default_octonion_forward_kernel")]
     octonion_forward_kernel: String,
     #[serde(default = "default_octonion_dw_kernel")]
@@ -333,3 +335,5 @@ impl ModuleVisitor for GradientScaleVisitor<'_> {
 
 
 fn default_moe_experts() -> usize { 4 }
+
+fn default_model_record_version() -> u32 { 1 }
