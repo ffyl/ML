@@ -577,7 +577,7 @@ fn octonion_forward_cuda_tensor_core_impl(
 ) -> Result<Tensor<2>, OctonionKernelError> {
     let [batch, in_features] = input.dims();
     let [components, out_groups, in_groups] = weights.dims();
-    let device = input.device();
+    let device = device_with_autodiff_context(input.device(), input.gradient_checkpointing_strategy());
     if components != 8
         || batch == 0
         || in_groups == 0
