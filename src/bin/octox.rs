@@ -172,8 +172,8 @@ fn draw(s:&Settings,selected:usize,message:&str){
         ("Validation batches",format!("{}{}",s.val_batches,if s.val_batches==0{" (full split)"}else{""})),
         ("Random seed",s.seed.to_string()),
         ("Forward kernel",s.kernel.clone()),
-        ("Tied embeddings",if s.tied{"ON"}else{"OFF"}.into()),
-        ("Activation checkpointing",if s.checkpoint{"BALANCED"}else{"OFF"}.into()),
+        ("Tied embeddings",(if s.tied{"ON"}else{"OFF"}).into()),
+        ("Activation checkpointing",(if s.checkpoint{"BALANCED"}else{"OFF"}).into()),
     ];
     for (i,(name,value)) in rows.iter().enumerate(){
         let marker=if i==selected{"\x1b[7m >"}else{"  "};
