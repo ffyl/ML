@@ -78,7 +78,6 @@ fn benchmark_case(batch: usize, in_groups: usize, out_groups: usize, burn_device
         TensorData::new(weights_f32, [8, out_groups, in_groups]),
         burn_device,
     );
-    #[cfg(feature = "fusion")]
     let cuda_device = input
         .clone()
         .try_into_primitive::<Cuda>()
@@ -86,12 +85,6 @@ fn benchmark_case(batch: usize, in_groups: usize, out_groups: usize, burn_device
         .client
         .device()
         .clone();
-    #[cfg(not(feature = "fusion"))]
-    let cuda_device = input
-        .clone()
-        .try_into_primitive::<Cuda>()
-        .expect("CUDA tensor primitive")
-        .device;
 
     let mut baseline = || {
         octonion_forward_cuda(input.clone(), structured_weights.clone())

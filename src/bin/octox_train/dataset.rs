@@ -52,6 +52,7 @@ fn write_run_config(path: &Path, config: &RunConfig) -> AppResult<()> {
 }
 
 fn default_octonion_forward_kernel() -> String {
+    // dense_fp16 is the current throughput baseline; tiled remains opt-in for experiments.
     "dense_fp16".to_owned()
 }
 

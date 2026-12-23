@@ -9,6 +9,7 @@ use octox::layers::octonion_dense::{
 };
 use octox::layers::octonion_linear::OctonionLinear;
 use octox::octonion::octonion_structure;
+use octox::layers::octonion_cubecl::resolve_kernel_str;
 
 fn init_baseline_env() {
     unsafe {
@@ -819,4 +820,12 @@ fn cuda_backward_kernels_respect_sliced_tensor_strides() {
     println!("sliced views: max_abs_dX={dx_error:.8e} max_abs_dW={dw_error:.8e}");
     assert!(dx_error < 1e-4, "sliced dX CPU-reference error: {dx_error}");
     assert!(dw_error < 1e-4, "sliced dW CPU-reference error: {dw_error}");
+}
+
+#[test]
+fn default_octonion_kernel_uses_compact_tiled_path() {
+    assert_eq!(
+        resolve_kernel_str(Err(std::env::VarError::NotPresent)),
+        "tiled"
+    );
 }

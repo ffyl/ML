@@ -205,7 +205,6 @@ fn octonion_dense_contract_dw_f16_kernel(
     }
 }
 
-#[cfg(feature = "fusion")]
 fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
     let primitive = tensor
         .try_into_primitive::<Cuda>()
@@ -213,14 +212,6 @@ fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTen
     Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
 }
 
-#[cfg(not(feature = "fusion"))]
-fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
-    tensor
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))
-}
-
-#[cfg(feature = "fusion")]
 fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
     let primitive = tensor
         .try_into_primitive::<Cuda>()
@@ -228,26 +219,11 @@ fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTen
     Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
 }
 
-#[cfg(not(feature = "fusion"))]
-fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
-    tensor
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))
-}
-
-#[cfg(feature = "fusion")]
 fn materialize_cuda_1d_int(tensor: Tensor<1, Int>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
     let primitive = tensor
         .try_into_primitive::<Cuda>()
         .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
     Ok(primitive.client.clone().resolve_tensor_int::<burn_cubecl::CubeBackend>(primitive))
-}
-
-#[cfg(not(feature = "fusion"))]
-fn materialize_cuda_1d_int(tensor: Tensor<1, Int>) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
-    tensor
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))
 }
 
 fn check_tiled(_msg: &'static str) -> Result<(), DenseExpansionError> {

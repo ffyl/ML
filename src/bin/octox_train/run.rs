@@ -25,8 +25,13 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
     if octonion_forward_kernel != "baseline"
         && octonion_forward_kernel != "tiled"
         && octonion_forward_kernel != "dense_fp16"
+        && !(cfg!(feature = "cublas-gemm")
+            && octonion_forward_kernel == "dense_fp16_cublas")
     {
-        return Err("OCTOX_OCTONION_FORWARD_KERNEL must be baseline, tiled, or dense_fp16".into());
+        return Err(
+            "OCTOX_OCTONION_FORWARD_KERNEL must be baseline, tiled, dense_fp16, or (with cublas-gemm) dense_fp16_cublas"
+                .into(),
+        );
     }
     let octonion_dw_kernel = match std::env::var("OCTOX_OCTONION_DW_KERNEL") {
         Ok(v) => v,
