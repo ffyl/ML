@@ -22,7 +22,10 @@ use burn_autodiff::{
 use cubecl_cuda::CudaServer;
 use half::f16;
 
-use super::octonion_dense::{octonion_dense_contract_dw_f16_cuda, octonion_dense_expand_cuda};
+use super::octonion_dense::{
+    octonion_dense_contract_dw_bf16_cuda, octonion_dense_contract_dw_f16_cuda,
+    octonion_dense_expand_bf16_cuda, octonion_dense_expand_cuda,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OctonionKernelError {
@@ -129,6 +132,39 @@ fn octonion_forward_cuda_dense_fp16_cached(
         .matmul(dense.clone().transpose())
         .cast(DType::F32);
     Ok((output, dense, input_f16))
+}
+
+fn octonion_forward_cuda_dense_bf16_cached(
+    input: Tensor<2>,
+    weights: Tensor<3>,
+) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>), OctonionKernelError> {
+    let [batch, in_features] = input.dims();
+    let [components, out_groups, in_groups] = weights.dims();
+    if components != 8
+        || batch == 0
+        || in_groups == 0
+        || out_groups == 0
+        || in_groups.checked_mul(8) != Some(in_features)
+    {
+        return Err(OctonionKernelError::InvalidShape);
+    }
+    if input.device() != weights.device() {
+        return Err(OctonionKernelError::DeviceMismatch);
+    }
+    if input.dtype() != DType::F32 {
+        return Err(OctonionKernelError::UnsupportedDType("input"));
+    }
+    if weights.dtype() != DType::F32 {
+        return Err(OctonionKernelError::UnsupportedDType("weights"));
+    }
+    let dense = octonion_dense_expand_bf16_cuda(weights)
+        .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
+    let input_bf16 = input.cast(DType::BF16);
+    let output = input_bf16
+        .clone()
+        .matmul(dense.clone().transpose())
+        .cast(DType::F32);
+    Ok((output, dense, input_bf16))
 }
 
 /// Experimental dense FP16-input / FP32-output forward using cuBLAS GEMMEx.
@@ -255,6 +291,128 @@ fn octonion_forward_cuda_dense_fp16_cublas_cached(
     server_result.map_err(OctonionKernelError::BackendConversion)?;
 
     Ok((output, dense, input_f16))
+}
+
+#[cfg(feature = "cublas-gemm")]
+pub fn octonion_forward_cuda_dense_bf16_cublas(
+    input: Tensor<2>,
+    weights: Tensor<3>,
+) -> Result<Tensor<2>, OctonionKernelError> {
+    Ok(octonion_forward_cuda_dense_bf16_cublas_cached(input, weights)?.0)
+}
+
+#[cfg(feature = "cublas-gemm")]
+fn octonion_forward_cuda_dense_bf16_cublas_cached(
+    input: Tensor<2>,
+    weights: Tensor<3>,
+) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>), OctonionKernelError> {
+    let [batch, in_features] = input.dims();
+    let [components, out_groups, in_groups] = weights.dims();
+    if components != 8
+        || batch == 0
+        || in_groups == 0
+        || out_groups == 0
+        || in_groups.checked_mul(8) != Some(in_features)
+    {
+        return Err(OctonionKernelError::InvalidShape);
+    }
+    if input.device() != weights.device() {
+        return Err(OctonionKernelError::DeviceMismatch);
+    }
+    if input.dtype() != DType::F32 {
+        return Err(OctonionKernelError::UnsupportedDType("input"));
+    }
+    if weights.dtype() != DType::F32 {
+        return Err(OctonionKernelError::UnsupportedDType("weights"));
+    }
+
+    let out_features = out_groups
+        .checked_mul(8)
+        .ok_or(OctonionKernelError::DimensionOverflow)?;
+    let batch_i32 = i32::try_from(batch).map_err(|_| OctonionKernelError::DimensionOverflow)?;
+    let in_features_i32 =
+        i32::try_from(in_features).map_err(|_| OctonionKernelError::DimensionOverflow)?;
+    let out_features_i32 =
+        i32::try_from(out_features).map_err(|_| OctonionKernelError::DimensionOverflow)?;
+
+    let dense = octonion_dense_expand_bf16_cuda(weights)
+        .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
+    // cuBLAS writes this output through a raw CubeCL buffer. The enclosing
+    // Octonion autodiff op records the graph, so allocate the temporary on the
+    // concrete non-autodiff device and wrap the result only at the op boundary.
+    let device = input.device().without_autodiff();
+    let input_bf16 = input.cast(DType::BF16);
+    let output = Tensor::<2>::empty([batch, out_features], &device);
+
+    let input_cuda = materialize_cuda_2d(input_bf16.clone())?;
+    let dense_cuda = materialize_cuda_2d(dense.clone())?;
+    let output_cuda = materialize_cuda_2d(output.clone())?;
+
+    let is_contiguous = |tensor: &burn_cubecl::tensor::CubeTensor, rows: usize, cols: usize| {
+        let shape = tensor.meta.shape();
+        let strides = tensor.meta.strides();
+        shape[0] == rows && shape[1] == cols && strides[0] == cols && strides[1] == 1
+    };
+    if input_cuda.dtype != DType::BF16
+        || dense_cuda.dtype != DType::BF16
+        || output_cuda.dtype != DType::F32
+        || !is_contiguous(&input_cuda, batch, in_features)
+        || !is_contiguous(&dense_cuda, out_features, in_features)
+        || !is_contiguous(&output_cuda, batch, out_features)
+    {
+        return Err(OctonionKernelError::UnsupportedLayout(
+            "cuBLAS GEMM requires contiguous row-major BF16 inputs and FP32 output",
+        ));
+    }
+
+    // Row-major Y[B,N] = X[B,K] * W[N,K]^T is the same memory operation as
+    // column-major Y^T[N,B] = W[N,K] * X^T[K,B].
+    let handles = [
+        dense_cuda.handle.clone(),
+        input_cuda.handle.clone(),
+        output_cuda.handle.clone(),
+    ];
+    let client = input_cuda.client.clone();
+    let server_result = client
+        .execute_on_server::<CudaServer, _, _>(move |server, stream_id| {
+            server.with_cublas_buffers(stream_id, handles, move |handle, _stream, pointers| {
+                let [weights_ptr, input_ptr, output_ptr] = pointers;
+                let alpha = 1.0f32;
+                let beta = 0.0f32;
+
+                // SAFETY: CubeCL resolved and pinned all three buffers, and this
+                // callback runs on the server thread that owns the CUDA context.
+                // The cuBLAS handle was attached to the exact CubeCL stream.
+                unsafe {
+                    cudarc::cublas::result::gemm_ex(
+                        handle,
+                        cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_T,
+                        cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_N,
+                        out_features_i32,
+                        batch_i32,
+                        in_features_i32,
+                        &alpha as *const f32 as *const std::ffi::c_void,
+                        weights_ptr as usize as *const std::ffi::c_void,
+                        cudarc::cublas::sys::cudaDataType::CUDA_R_16BF,
+                        in_features_i32,
+                        input_ptr as usize as *const std::ffi::c_void,
+                        cudarc::cublas::sys::cudaDataType::CUDA_R_16BF,
+                        in_features_i32,
+                        &beta as *const f32 as *const std::ffi::c_void,
+                        output_ptr as usize as *mut std::ffi::c_void,
+                        cudarc::cublas::sys::cudaDataType::CUDA_R_32F,
+                        out_features_i32,
+                        cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                        cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                }
+                .map_err(|error| error.to_string())
+            })
+        })
+        .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
+    server_result.map_err(OctonionKernelError::BackendConversion)?;
+
+    Ok((output, dense, input_bf16))
 }
 
 /// Direct CUDA forward that records an Octonion operation in Burn's autodiff graph.
@@ -650,6 +808,27 @@ pub(crate) fn octonion_forward_selected_with_cache(
 ) -> Result<(Tensor<2>, Option<Tensor<2>>, Option<Tensor<2>>), OctonionKernelError> {
     match selected_forward_kernel() {
         "tiled" => Ok((octonion_forward_cuda_tiled(input, weights)?, None, None)),
+        "dense_bf16" => {
+            let (output, dense_weights, input_bf16) =
+                octonion_forward_cuda_dense_bf16_cached(input, weights)?;
+            Ok((output, Some(dense_weights), Some(input_bf16)))
+        }
+        #[cfg(feature = "cublas-gemm")]
+        "dense_bf16_cublas" => {
+            let fallback_input = input.clone();
+            let fallback_weights = weights.clone();
+            match octonion_forward_cuda_dense_bf16_cublas_cached(input, weights) {
+                Ok((output, dense_weights, input_bf16)) => {
+                    Ok((output, Some(dense_weights), Some(input_bf16)))
+                }
+                Err(OctonionKernelError::UnsupportedLayout(_)) => {
+                    let (output, dense_weights, input_bf16) =
+                        octonion_forward_cuda_dense_bf16_cached(fallback_input, fallback_weights)?;
+                    Ok((output, Some(dense_weights), Some(input_bf16)))
+                }
+                Err(error) => Err(error),
+            }
+        }
         "dense_fp16" => {
             let (output, dense_weights, input_f16) =
                 octonion_forward_cuda_dense_fp16_cached(input, weights)?;
