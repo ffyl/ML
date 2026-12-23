@@ -184,7 +184,7 @@ impl<B: OctonionExtension, C: CheckpointStrategy> OctonionExtension for Autodiff
         struct OctonionBackward;
 
         impl<B: OctonionExtension> Backward<B, 2> for OctonionBackward {
-            type State = (NodeId, NodeId);
+            type State = (Option<NodeId>, Option<NodeId>);
 
             fn backward(
                 self,
@@ -194,17 +194,18 @@ impl<B: OctonionExtension, C: CheckpointStrategy> OctonionExtension for Autodiff
             ) {
                 let [input_node, weights_node] = ops.parents;
                 let (input_id, weights_id) = ops.state;
-                let input: FloatTensor<B> = checkpointer.retrieve_node_output(input_id);
-                let weights: FloatTensor<B> = checkpointer.retrieve_node_output(weights_id);
+                let input = input_id.map(|id| checkpointer.retrieve_node_output::<FloatTensor<B>>(id));
+                let weights = weights_id.map(|id| checkpointer.retrieve_node_output::<FloatTensor<B>>(id));
                 let grad = grads.consume::<B>(&ops.node);
 
-                let grad_input = B::octonion_backward_dx(grad.clone(), weights);
-                let grad_weights = B::octonion_backward_dw(input, grad);
-
                 if let Some(node) = input_node {
+                    let weights = weights.expect("tracked Octonion input requires its weights");
+                    let grad_input = B::octonion_backward_dx(grad.clone(), weights);
                     grads.register::<B>(node.id, grad_input);
                 }
                 if let Some(node) = weights_node {
+                    let input = input.expect("tracked Octonion weights require their input");
+                    let grad_weights = B::octonion_backward_dw(input, grad);
                     grads.register::<B>(node.id, grad_weights);
                 }
             }
@@ -216,8 +217,16 @@ impl<B: OctonionExtension, C: CheckpointStrategy> OctonionExtension for Autodiff
             .stateful()
         {
             OpsKind::Tracked(mut prep) => {
-                let input_id = prep.checkpoint(&input);
-                let weights_id = prep.checkpoint(&weights);
+                let input_id = if weights.is_tracked() {
+                    Some(prep.checkpoint(&input))
+                } else {
+                    None
+                };
+                let weights_id = if input.is_tracked() {
+                    Some(prep.checkpoint(&weights))
+                } else {
+                    None
+                };
                 let output = B::octonion_forward(
                     input.primitive().clone(),
                     weights.primitive().clone(),
