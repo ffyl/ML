@@ -420,3 +420,35 @@ impl OctonionExpert {
         Ok(self.contract.forward(activated)?)
     }
 }
+
+#[cfg(test)]
+mod moe_config_tests {
+    use super::OctonionTransformerConfig;
+
+    #[test]
+    fn accepts_sparse_moe_configuration() {
+        let mut config = OctonionTransformerConfig::debug();
+        config.moe_enabled = true;
+        config.moe_experts = 4;
+        config.moe_start_layer = 0;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_expert_count() {
+        let mut config = OctonionTransformerConfig::debug();
+        config.moe_enabled = true;
+        config.moe_experts = 1;
+        assert!(config.validate().is_err());
+        config.moe_experts = 17;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_moe_start_layer_outside_model() {
+        let mut config = OctonionTransformerConfig::debug();
+        config.moe_enabled = true;
+        config.moe_start_layer = config.n_layers;
+        assert!(config.validate().is_err());
+    }
+}
