@@ -919,7 +919,7 @@ fn bf16_dense_cublas_forward_and_backward_match_fp32_reference() {
         );
     }
 
-    let input_bf16 = input.cast(burn::tensor::DType::BF16);
+    let input_bf16 = input.clone().cast(burn::tensor::DType::BF16);
     let compact_dw = octonion_backward_dw_dense_bf16_cuda(
         input_bf16,
         grad.clone(),
