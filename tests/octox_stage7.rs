@@ -66,7 +66,8 @@ fn tensor_values(tensor: Tensor<2, burn::tensor::Int>) -> Vec<i32> {
 #[test]
 fn sampler_resume_position_matches_uninterrupted_batches_and_validation_order() {
     let device = Device::cuda(0);
-    let (_, train) = load_dataset(test_data_dir(), DatasetSplit::Train).expect("load verified train data");
+    let (_, train) = load_dataset(test_data_dir(), DatasetSplit::Train)
+        .expect("load verified train data");
     let mut uninterrupted = train
         .batches_for_epoch(SEQUENCE_LENGTH, BATCH_SIZE, 7719, 3, &device)
         .expect("create epoch iterator");
@@ -81,7 +82,8 @@ fn sampler_resume_position_matches_uninterrupted_batches_and_validation_order() 
     assert_eq!(expected_second, actual_second);
 
     let (_, validation) =
-        load_dataset(test_data_dir(), DatasetSplit::Validation).expect("load verified validation data");
+        load_dataset(test_data_dir(), DatasetSplit::Validation)
+            .expect("load verified validation data");
     let first_epoch_zero = validation
         .batches_for_epoch(SEQUENCE_LENGTH, BATCH_SIZE, 7719, 0, &device)
         .expect("validation epoch zero")
@@ -145,7 +147,8 @@ fn fixed_seed_produces_identical_first_1000_training_batches() {
 #[test]
 fn greedy_generation_is_repeatable_and_never_emits_pad_or_eos() {
     let manifest = load_manifest(test_data_dir()).expect("load checked tokenizer manifest");
-    let tokenizer = load_tokenizer(test_data_dir(), &manifest).expect("load exact dataset tokenizer");
+    let tokenizer = load_tokenizer(test_data_dir(), &manifest)
+        .expect("load exact dataset tokenizer");
     let device = Device::cuda(0);
     device.seed(87);
     let config = OctonionTransformerConfig {
