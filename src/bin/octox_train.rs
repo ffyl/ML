@@ -43,7 +43,7 @@ const DEFAULT_BETA_2: f32 = 0.95;
 const DEFAULT_WEIGHT_DECAY: f64 = 0.1;
 const DEFAULT_SEED: u64 = 0x6c_2026_12_19;
 
-type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+pub(crate) type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 
 // Training executable modules. `include!` keeps the existing private item namespace
