@@ -130,6 +130,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
             "CUDA device RNG seeded before construction; token/position embeddings and LM head Normal(0, 0.02); Octonion weights Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned()
         },
         tie_weights: options.tie_weights,
+        gradient_checkpointing: options.gradient_checkpointing,
         resumed_from: options
             .resume_from
             .as_ref()
@@ -203,7 +204,11 @@ fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
         latest_checkpoint_step: None,
     });
 
-    let device = Device::cuda(0).autodiff();
+    let device = if options.gradient_checkpointing {
+        Device::cuda(0).autodiff().gradient_checkpointing()
+    } else {
+        Device::cuda(0).autodiff()
+    };
     device.seed(options.seed);
     let mut model_config = OctonionTransformerConfig::small();
     model_config.vocab_size = VOCAB_SIZE;
