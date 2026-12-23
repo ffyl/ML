@@ -301,11 +301,11 @@ fn cuda_gradients_and_optimizer_updates_cover_every_parameter_for_both_strategie
         );
         for block in &model.blocks {
             assert_gradient!(block.attention_norm.gamma);
-            assert_gradient!(block.qkv_projection.weights);
-            assert_gradient!(block.attention_output.weights);
+            assert_gradient!(block.qkv_projection.octonion.as_ref().expect("Octonion matrix kernel").weights);
+            assert_gradient!(block.attention_output.octonion.as_ref().expect("Octonion matrix kernel").weights);
             assert_gradient!(block.ffn_norm.gamma);
-            assert_gradient!(block.ffn_expand.weights);
-            assert_gradient!(block.ffn_contract.weights);
+            assert_gradient!(block.ffn_expand.octonion.as_ref().expect("Octonion matrix kernel").weights);
+            assert_gradient!(block.ffn_contract.octonion.as_ref().expect("Octonion matrix kernel").weights);
         }
 
         let before = snapshot(&model);
