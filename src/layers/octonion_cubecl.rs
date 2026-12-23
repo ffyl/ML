@@ -838,7 +838,7 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
                             out_features_i32,
                             &beta as *const f32 as *const std::ffi::c_void,
                             output_ptr as usize as *mut std::ffi::c_void,
-                            cudarc::cublas::sys::cudaDataType::CUDA_R_16F,
+                            cudarc::cublas::sys::cudaDataType::CUDA_R_32F,
                             in_features_i32,
                             cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                             cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
