@@ -623,18 +623,18 @@ impl CudaServer {
     /// guards pin all three allocations until the callback has enqueued work.
     #[cfg(feature = "cublas-gemm")]
     #[doc(hidden)]
-    pub fn with_cublas_buffers<R, F>(
+    pub fn with_cublas_buffers<F>(
         &mut self,
         stream_id: StreamId,
         handles: [Handle; 3],
         operation: F,
-    ) -> Result<R, String>
+    ) -> Result<(), String>
     where
         F: FnOnce(
             cudarc::cublas::sys::cublasHandle_t,
             CUstream,
             [u64; 3],
-        ) -> R,
+        ) -> Result<(), String>,
     {
         let bindings: Vec<_> = handles.iter().map(Handle::binding).collect();
         self.streams.ensure_written(bindings[..2].iter())
@@ -672,10 +672,20 @@ impl CudaServer {
         };
 
         let result = operation(handle, stream, pointers);
+        match &result {
+            Ok(()) => self.mark_written(&bindings[2]),
+            Err(error) => self.taint_returned(
+                ServerError::Generic {
+                    reason: format!("cuBLAS operation failed: {error}"),
+                    backtrace: BackTrace::capture(),
+                },
+                &bindings[2],
+            ),
+        }
         drop(weight_resource);
         drop(input_resource);
         drop(output_resource);
-        Ok(result)
+        result
     }
 
     /// The stream collectives run on.

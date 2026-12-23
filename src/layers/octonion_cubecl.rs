@@ -246,14 +246,13 @@ fn octonion_forward_cuda_dense_fp16_cublas_cached(
                         cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                     )
                 }
+                .map_err(|error| error.to_string())
             })
         })
         .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
     let gemm_result = server_result
-        .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?
-        .map_err(OctonionKernelError::BackendConversion)?;
-    gemm_result
         .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
+    gemm_result.map_err(OctonionKernelError::BackendConversion)?;
 
     Ok((output, dense, input_f16))
 }
