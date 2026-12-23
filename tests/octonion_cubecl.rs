@@ -3,10 +3,12 @@ use octox::layers::octonion_cubecl::resolve_kernel_str;
 use octox::layers::octonion_cubecl::{
     octonion_backward_dw_cuda, octonion_backward_dw_cuda_tiled, octonion_backward_dx_cuda,
     octonion_backward_dx_dense_fp16_cuda, octonion_backward_dw_dense_bf16_cuda,
-    octonion_forward_cuda, octonion_forward_cuda_dense_bf16_cublas,
+    octonion_forward_cuda,
     octonion_forward_cuda_dense_fp16, octonion_forward_cuda_tensor_core,
     octonion_forward_cuda_tiled,
 };
+#[cfg(feature = "cublas-gemm")]
+use octox::layers::octonion_cubecl::octonion_forward_cuda_dense_bf16_cublas;
 use octox::layers::octonion_dense::{
     octonion_dense_contract_dw_bf16_cuda, octonion_dense_contract_dw_f16_cuda,
     octonion_dense_expand_bf16_cuda, octonion_dense_expand_cuda,
