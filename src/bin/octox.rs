@@ -471,18 +471,128 @@ fn render_inference_playground(
     );
 }
 
+
+struct InferenceRun {
+    path: std::path::PathBuf,
+    label: String,
+    created: u64,
+    checkpoints: Vec<CheckpointEntry>,
+}
+
+fn inference_runs(root: &Path, tokenizer_sha256: &str) -> Result<Vec<InferenceRun>, String> {
+    let parent = root.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = root.file_name().ok_or("output directory has no final component")?.to_string_lossy();
+    let mut runs = Vec::new();
+    let entries = fs::read_dir(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) { continue; }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name != base && !name.strip_prefix(base.as_ref()).is_some_and(|suffix| suffix.starts_with('_')) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(raw) = fs::read_to_string(path.join("run.json")) else { continue; };
+        let Ok(config) = serde_json::from_str::<serde_json::Value>(&raw) else { continue; };
+        if config.get("tokenizer_sha256").and_then(|v| v.as_str()) != Some(tokenizer_sha256) {
+            continue;
+        }
+        let checkpoints = checkpoint_entries(&path).map_err(|e| e.to_string())?;
+        if checkpoints.is_empty() { continue; }
+        let label = config.get("run_id").and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty()).unwrap_or(name.as_ref()).to_owned();
+        let created = config.get("created_unix_seconds").and_then(|v| v.as_u64()).unwrap_or(0);
+        runs.push(InferenceRun { path, label, created, checkpoints });
+    }
+    runs.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.label.cmp(&b.label)));
+    Ok(runs)
+}
+
+fn choose_inference_item(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    title: &str,
+    rows: &[String],
+) -> Result<Option<usize>, String> {
+    if rows.is_empty() { return Ok(None); }
+    let mut selected = 0usize;
+    loop {
+        terminal.draw(|frame| {
+            let area = frame.area();
+            let chunks = Layout::default().direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(4), Constraint::Length(2)])
+                .split(area);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" OCTOX ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+                    Span::raw(title),
+                ])).block(Block::default().borders(Borders::BOTTOM)),
+                chunks[0],
+            );
+            let items = rows.iter().enumerate().map(|(i, row)| {
+                let style = if i == selected {
+                    Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else { Style::default() };
+                ListItem::new(row.as_str()).style(style)
+            }).collect::<Vec<_>>();
+            let mut state = ListState::default();
+            state.select(Some(selected));
+            frame.render_stateful_widget(
+                List::new(items).block(Block::default().borders(Borders::ALL).title(" SELECT ")).highlight_symbol("› "),
+                chunks[1], &mut state,
+            );
+            frame.render_widget(
+                Paragraph::new("↑/↓ Select   Enter Confirm   Esc Back")
+                    .block(Block::default().borders(Borders::TOP)),
+                chunks[2],
+            );
+        }).map_err(|e| e.to_string())?;
+        if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? { continue; }
+        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else { continue; };
+        if key.kind != KeyEventKind::Press { continue; }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(None),
+            KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Down => selected = (selected + 1).min(rows.len() - 1),
+            KeyCode::Enter => return Ok(Some(selected)),
+            _ => {}
+        }
+    }
+}
+
 fn inference_playground(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     settings: &Settings,
 ) -> Result<(), String> {
-    let entries = checkpoint_entries(Path::new(&settings.output)).map_err(|e| e.to_string())?;
-    if entries.is_empty() {
-        return Err(format!("no checkpoints found in {}", settings.output));
+    let manifest_path = Path::new(&settings.data).join("manifest.json");
+    let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).map_err(|e| e.to_string())?;
+    let tokenizer_sha256 = manifest.get("tokenizer_sha256").and_then(|v| v.as_str())
+        .ok_or("dataset manifest has no tokenizer SHA-256")?;
+    let runs = inference_runs(Path::new(&settings.output), tokenizer_sha256)?;
+    if runs.is_empty() {
+        return Err(format!("no runs with checkpoints and a matching tokenizer found near {}", settings.output));
     }
-    let chosen = entries.iter().find(|entry| entry.is_best)
-        .or_else(|| entries.last()).ok_or("no usable checkpoint")?;
-    let checkpoint_path = Path::new(&settings.output).join(format!("checkpoint-{:06}", chosen.step));
-    let checkpoint_label = format!("checkpoint-{:06}", chosen.step);
+
+    let run_rows = runs.iter().map(|run| {
+        let best = run.checkpoints.iter().find(|c| c.is_best).map(|c| format!("BEST step {}", c.step)).unwrap_or_else(|| "BEST unavailable".into());
+        format!("{}    {} checkpoints    {}    {}", run.label, run.checkpoints.len(), best, run.path.display())
+    }).collect::<Vec<_>>();
+    let Some(run_index) = choose_inference_item(terminal, "INFERENCE PLAYGROUND · SELECT TRAINING RUN", &run_rows)? else {
+        return Ok(());
+    };
+    let run = &runs[run_index];
+
+    let checkpoint_rows = run.checkpoints.iter().map(|entry| {
+        format!("checkpoint-{:06}    {}{}", entry.step, human_bytes(entry.size_bytes),
+            if entry.is_best { "    BEST" } else { "" })
+    }).collect::<Vec<_>>();
+    let Some(checkpoint_index) = choose_inference_item(terminal, "INFERENCE PLAYGROUND · SELECT CHECKPOINT", &checkpoint_rows)? else {
+        return Ok(());
+    };
+    let chosen = &run.checkpoints[checkpoint_index];
+    let checkpoint_path = run.path.join(format!("checkpoint-{:06}", chosen.step));
+    let checkpoint_label = format!("{} / checkpoint-{:06}", run.label, chosen.step);
 
     terminal.draw(|frame| {
         let area = frame.area();
@@ -510,8 +620,9 @@ fn inference_playground(
     }
 
     let mut transcript = format!(
-        "Loaded {}\nModel tensors: {}\nGreedy decoding; max context: {} tokens.\n\n",
+        "Loaded {}\nRun: {}\nModel tensors: {}\nGreedy decoding; max context: {} tokens.\n\n",
         checkpoint.checkpoint_identity,
+        run.label,
         checkpoint.model_parameter_tensor_count,
         checkpoint.run.sequence_length,
     );
@@ -571,274 +682,6 @@ fn inference_playground(
     Ok(())
 }
 
-fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str) {
-    let area = frame.area();
-    let outer = Layout::default().direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), Constraint::Length(3),
-            Constraint::Min(8), Constraint::Length(3),
-        ]).split(area);
-
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(" OCTOX ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
-        Span::styled("MODEL STUDIO", Style::default().fg(Color::Gray)),
-        Span::raw("                                      "),
-        Span::styled("v0.3  RATATUI", Style::default().fg(Color::DarkGray)),
-    ])).block(Block::default().borders(Borders::BOTTOM));
-    frame.render_widget(header, outer[0]);
-
-    let project = Paragraph::new(vec![
-        Line::from(vec![Span::styled("Dataset  ", Style::default().fg(Color::Cyan)), Span::raw(settings.data.as_str())]),
-        Line::from(vec![Span::styled("Output   ", Style::default().fg(Color::Cyan)), Span::raw(settings.output.as_str())]),
-    ]).block(Block::default().title(" PROJECT ").borders(Borders::ALL));
-    frame.render_widget(project, outer[1]);
-
-    let body = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)]).split(outer[2]);
-    let columns = Layout::default().direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(34), Constraint::Percentage(33), Constraint::Percentage(33)]).split(body[0]);
-
-    let dataset = match data_info(&settings.data) {
-        Ok(d) => vec![
-            Line::from(format!("Train tokens       {}", fmt(d.tokens))),
-            Line::from(format!("Validation tokens  {}", fmt(d.validation))),
-            Line::from(format!("Documents          {}", fmt(d.docs))),
-            Line::from(format!("Vocabulary         {}", fmt(d.vocab))),
-            Line::from(format!("Windows            {}", fmt(d.windows))),
-            Line::from(format!("Sequence length    {}", fmt(d.seq))),
-        ],
-        Err(e) => vec![
-            Line::styled("Dataset not ready", Style::default().fg(Color::Red)),
-            Line::from(e),
-            Line::from("Expected manifest.json in dataset directory"),
-        ],
-    };
-    frame.render_widget(
-        Paragraph::new(dataset).block(Block::default().title(" DATASET OVERVIEW ").borders(Borders::ALL)).wrap(Wrap { trim: true }),
-        columns[0],
-    );
-
-    let model = match data_info(&settings.data) {
-        Ok(d) => {
-            let parameters = model_parameter_count(&d, settings.tied);
-            vec![
-                Line::from(format!("Trainable params  {}", fmt(parameters))),
-                Line::from(format!("FP32 model weights {}", human_bytes(parameters.saturating_mul(4)))),
-                Line::from(format!("FP16 equivalent   {}", human_bytes(parameters.saturating_mul(2)))),
-                Line::from(format!("D model / FFN     {} / {}", trainer::D_MODEL, trainer::D_FF)),
-                Line::from(format!("Layers / Heads    {} / {}", trainer::LAYERS, trainer::HEADS)),
-                Line::from(format!("Vocabulary        {}", fmt(d.vocab))),
-                Line::from(format!("Context           {}", fmt(d.seq))),
-                Line::from(format!("LM embeddings     {}", if settings.tied { "TIED" } else { "UNTIED" })),
-                Line::from("Training is FP32; excludes optimizer and activations."),
-            ]
-        }
-        Err(_) => vec![Line::from("Model estimate unavailable until dataset manifest is valid.")],
-    };
-    frame.render_widget(
-        Paragraph::new(model).block(Block::default().title(" MODEL CONFIGURATION ").borders(Borders::ALL)).wrap(Wrap { trim: true }),
-        columns[1],
-    );
-
-    let estimate = match data_info(&settings.data) {
-        Ok(d) => {
-            let updates_per_epoch = d.windows.div_ceil(settings.batch.max(1) as u64);
-            let updates = updates_per_epoch.saturating_mul(settings.epochs as u64);
-            // Each document contributes one EOS target in addition to its content tokens.
-            let targets_per_epoch = d.tokens.saturating_add(d.docs);
-            let speed = matching_training_speed(&d, settings);
-            let per_epoch = speed.map(|rate| format_duration(targets_per_epoch as f64 / rate));
-            let total_eta = speed.map(|rate| format_duration(targets_per_epoch as f64 * settings.epochs as f64 / rate));
-            vec![
-                Line::from(format!("Epochs                 {}", settings.epochs)),
-                Line::from(format!("Steps per epoch        ~{}", fmt(updates_per_epoch))),
-                Line::from(format!("Total optimizer steps  ~{}", fmt(updates))),
-                Line::from(format!("Train targets / epoch  ~{}", fmt(targets_per_epoch))),
-                Line::from(format!("Time per full epoch    {}", per_epoch.unwrap_or_else(|| "needs matching run".into()))),
-                Line::from(format!("All epochs estimate    {}", total_eta.unwrap_or_else(|| "needs matching run".into()))),
-                Line::from(if speed.is_some() { "Speed source: matching dataset + model + batch + kernel" } else { "ETA unavailable: run this exact configuration once to calibrate." }),
-            ]
-        }
-        Err(_) => vec![Line::from("Training estimate unavailable")],
-    };
-    frame.render_widget(
-        Paragraph::new(estimate).block(Block::default().title(" TRAINING ESTIMATE ").borders(Borders::ALL)).wrap(Wrap { trim: true }),
-        columns[2],
-    );
-
-    let config_area = body[1];
-    let config_rows = setting_rows(settings);
-    let items: Vec<ListItem> = config_rows.iter().enumerate().map(|(i, (name, value))| {
-        let style = if i == selected {
-            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        };
-        ListItem::new(Line::from(vec![
-            Span::styled(format!(" {:<25} ", name), style),
-            Span::styled(value.as_str(), style),
-        ])).style(style)
-    }).collect();
-    let mut list_state = ListState::default();
-    list_state.select(Some(selected));
-    frame.render_stateful_widget(
-        List::new(items).block(Block::default().title(" TRAINING CONFIGURATION ").borders(Borders::ALL))
-            .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black))
-            .highlight_symbol("› "),
-        config_area, &mut list_state,
-    );
-
-    let footer = Paragraph::new(vec![
-        Line::from(Span::styled(message, Style::default().fg(Color::Green))),
-        Line::from(Span::styled("↑/↓ Navigate  Enter Edit  Space Toggle  ←/→ Kernel  S Start  C Checkpoints  I Inference  Q Quit",
-            Style::default().fg(Color::DarkGray))),
-    ]).block(Block::default().borders(Borders::TOP));
-    frame.render_widget(footer, outer[3]);
-}
-#[derive(Default)]
-struct LiveMetrics {
-    step: usize, epoch: u64, train_loss: Option<f64>, validation_loss: Option<f64>,
-    targets_per_second: Option<f64>, elapsed_seconds: f64,
-    cuda_used_mib: Option<u64>, cuda_free_mib: Option<u64>,
-}
-fn newest_run_dir(root: &Path, started: std::time::SystemTime) -> Option<std::path::PathBuf> {
-    let parent = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let base = root.file_name()?.to_string_lossy();
-    let mut candidates = Vec::new();
-    for entry in fs::read_dir(parent).ok()?.flatten() {
-        if !entry.file_type().ok()?.is_dir() { continue; }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name != base && !name.strip_prefix(base.as_ref()).is_some_and(|suffix| suffix.starts_with('_')) { continue; }
-        let p = entry.path();
-        if !p.join("run.json").is_file() { continue; }
-        let modified = entry.metadata().ok()?.modified().ok()?;
-        if modified >= started { candidates.push((modified, p)); }
-    }
-    candidates.sort_by_key(|(time, _)| *time);
-    candidates.pop().map(|(_, path)| path)
-}
-fn live_metrics(path: &Path) -> (LiveMetrics, Vec<f64>) {
-    let mut current = LiveMetrics::default();
-    let mut losses = Vec::new();
-    let Ok(raw) = fs::read_to_string(path.join("metrics.jsonl")) else { return (current, losses); };
-    for line in raw.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue; };
-        current.step = v.get("step").and_then(|x| x.as_u64()).unwrap_or(current.step as u64) as usize;
-        current.epoch = v.get("epoch").and_then(|x| x.as_u64()).unwrap_or(current.epoch);
-        current.train_loss = v.get("train_loss").and_then(|x| x.as_f64()).or(current.train_loss);
-        current.validation_loss = v.get("validation_loss").and_then(|x| x.as_f64()).or(current.validation_loss);
-        current.targets_per_second = v.get("targets_per_second").and_then(|x| x.as_f64()).or(current.targets_per_second);
-        current.elapsed_seconds = v.get("elapsed_seconds").and_then(|x| x.as_f64()).unwrap_or(current.elapsed_seconds);
-        current.cuda_used_mib = v.get("cuda_device_memory_used_mib").and_then(|x| x.as_u64()).or(current.cuda_used_mib);
-        current.cuda_free_mib = v.get("cuda_device_memory_free_mib").and_then(|x| x.as_u64()).or(current.cuda_free_mib);
-        if let Some(loss) = current.train_loss.filter(|x| x.is_finite()) { losses.push(loss); }
-    }
-    (current, losses)
-}
-fn system_memory() -> (Option<u64>, Option<u64>) {
-    let Ok(raw) = fs::read_to_string("/proc/meminfo") else { return (None, None); };
-    let mut total = None; let mut available = None;
-    for line in raw.lines() {
-        let mut parts = line.split_whitespace();
-        match parts.next() {
-            Some("MemTotal:") => total = parts.next().and_then(|x| x.parse::<u64>().ok()),
-            Some("MemAvailable:") => available = parts.next().and_then(|x| x.parse::<u64>().ok()),
-            _ => {}
-        }
-    }
-    (total, available)
-}
-fn process_rss(pid: u32) -> Option<u64> {
-    let raw = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    raw.lines().find(|line| line.starts_with("VmRSS:"))?
-        .split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb / 1024)
-}
-fn sparkline(values: &[f64], width: usize) -> String {
-    const LEVELS: &[char] = &['▁','▂','▃','▄','▅','▆','▇','█'];
-    let tail = if values.len() > width { &values[values.len()-width..] } else { values };
-    if tail.is_empty() { return "waiting for loss samples…".into(); }
-    let min = tail.iter().copied().fold(f64::INFINITY, f64::min);
-    let max = tail.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let span = (max-min).max(1e-9);
-    tail.iter().map(|v| LEVELS[(((*v-min)/span*7.0).round() as usize).min(7)]).collect()
-}
-fn render_training_monitor(frame: &mut Frame, pid: u32, run_dir: Option<&Path>, started: Instant, total_steps: usize, done: bool, error: Option<&str>) {
-    let area = frame.area();
-    let chunks = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(6), Constraint::Length(5), Constraint::Min(5), Constraint::Length(2)]).split(area);
-    let (metrics, losses) = run_dir.map(live_metrics).unwrap_or_default();
-    let avg = if losses.is_empty() { None } else {
-        let tail = &losses[losses.len().saturating_sub(100)..];
-        Some(tail.iter().sum::<f64>() / tail.len() as f64)
-    };
-    let (ram_total, ram_available) = system_memory();
-    let rss = process_rss(pid);
-    let pct = (metrics.step as f64 / total_steps.max(1) as f64).clamp(0.0, 1.0);
-    frame.render_widget(Paragraph::new(Line::from(vec![
-        Span::styled(" OCTOX ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
-        Span::raw("TRAINING MONITOR"),
-        Span::raw("   "),
-        Span::styled(if done { "FINISHED" } else { "RUNNING" }, Style::default().fg(if done { Color::Green } else { Color::Yellow }).add_modifier(Modifier::BOLD)),
-    ])).block(Block::default().borders(Borders::BOTTOM)), chunks[0]);
-    let ram = match (ram_total, ram_available) { (Some(t),Some(a)) => format!("RAM {:.2}/{:.2} GiB used · {:.2} GiB available", (t-a) as f64/1048576.0, t as f64/1048576.0, a as f64/1048576.0), _ => "RAM unavailable".into() };
-    let gpu = match (metrics.cuda_used_mib,metrics.cuda_free_mib) { (Some(u),Some(f)) => format!("VRAM {} MiB used · {} MiB free (last trainer sample)",u,f), _ => "VRAM waiting for trainer memory sample".into() };
-    let mut top = vec![
-        Line::from(format!("Step {:>7}/{}   {:>5.1}%   Epoch {}   {:.1} tok/s   elapsed {:.0}s",metrics.step,total_steps,pct*100.0,metrics.epoch+1,metrics.targets_per_second.unwrap_or(0.0),started.elapsed().as_secs_f64())),
-        Line::from(format!("Raw loss: {:>9}     AVG100: {:>9}     Validation: {:>9}",metrics.train_loss.map(|x|format!("{x:.5}")).unwrap_or("—".into()),avg.map(|x|format!("{x:.5}")).unwrap_or("—".into()),metrics.validation_loss.map(|x|format!("{x:.5}")).unwrap_or("—".into()))),
-        Line::from(ram),
-        Line::from(format!("Training process RSS: {}",rss.map(|x|format!("{x} MiB")).unwrap_or("N/A".into()))),
-        Line::from(gpu),
-    ];
-    if let Some(e) = error { top.push(Line::styled(e,Style::default().fg(Color::Red))); }
-    frame.render_widget(Paragraph::new(top).block(Block::default().title(" LIVE STATUS ").borders(Borders::ALL)),chunks[1]);
-    let progress = format!("[{}{}] {:.1}%", "█".repeat((pct*40.0) as usize), "░".repeat(40-(pct*40.0) as usize),pct*100.0);
-    frame.render_widget(Paragraph::new(vec![Line::from(progress),Line::from(format!("Output: {}",run_dir.map(|p|p.display().to_string()).unwrap_or_else(||"initializing run directory…".into())))]).block(Block::default().title(" PROGRESS ").borders(Borders::ALL)),chunks[2]);
-    let graph = sparkline(&losses,area.width.saturating_sub(4) as usize);
-    frame.render_widget(Paragraph::new(vec![Line::from(graph),Line::from("Loss history · last 100 samples are averaged for AVG100; raw loss remains untouched."),Line::from("AVG100 is display-only and does not affect gradients, optimizer, or BEST selection.")]).block(Block::default().title(" LOSS GRAPH ").borders(Borders::ALL)),chunks[3]);
-    frame.render_widget(Paragraph::new(if done {"Training process exited. Press any key to return."} else {"Monitoring live metrics · press Q to detach (training continues)."}),chunks[4]);
-}
-fn training_monitor(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, child: &mut std::process::Child, root: &Path, start_wall: std::time::SystemTime, total_steps: usize) -> Result<(),String> {
-    let started=Instant::now();
-    loop {
-        let run_dir=newest_run_dir(root,start_wall);
-        let status=child.try_wait().map_err(|e|e.to_string())?;
-        let done=status.is_some();
-        terminal.draw(|frame|render_training_monitor(frame,child.id(),run_dir.as_deref(),started,total_steps,done,None)).map_err(|e|e.to_string())?;
-        if done {
-            if event::poll(Duration::from_millis(250)).map_err(|e|e.to_string())? {
-                let _=event::read().map_err(|e|e.to_string())?; break;
-            }
-        } else if event::poll(Duration::from_millis(250)).map_err(|e|e.to_string())? {
-            if let Event::Key(key)=event::read().map_err(|e|e.to_string())? {
-                if key.kind==KeyEventKind::Press && matches!(key.code,KeyCode::Char('q')|KeyCode::Char('Q')) { break; }
-            }
-        }
-    }
-    Ok(())
-}
-fn launch(settings: &Settings, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), String> {
-    let d = data_info(&settings.data)?;
-    if !(1..=64).contains(&settings.batch) { return Err("batch size must be 1..=64".into()); }
-    if !(1..=100).contains(&settings.epochs) { return Err("epochs must be 1..=100".into()); }
-    if !settings.lr.is_finite() || settings.lr <= 0.0 { return Err("learning rate must be positive".into()); }
-    if settings.kernel == "dense_fp16_cublas" && !cfg!(feature = "cublas-gemm") { return Err("binary lacks cublas-gemm feature".into()); }
-    let total_steps=d.windows.div_ceil(settings.batch as u64) as usize * settings.epochs;
-    let exe=env::current_exe().map_err(|e|e.to_string())?;
-    let mut args=vec!["--cli-internal".into(),"--data-dir".into(),settings.data.clone(),"--output-dir".into(),settings.output.clone(),"--epochs".into(),settings.epochs.to_string(),"--batch-size".into(),settings.batch.to_string(),"--lr".into(),settings.lr.to_string(),"--warmup-steps".into(),settings.warmup.to_string(),"--validation-interval".into(),settings.val_interval.to_string(),"--validation-batches".into(),settings.val_batches.to_string(),"--seed".into(),settings.seed.to_string()];
-    if settings.tied { args.push("--tie-weights".into()); }
-    if settings.checkpoint { args.extend(["--gradient-checkpointing".into(),"balanced".into()]); }
-    let start_wall=std::time::SystemTime::now();
-    let mut child=Command::new(exe).args(args).env("OCTOX_OCTONION_FORWARD_KERNEL",&settings.kernel)
-        .stdout(Stdio::null()).stderr(Stdio::inherit()).spawn().map_err(|e|format!("failed to launch trainer: {e}"))?;
-    training_monitor(terminal,&mut child,Path::new(&settings.output),start_wall,total_steps)?;
-    if child.try_wait().map_err(|e|e.to_string())?.is_none() {
-        return Err("Detached from training monitor; training continues in the background.".into());
-    }
-    let status=child.wait().map_err(|e|e.to_string())?;
-    if !status.success() { return Err(format!("trainer exited with {status}")); }
-    Ok(())
-}
 struct TuiGuard;
 impl TuiGuard {
     fn enter() -> Result<Self, String> {
