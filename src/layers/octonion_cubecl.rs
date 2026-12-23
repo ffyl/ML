@@ -1036,22 +1036,7 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
 
         let output_leading_dim = i32::try_from(output_cuda.meta.strides()[0])
             .map_err(|_| OctonionKernelError::DimensionOverflow)?;
-        let output_cublas_dtype = if output_dtype == DType::F32 {
-            cudarc::cublas::sys::cudaDataType::CUDA_R_32F
-        } else if compute_dtype == DType::BF16 {
-            cudarc::cublas::sys::cudaDataType::CUDA_R_16BF
-        } else {
-            cudarc::cublas::sys::cudaDataType::CUDA_R_16F
-        };
-        let output_leading_dim = i32::try_from(output_cuda.meta.strides()[0])
-            .map_err(|_| OctonionKernelError::DimensionOverflow)?;
-        let output_cublas_dtype = if output_dtype == DType::F32 {
-            cudarc::cublas::sys::cudaDataType::CUDA_R_32F
-        } else if compute_dtype == DType::BF16 {
-            cudarc::cublas::sys::cudaDataType::CUDA_R_16BF
-        } else {
-            cudarc::cublas::sys::cudaDataType::CUDA_R_16F
-        };
+        let output_cublas_dtype = cudarc::cublas::sys::cudaDataType::CUDA_R_32F;
         let cublas_dtype = if compute_dtype == DType::BF16 {
             cudarc::cublas::sys::cudaDataType::CUDA_R_16BF
         } else {
@@ -1369,6 +1354,15 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
                 .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
         }
 
+        let output_leading_dim = i32::try_from(output_cuda.meta.strides()[0])
+            .map_err(|_| OctonionKernelError::DimensionOverflow)?;
+        let output_cublas_dtype = if output_dtype == DType::F32 {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_32F
+        } else if compute_dtype == DType::BF16 {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_16BF
+        } else {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_16F
+        };
         let cublas_dtype = if compute_dtype == DType::BF16 {
             cudarc::cublas::sys::cudaDataType::CUDA_R_16BF
         } else {
