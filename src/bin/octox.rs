@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 #[path = "octox_train.rs"]
 mod trainer;
 
@@ -409,8 +410,7 @@ fn checkpoint_manager(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, out
                 let checkpoint_name = item.name.clone();
                 let size = human_bytes(item.size_bytes);
                 let path = output_dir.join(&checkpoint_name);
-                let mut confirmed = false;
-                loop {
+                let confirmed = loop {
                     terminal.draw(|frame| {
                         let area = centered_rect(76, 8, frame.area());
                         frame.render_widget(Clear, area);
@@ -423,10 +423,9 @@ fn checkpoint_manager(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, out
                     }).map_err(|e| e.to_string())?;
                     if let Event::Key(confirm) = event::read().map_err(|e| e.to_string())? {
                         if confirm.kind != KeyEventKind::Press { continue; }
-                        confirmed = matches!(confirm.code, KeyCode::Char('y') | KeyCode::Char('Y'));
-                        break;
+                        break matches!(confirm.code, KeyCode::Char('y') | KeyCode::Char('Y'));
                     }
-                }
+                };
                 if confirmed {
                     let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
                     if !metadata.is_dir() || metadata.file_type().is_symlink() {
