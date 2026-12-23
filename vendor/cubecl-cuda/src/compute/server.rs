@@ -636,7 +636,7 @@ impl CudaServer {
             [u64; 3],
         ) -> Result<(), String>,
     {
-        let bindings: Vec<_> = handles.iter().map(Handle::binding).collect();
+        let bindings: Vec<_> = handles.into_iter().map(Handle::binding).collect();
         self.streams.ensure_written(bindings[..2].iter())
             .map_err(|error| error.to_string())?;
 
@@ -663,7 +663,7 @@ impl CudaServer {
         } else {
             let handle = cudarc::cublas::result::create_handle()
                 .map_err(|error| error.to_string())?;
-            if let Err(error) = unsafe { cudarc::cublas::result::set_stream(handle, stream) } {
+            if let Err(error) = unsafe { cudarc::cublas::result::set_stream(handle, stream.cast()) } {
                 let _ = unsafe { cudarc::cublas::result::destroy_handle(handle) };
                 return Err(error.to_string());
             }
