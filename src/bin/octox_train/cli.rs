@@ -52,7 +52,7 @@ fn parse_options() -> AppResult<Options> {
             continue;
         }
         if argument == "--gradient-checkpointing" {
-            let strategy = args.next().ok_or_else(|| format!("missing value for --gradient-checkpointing\\n{}", usage()))?;
+            let strategy = args.next().ok_or_else(|| format!("missing value for --gradient-checkpointing\n{}", usage()))?;
             if strategy != "balanced" {
                 return Err("--gradient-checkpointing currently supports only: balanced".into());
             }
