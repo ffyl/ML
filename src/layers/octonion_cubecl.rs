@@ -181,8 +181,9 @@ fn octonion_forward_cuda_dense_fp16_cublas_cached(
 
     let dense = octonion_dense_expand_cuda(weights)
         .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
+    let device = input.device();
     let input_f16 = input.cast(DType::F16);
-    let output = Tensor::<2>::empty([batch, out_features], &input.device());
+    let output = Tensor::<2>::empty([batch, out_features], &device);
 
     let input_cuda = materialize_cuda_2d(input_f16.clone())?;
     let dense_cuda = materialize_cuda_2d(dense.clone())?;
