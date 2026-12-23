@@ -44,7 +44,7 @@ From the repository root:
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -r scripts/requirements-dataset.txt
+python -m pip install --upgrade -r scripts/requirements-dataset.txt
 
 # Build the Rust tokenizer and OctoX binary artifacts writer.
 CUDARC_CUDA_VERSION=13040 cargo build --release --locked --bin octox_data
