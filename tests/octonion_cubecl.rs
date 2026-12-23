@@ -2,11 +2,14 @@ use burn::prelude::*;
 use octox::layers::octonion_cubecl::resolve_kernel_str;
 use octox::layers::octonion_cubecl::{
     octonion_backward_dw_cuda, octonion_backward_dw_cuda_tiled, octonion_backward_dx_cuda,
-    octonion_forward_cuda, octonion_forward_cuda_dense_fp16, octonion_forward_cuda_tensor_core,
+    octonion_backward_dx_dense_fp16_cuda, octonion_backward_dw_dense_bf16_cuda,
+    octonion_forward_cuda, octonion_forward_cuda_dense_bf16_cublas,
+    octonion_forward_cuda_dense_fp16, octonion_forward_cuda_tensor_core,
     octonion_forward_cuda_tiled,
 };
 use octox::layers::octonion_dense::{
-    octonion_dense_contract_dw_f16_cuda, octonion_dense_expand_cuda,
+    octonion_dense_contract_dw_bf16_cuda, octonion_dense_contract_dw_f16_cuda,
+    octonion_dense_expand_bf16_cuda, octonion_dense_expand_cuda,
 };
 use octox::layers::octonion_linear::OctonionLinear;
 use octox::octonion::octonion_structure;
@@ -836,3 +839,123 @@ fn default_octonion_kernel_uses_cublas_gemm() {
         "dense_fp16_cublas"
     );
 }
+
+
+#[cfg(feature = "cublas-gemm")]
+#[test]
+fn bf16_dense_cublas_forward_and_backward_match_fp32_reference() {
+    init_baseline_env();
+    let device = Device::cuda(0);
+    let batch = 4usize;
+    let in_groups = 2usize;
+    let out_groups = 3usize;
+    let in_features = in_groups * 8;
+    let out_features = out_groups * 8;
+    let input_values: Vec<f32> = (0..batch * in_features)
+        .map(|i| (i as f32 - 19.0) / 37.0)
+        .collect();
+    let weight_values: Vec<f32> = (0..8 * out_groups * in_groups)
+        .map(|i| (i as f32 - 13.0) / 53.0)
+        .collect();
+    let grad_values: Vec<f32> = (0..batch * out_features)
+        .map(|i| (i as f32 - 23.0) / 41.0)
+        .collect();
+
+    let input = Tensor::<2>::from_data(
+        TensorData::new(input_values.clone(), [batch, in_features]),
+        &device,
+    );
+    let weights = Tensor::<3>::from_data(
+        TensorData::new(weight_values.clone(), [8, out_groups, in_groups]),
+        &device,
+    );
+    let grad = Tensor::<2>::from_data(
+        TensorData::new(grad_values.clone(), [batch, out_features]),
+        &device,
+    );
+
+    let output = octonion_forward_cuda_dense_bf16_cublas(input.clone(), weights.clone())
+        .expect("BF16 cuBLAS forward")
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read BF16 forward");
+    let reference = OctonionLinear::new(
+        in_features,
+        out_features,
+        weight_values.iter().map(|v| f64::from(*v)).collect(),
+    )
+    .forward_reference(
+        &input_values.iter().map(|v| f64::from(*v)).collect::<Vec<_>>(),
+        batch,
+    );
+    for (index, (actual, expected)) in output.iter().zip(reference.iter()).enumerate() {
+        assert!(
+            (f64::from(*actual) - expected).abs() < 0.02,
+            "BF16 forward mismatch at {index}: {actual} vs {expected}"
+        );
+    }
+
+    let dense_bf16 = octonion_dense_expand_bf16_cuda(weights.clone())
+        .expect("BF16 dense expansion");
+    let dx = octonion_backward_dx_dense_fp16_cuda(grad.clone(), dense_bf16)
+        .expect("BF16 dX")
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read BF16 dX");
+    let reference_dx = octonion_backward_dx_cuda(
+        grad.clone(),
+        weights.clone(),
+    )
+    .expect("FP32 reference dX")
+    .into_data()
+    .try_to_vec::<f32>()
+    .expect("read reference dX");
+    for (index, (actual, expected)) in dx.iter().zip(reference_dx.iter()).enumerate() {
+        assert!(
+            (actual - expected).abs() < 0.02,
+            "BF16 dX mismatch at {index}: {actual} vs {expected}"
+        );
+    }
+
+    let input_bf16 = input.cast(burn::tensor::DType::BF16);
+    let compact_dw = octonion_backward_dw_dense_bf16_cuda(
+        input_bf16,
+        grad.clone(),
+        out_groups,
+        in_groups,
+    )
+    .expect("BF16 dW")
+    .into_data()
+    .try_to_vec::<f32>()
+    .expect("read BF16 dW");
+    let reference_dw = octonion_backward_dw_cuda_tiled(input, grad)
+        .expect("FP32 reference dW")
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("read reference dW");
+    for (index, (actual, expected)) in compact_dw.iter().zip(reference_dw.iter()).enumerate() {
+        assert!(
+            (actual - expected).abs() < 0.03,
+            "BF16 dW mismatch at {index}: {actual} vs {expected}"
+        );
+    }
+
+    let dense_grad = Tensor::<2>::from_data(
+        TensorData::new(
+            (0..out_features * in_features)
+                .map(|i| (i as f32 - 29.0) / 61.0)
+                .collect::<Vec<_>>(),
+            [out_features, in_features],
+        ),
+        &device,
+    )
+    .cast(burn::tensor::DType::BF16);
+    let compact_from_contract = octonion_dense_contract_dw_bf16_cuda(
+        dense_grad,
+        out_groups,
+        in_groups,
+    )
+    .expect("BF16 dense gradient contraction");
+    assert_eq!(compact_from_contract.dims(), [8, out_groups, in_groups]);
+}
+
