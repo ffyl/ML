@@ -432,7 +432,10 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
             return Err(format!("training batch at step {step} contains no targets").into());
         }
         let forward_started = Instant::now();
-        let (logits, router_auxiliary_loss) = model.forward_with_aux_loss(tokens.clone())?;
+        let (logits, router_auxiliary_loss, active_experts_by_layer) =
+            model.forward_with_aux_loss_and_routing(tokens.clone())?;
+        let allowed_missing_parameter_ids =
+            model.inactive_moe_parameter_ids(&active_experts_by_layer)?;
         let forward_seconds = forward_started.elapsed().as_secs_f64();
         let loss_started = Instant::now();
         let loss = model.next_token_loss(logits, tokens)?
@@ -451,7 +454,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
                 &model,
                 &mut gradients,
                 options.grad_clip,
-                options.moe_enabled,
+                &allowed_missing_parameter_ids,
             )?;
         let grad_norm_seconds = grad_norm_started.elapsed().as_secs_f64();
         // gradient_norm() has already synchronized the device to obtain its
