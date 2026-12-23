@@ -1,16 +1,23 @@
-fn gradient_norm<M: Module>(model: &M, gradients: &Gradients) -> AppResult<f32> {
+fn gradient_norm<M: Module>(
+    model: &M,
+    gradients: &Gradients,
+    allow_missing_sparse_gradients: bool,
+) -> AppResult<f32> {
     let mut visitor = GradientNormVisitor {
         gradients,
         squared_norm: None,
         missing: 0,
     };
     model.visit(&mut visitor);
-    if visitor.missing != 0 {
+    if visitor.missing != 0 && !allow_missing_sparse_gradients {
         return Err(format!(
             "{} trainable parameters did not receive gradients",
             visitor.missing
         )
         .into());
+    }
+    if visitor.squared_norm.is_none() {
+        return Err("no trainable parameters received gradients".into());
     }
     let squared_norm = visitor
         .squared_norm
