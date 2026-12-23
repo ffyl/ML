@@ -315,9 +315,15 @@ fn checkpoint_entries(output_dir: &Path) -> io::Result<Vec<CheckpointEntry>> {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue; };
         let Some(step) = checkpoint_step(name) else { continue; };
-        entries.push(CheckpointEntry { name: name.to_owned(), step, size_bytes: directory_size(&entry.path())?, is_best: best == Some(step) });
+        entries.push(CheckpointEntry { name: name.to_owned(), step, size_bytes: directory_size(&entry.path())?, is_best: false });
     }
     entries.sort_by(|a, b| a.step.cmp(&b.step).then_with(|| a.name.cmp(&b.name)));
+    if let Some(best_step) = best {
+        let canonical = format!("checkpoint-{best_step:06}");
+        let best_index = entries.iter().position(|entry| entry.step == best_step && entry.name == canonical)
+            .or_else(|| entries.iter().position(|entry| entry.step == best_step));
+        if let Some(index) = best_index { entries[index].is_best = true; }
+    }
     Ok(entries)
 }
 
@@ -874,7 +880,12 @@ fn read_active_training() -> Option<ActiveTraining> {
     let raw = fs::read_to_string(active_training_path()).ok()?;
     serde_json::from_str(&raw).ok()
 }
-fn process_is_running(pid: u32) -> bool { Path::new("/proc").join(pid.to_string()).exists() }
+fn process_is_running(pid: u32) -> bool {
+    let stat_path = Path::new("/proc").join(pid.to_string()).join("stat");
+    let Ok(stat) = fs::read_to_string(stat_path) else { return false; };
+    stat.rsplit_once(')').and_then(|(_, tail)| tail.split_whitespace().next())
+        .is_some_and(|state| state != "Z" && state != "X")
+}
 
 fn attach_active_training(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<bool, String> {
     let Some(session) = read_active_training() else { return Ok(false); };
@@ -1002,6 +1013,26 @@ fn tui() -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(test)]
+mod checkpoint_name_tests {
+    use super::checkpoint_step;
+
+    #[test]
+    fn accepts_checkpoint_names_with_numeric_suffixes() {
+        assert_eq!(checkpoint_step("checkpoint-001000"), Some(1000));
+        assert_eq!(checkpoint_step("checkpoint-001000_000"), Some(1000));
+        assert_eq!(checkpoint_step("checkpoint-001000_12"), Some(1000));
+    }
+
+    #[test]
+    fn rejects_unrelated_or_malformed_checkpoint_names() {
+        assert_eq!(checkpoint_step("checkpoint-"), None);
+        assert_eq!(checkpoint_step("checkpoint-final"), None);
+        assert_eq!(checkpoint_step("checkpoint-1000x"), None);
+        assert_eq!(checkpoint_step("other-001000"), None);
+    }
+}
+
 fn main() {
     let mut args = env::args().skip(1);
     let first = args.next();
