@@ -713,10 +713,49 @@ fn render_checkpoint_manager(
 
 fn checkpoint_manager(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    output_dir: &Path,
+    output_root: &Path,
+    tokenizer_sha256: &str,
 ) -> Result<Option<PathBuf>, String> {
+    // Match the Playground: choose a training run first, then a checkpoint
+    // inside that run. This also makes resumed runs discoverable.
+    let runs = inference_runs(output_root, tokenizer_sha256)?;
+    if runs.is_empty() {
+        return Err(format!(
+            "no resumable runs with a matching tokenizer found near {}",
+            output_root.display()
+        ));
+    }
+    let run_rows = runs
+        .iter()
+        .map(|run| {
+            let best = run
+                .checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.is_best)
+                .map(|checkpoint| format!("BEST step {}", checkpoint.step))
+                .unwrap_or_else(|| "BEST unavailable".into());
+            format!(
+                "{}    {} checkpoints    {}    {}",
+                run.label,
+                run.checkpoints.len(),
+                best,
+                run.path.display()
+            )
+        })
+        .collect::<Vec<_>>();
+    let Some(run_index) = choose_inference_item(
+        terminal,
+        "CHECKPOINT MANAGER · SELECT TRAINING RUN",
+        &run_rows,
+    )? else {
+        return Ok(None);
+    };
+    let output_dir = runs[run_index].path.as_path();
     let mut selected = 0usize;
-    let mut message = "Best checkpoint is protected from manual deletion.".to_string();
+    let mut message = format!(
+        "Run: {}. Best checkpoint is protected from manual deletion.",
+        runs[run_index].label
+    );
     let mut entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
     loop {
         terminal
@@ -2176,7 +2215,20 @@ fn tui() -> Result<(), String> {
                 }
             }
             KeyCode::Char('c') | KeyCode::Char('C') => {
-                match checkpoint_manager(&mut terminal, Path::new(&settings.output))? {
+                let manifest_path = Path::new(&settings.data).join("manifest.json");
+                let manifest_raw = fs::read_to_string(&manifest_path)
+                    .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+                let manifest: serde_json::Value =
+                    serde_json::from_str(&manifest_raw).map_err(|e| e.to_string())?;
+                let tokenizer_sha256 = manifest
+                    .get("tokenizer_sha256")
+                    .and_then(|value| value.as_str())
+                    .ok_or("dataset manifest has no tokenizer SHA-256")?;
+                match checkpoint_manager(
+                    &mut terminal,
+                    Path::new(&settings.output),
+                    tokenizer_sha256,
+                )? {
                     Some(checkpoint_path) => {
                         save(&settings);
                         match launch(&settings, &mut terminal, Some(&checkpoint_path)) {
