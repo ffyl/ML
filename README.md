@@ -1,285 +1,288 @@
-# OctoX — v1.0 Release Candidate
+# OctoX
 
-OctoX is an experimental decoder-only language model that replaces selected dense
-Transformer projections with structured Octonion linear layers. The project investigates
-parameter reduction under this structural constraint; it does not claim better speed or
-language quality than a dense Transformer.
+**OctoX** is an experimental decoder-only language model implemented in Rust with Burn and CubeCL. Its defining experiment is an Octonion linear layer: selected dense projections are represented by structured eight-component weights. The project studies the trade-off between parameterization, GPU execution, memory use, and language-model quality.
 
-**Release status: Release Candidate.** The Stage 8B checkpoint loads and generates text in
-the current CUDA environment. changing that for a final `1.0.0` release requires an
-explicit package/lockfile version update, which was intentionally not made in Stage 9.
+OctoX is not yet a production coding assistant. The current model performs causal next-token generation; it has not completed instruction tuning or a comprehensive coding/reasoning evaluation.
 
-## Architecture and mathematics
+## Project status
 
-The model uses learned token and position embeddings, pre-RMSNorm Transformer blocks,
-causal scaled dot-product attention, GELU feed-forward layers, residual connections, a
-final RMSNorm, and an independent bias-free dense language-model head. In the released
-Stage 8B configuration the model has one layer, `d_model=128`, four attention heads,
-`d_ff=512`, and an 8,192-token vocabulary. QKV, attention output, and FFN projections use
-Octonion layers. See [ARCHITECTURE.md](./ARCHITECTURE.md) for layouts and equations.
+- Unified **Ratatui Model Studio** in the `octox` binary.
+- CUDA training with custom Octonion forward and backward operations.
+- Optional cuBLAS GEMM fast paths with CubeCL fallback for unsupported layouts.
+- Deterministic training, validation, checkpoint save/resume, best-checkpoint tracking, and retention.
+- Live training monitor, checkpoint manager, and inference playground.
+- Hugging Face mixed-corpus preparation and checksummed tokenizer/dataset artifacts.
+- Inference-only package export and verification.
 
-An Octonion layer stores one 8-component weight for each pair of input/output groups.
-For a compact mathematical label, the equivalent matrix is written as
-$W = [w_{ij}]$. Here $W$ denotes the dense-equivalent operator; the trainable
-Octonion weights are stored as the structured tensor `[8, out_groups, in_groups]`.
+The repository is actively experimental. Training and inference are usable, but output quality is still limited and repetitive. No speed or quality advantage over an equivalent dense Transformer has been established.
 
-For standard dense multiplication:
+## Architecture
+
+The current trainer configuration is:
+
+| Component | Configuration |
+|---|---:|
+| Architecture | Decoder-only Transformer |
+| Layers | 4 |
+| Model width | 2,048 |
+| Feed-forward width | 8,192 |
+| Attention heads | 32 |
+| Context / sequence length | 128 |
+| Vocabulary | 8,192 |
+| Embeddings | Tied by default |
+| Trainable parameters | 42,223,616 with tied embeddings |
+
+The model uses learned token and position embeddings, pre-RMSNorm blocks, causal scaled dot-product attention, GELU feed-forward layers, residual connections, a final RMSNorm, and a language-model head. QKV, attention-output, and FFN projections use Octonion linear layers. The output head remains dense.
+
+An Octonion layer stores its trainable weights as:
 
 ```text
-y = W x
+w ∈ R[8, out_groups, in_groups]
 ```
 
-For the structured layer:
+For input features divisible by eight, the structured layer uses one eight-component weight per input/output group pair:
 
 ```text
-y[n,j,c] = Σ(i,a,b) C[a,b,c] w[a,j,i] x[n,i,b]
+Octonion parameters = 8 × (D_in / 8) × (D_out / 8)
+                   = D_in × D_out / 8
 ```
 
-The weights have shape `[8, out_groups, in_groups]`; the equivalent dense parameter
-counts are `D_in × D_out` versus `D_in × D_out / 8`. This is a parameter constraint, not
-a guarantee of an 8× speedup or improved quality. The implementation preserves the
-project's Cayley–Dickson convention and computes directly without materializing dense
-weights in the CUDA layer.
+The equivalent dense operator may be denoted by `W = [w_ij]`; this is not the physical trainable tensor. The parameter reduction is structural and does not imply an 8× speedup. See [ARCHITECTURE.md](ARCHITECTURE.md) and [MATHEMATICAL_DERIVATION.md](MATHEMATICAL_DERIVATION.md).
 
-## Requirements and verified environment
+## Requirements
 
-- CachyOS / Arch Linux, Rust `1.100.1`, Cargo `1.100.1`.
-- CUDA Toolkit `13.5.79`, NVIDIA driver `620.85.02`, GeForce RTX 4060.
-- Burn `0.22.1`, CubeCL and CubeCL-CUDA `0.11.4`, cudarc `0.19.10`.
-- The existing local `cubecl-llvm` Cargo patch is required.
+- Linux.
+- Rust toolchain with Edition 2024 support.
+- NVIDIA GPU, CUDA Toolkit, and a compatible NVIDIA driver.
+- Python 3 for building the optional Hugging Face corpus.
+- Enough GPU memory for the selected model, batch size, sequence length, optimizer, and activations. Actual requirements depend on the configuration and kernel.
 
-The installed CUDA Toolkit is 13.5. cudarc `0.19.10` does not natively recognize that
-toolkit in this build configuration; use the existing compatibility override
-`CUDARC_CUDA_VERSION=13040`. This selects the CUDA 13.4 bindings and is a build workaround,
-not a claim of native cudarc CUDA 13.5 support.
+The project pins Burn 0.22.1, CubeCL 0.11.4, cudarc 0.19.10, and related dependencies in `Cargo.lock`. Local CubeCL patches under `vendor/` are intentional and required by this repository.
 
-Build the data tools, current model CLIs, and the original wiki-named compatibility aliases
-without changing the lockfile:
+### CUDA 13.5 compatibility note
+
+The verified development environment uses CUDA Toolkit 13.5.79. With cudarc 0.19.10, build commands in that environment use `CUDARC_CUDA_VERSION=13040` to select CUDA 13.4 bindings. This is a build compatibility override, not a claim that cudarc 0.19.10 natively supports CUDA 13.5.
+
+## Build and launch
+
+Build the main application:
+
+```bash
+CUDARC_CUDA_VERSION=13040 cargo build --release --locked --bin octox
+```
+
+Launch Model Studio:
+
+```bash
+target/release/octox
+```
+
+The main menu is a Ratatui terminal interface. It stores its UI settings in `target/octox_tui.json`.
+
+### Model Studio controls
+
+| Key | Action |
+|---|---|
+| ↑ / ↓ | Select a setting |
+| Enter | Edit the selected value |
+| Space | Toggle the selected option |
+| S | Start training |
+| A | Attach to an active background training monitor |
+| C | Open Checkpoint Manager |
+| I | Open Inference Playground |
+| Q | Quit Model Studio |
+
+The Training Settings screen displays dataset information, model parameter count and estimated weight size, plus an ETA when a matching previous run is available for calibration.
+
+The Checkpoint Manager shows checkpoint sizes, protects the best-validation checkpoint from manual deletion, and supports refresh and confirmed deletion. The Inference Playground lets you select a run and checkpoint and generate text with greedy decoding. It is raw causal generation, not an instruction-tuned chat interface.
+
+## Dataset
+
+The current Rust pretraining corpus builder is `scripts/prepare_dataset.py`. It streams selected Hugging Face datasets, filters and deduplicates records, writes a raw corpus and provenance metadata, then invokes `octox_data prepare-custom` to train a ByteLevel BPE tokenizer and create checksummed binary artifacts.
+
+The target mixture covers:
+
+- Rust source code and Rust tasks/explanations.
+- Other programming languages.
+- Linux, shell, and administration material.
+- English educational text and conversations.
+- Russian conversations and other languages.
+
+The verified 20,000-document pilot was built with the following command:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r scripts/requirements-dataset.txt
+
+CUDARC_CUDA_VERSION=13040 cargo build --release --locked --bin octox_data
+
+python scripts/prepare_dataset.py \
+  --max-docs 20000 \
+  --min-docs 10000 \
+  --output data/octox_rust_pilot_v2
+```
+
+The processed dataset is written to:
+
+```text
+data/octox_rust_pilot_v2/processed
+```
+
+Verified pilot contents:
+
+| Split | Documents | Tokens (including boundaries) |
+|---|---:|---:|
+| Train | 19,000 | 11,148,124 |
+| Validation | 1,000 | 573,445 |
+| Vocabulary | — | 8,192 |
+
+The training split contains 11,110,124 content tokens; validation contains 571,445 content tokens. The dataset uses sequence length 128. The pilot's observed category proportions are approximately 27.8% Rust code, 5.6% Rust instruction, 16.7% other code, 16.7% Linux, 16.7% English education, 7.8% English conversation, 6.7% Russian conversation, and 2.2% other languages.
+
+Verify an existing dataset without rebuilding it:
+
+```bash
+target/release/octox_data verify \
+  --input data/octox_rust_pilot_v2/processed
+```
+
+Select that exact `processed` directory in Model Studio's **Dataset directory** setting. Dataset preparation can download and stream substantial external corpora; verification does not download or rebuild anything.
+
+For source details, filtering, provenance, and license notes, see [scripts/DATASET_PREPARATION.md](scripts/DATASET_PREPARATION.md).
+
+## Training
+
+The recommended interactive workflow is Model Studio. Set the dataset and output directories, review the training configuration, then press `S`.
+
+The current TUI defaults include batch size 16, one epoch, learning rate 0.001, warmup 500 steps, validation interval 1,000 steps, 32 validation batches, tied embeddings, balanced activation checkpointing, and the `dense_fp16_cublas` forward kernel. These are starting settings, not universal recommendations. The selected dataset, model, batch, and kernel determine memory use and training duration.
+
+The training engine is also available as a command-line interface through `octox` or the standalone `octox_train` binary. Example:
+
+```bash
+CUDARC_CUDA_VERSION=13040 cargo build --release --locked --bin octox_train
+
+CUDARC_CUDA_VERSION=13040 target/release/octox_train \
+  --data-dir data/octox_rust_pilot_v2/processed \
+  --output-dir target/octox_rust_pilot_run \
+  --epochs 1 \
+  --batch-size 16 \
+  --lr 0.001 \
+  --warmup-steps 500 \
+  --validation-interval 1000 \
+  --validation-batches 32 \
+  --seed 12345 \
+  --tie-weights \
+  --gradient-checkpointing balanced
+```
+
+Use either `--updates N` for a fixed number of optimizer updates or `--epochs N` for complete passes through the training windows; do not combine them. Use a new output directory for a new run. Resume from a checkpoint with `--resume-from CHECKPOINT_DIR` and a new output directory.
+
+The TUI's live monitor reports step and epoch progress, throughput, loss, validation loss, RAM, process RSS, VRAM samples, and ETA. Press `Q` in the monitor to detach; the training process continues in the background and can be reattached with `A`.
+
+## Inference and model packages
+
+The Inference Playground loads a checkpoint and its matching dataset tokenizer, validates vocabulary and special-token IDs, and performs greedy decoding without initializing Autodiff or optimizer state.
+
+For a portable inference-only package, build the package and generation utilities:
 
 ```bash
 CUDARC_CUDA_VERSION=13040 cargo build --release --locked \
-  --bin octox_data \
-  --bin octox_wiki_pilot \
-  --bin octox_wiki_generate \
-  --bin octox_wiki_compare \
-  --bin octox_train \
-  --bin octox_compare \
-  --bin octox_package \
-  --bin octox_generate
+  --bin octox_package --bin octox_generate
 ```
 
-The wiki-named training, generation, and comparison binaries remain as compatibility
-aliases for existing scripts. New training workflows use `octox_train`; new inference
-packages use `octox_generate`.
+Export a package from a checkpoint:
 
-Formatting check:
+```bash
+target/release/octox_package export \
+  --checkpoint target/octox_rust_pilot_run/checkpoint-001000 \
+  --tokenizer data/octox_rust_pilot_v2/processed/tokenizer.json \
+  --output target/octox_release
+
+target/release/octox_package verify --package target/octox_release
+
+target/release/octox_generate \
+  --package target/octox_release \
+  --prompt "fn main() {" \
+  --max-new-tokens 48
+```
+
+Use the actual checkpoint directory created by your run. The package contains model weights, tokenizer, and a checksummed release manifest; it does not contain the training corpus or optimizer state.
+
+## Supporting tools
+
+The main interface is `octox`. Additional binaries provide focused workflows:
+
+| Binary | Purpose |
+|---|---|
+| `octox_data` | Prepare and verify dataset artifacts |
+| `octox_train` | Standalone training engine / automation |
+| `octox_compare` | Compare generation from multiple checkpoints |
+| `octox_package` | Export and verify inference packages |
+| `octox_generate` | Generate text from a verified package |
+| `octox_parity` | CUDA versus CPU-reference parity check |
+
+Octonion benchmark binaries are also retained for kernel and scaling experiments:
+
+- `octonion_cublas_bench`
+- `octonion_forward_bench`
+- `octonion_scaling_bench`
+- `octonion_stability_bench`
+- `octonion_training_bench`
+
+Build every binary with `CUDARC_CUDA_VERSION=13040 cargo build --release --locked --bins`.
+
+## Tests and formatting
+
+Run formatting and the main application tests:
 
 ```bash
 cargo fmt --all -- --check
+CUDARC_CUDA_VERSION=13040 cargo test --locked --bin octox
 ```
 
-The project intentionally pins dependencies and keeps:
+CUDA-specific integration tests and benchmark binaries require a working CUDA environment. A successful build alone does not establish model quality or benchmark performance.
 
-```toml
-[patch.crates-io]
-cubecl-llvm = { path = "vendor/cubecl-llvm" }
+## Repository layout
+
+```text
+src/
+  bin/
+    octox.rs                 Ratatui Model Studio
+    octox_train.rs           Training engine and its modules
+    octox_data.rs            Dataset preparation and verification
+    octox_generate.rs        Package-based generation
+    octox_package.rs         Inference package export/verification
+    octox_compare.rs         Checkpoint generation comparison
+    octox_parity.rs          CUDA parity utility
+    octonion_*_bench.rs      Kernel and scaling benchmarks
+  cuda/                      cuBLAS integration
+  data/                      Dataset loading and preprocessing
+  layers/                    Octonion layer implementations
+  models/                    Transformer, generation, release package
+  octonion.rs                Cayley–Dickson reference algebra
+  training.rs                Training utilities
+tests/                       Algebra, CUDA, training, and data tests
+scripts/                     Mixed-corpus preparation and LR preflight
+reference/python/             Mathematical reference implementation
+vendor/                       Pinned local CubeCL patches
 ```
 
-Do not remove the patch or the CUDA override as a release cleanup.
+## Limitations
 
-## Dataset: Hugging Face English Wikipedia dump
+- Generation quality is currently limited and may be repetitive.
+- The current corpus is a pretraining corpus, not a supervised instruction-tuning dataset.
+- Reliable instruction following, reasoning, mathematics, and coding-task performance have not been established.
+- No equal-budget dense Transformer comparison demonstrates an Octonion speed or quality advantage.
+- Quantized inference, a production serving stack, and a dedicated SFT pipeline are not yet provided.
+- Dataset source licenses and provenance must be reviewed before redistributing derived datasets or model weights.
 
-The processed English Wikipedia corpus treats each physical LF-delimited record as a
-document. Preprocessing preserves case and wiki markup, replaces the recorded U+009D
-control character with a space, groups duplicates within a split, and trains BPE on train
-documents only. The split is 44,105 train documents and 900 validation documents, selected
-deterministically with seed `20260326`.
+## Technical notes
 
-The exact `tokenizers` crate version is `0.22.1`; vocabulary size is 8,192 with
-`PAD=0`, `UNK=1`, `BOS=2`, `EOS=3`. Token IDs are stored as checksummed little-endian u32
-records with document boundaries. Sequence length is 128 and stride is 127; windows do
-not cross documents. The manifest, tokenizer, and both split artifacts are checksum
-verified by the loader.
-
-Verify the existing processed dataset (verified in Stage 9):
-
-```bash
-target/release/octox_data verify --input data/processed/wiki_en
-```
-
-This found 44,105 train documents, 900 validation documents, 8,192 vocabulary entries,
-40,565,614 train tokens, and 872,315 validation tokens. Do not run `prepare` over the
-existing directory unless deliberately creating a separate dataset output.
-
-## Training and resume
-
-Training is an experimental CLI, not a release validation step. The completed main run
-used one layer, batch 8, FP32, sequence length 128, Burn AdamW, LR `0.003`, weight decay
-`0.1`, seed `2026121923`, and 5,000 updates. Its exact historical configuration and logs
-are preserved in `target/octox_stage8b_5000/`.
-
-The existing command shape for a **new, unique run** is:
-
-```bash
-CUDARC_CUDA_VERSION=13040 cargo run --release --locked --bin octox_train -- \
-  --data-dir data/processed/wiki_en \
-  --output-dir target/new_unique_run \
-  --updates 5000 \
-  --validation-interval 100 \
-  --seed 2026121923 \
-  --lr 0.003 \
-  --weight-decay 0.1
-```
-
-`--updates` runs a fixed number of optimizer steps. `--epochs N` instead runs N complete
-passes through the training windows. For the current processed dataset and batch size 8,
-one epoch is 42,683 updates; the previous 5,000-update Stage 8B run covered about 0.12
-epoch. Validation now uses a deterministic sample of 16 batches by default, rather than
-scanning all 7,305 validation windows at every check. Set `--validation-batches 0` to
-evaluate the full split at each validation point; this can take a long time for wider
-models.
-
-When stdout is an interactive terminal, `octox_train` shows a live progress bar with
-update and epoch position, train loss, throughput, elapsed time, and estimated time
-remaining. Detailed validation metrics are printed at each validation interval. CSV and
-JSONL metric logs are written for both terminal and redirected runs.
-
-The training runner defaults to the baseline Octonion forward kernel. Set
-`OCTOX_OCTONION_FORWARD_KERNEL=tiled` to use the verified tiled path. Set
-`OCTOX_OCTONION_FORWARD_KERNEL=dense_fp16` to try the experimental Burn dense GEMM
-forward with FP16 operands and FP32 output; it expands temporary dense weights while
-keeping FP32 compact master weights. When the input needs gradients, the dense FP16
-weights are retained for dX. Set `OCTOX_OCTONION_DW_KERNEL=dense_fp16` to compute dW
-with an FP16 dense GEMM and contract it back to compact FP32 Octonion gradients. This
-full dense path is experimental: a large-layer microbenchmark measured 21.6x over
-tiled forward+dX+dW, with relative L2 errors of 7.46e-3 for dX and 3.56e-3 for dW.
-The hand-written Tensor Core kernel remains
-benchmark-only because it was slower than both CUDA paths. Run
-`cargo run --release --locked --bin octonion_forward_bench` to compare them. The selected
-training path is recorded in `run.json`, and resume rejects a kernel mismatch.
-
-The structured weight-gradient kernel defaults to baseline. Set
-`OCTOX_OCTONION_DW_KERNEL=tiled` to use the lane-reduced tiled dW kernel. Its selection
-is recorded in `run.json` and must match when resuming.
-
-For GPU profiling of one OctonionLinear shape, build `octonion_forward_bench` and
-pass `--case BATCH IN_FEATURES OUT_FEATURES`; for example:
-
-```bash
-CUDARC_CUDA_VERSION=13040 cargo build --release --locked --bin octonion_forward_bench
-nsys profile --trace=cuda,osrt --force-overwrite --output target/octox_tc_large_nsys \
-  target/release/octonion_forward_bench --case 1024 2048 8192
-```
-
-The current Tensor Core profile diagnosis is recorded in `TENSOR_CORE_STAGE0.md`.
-To measure the cuBLAS reference after building, run:
-
-```bash
-CUDARC_CUDA_VERSION=13040 cargo run --release --locked --bin octonion_cublas_bench
-```
-
-The current cuBLAS ceiling measurements and precision comparison are in
-`OCTONION_GEMM_STAGE1.md`.
-
-Use `--batch-size N` to benchmark a larger physical batch (default 8, supported range
-1–64). This changes the tokens processed by each GPU update and is recorded in `run.json`;
-resume rejects a batch-size mismatch. Larger batches can use substantially more GPU memory.
-
-For a short stability sweep of the current wide pilot, run:
-
-```bash
-./scripts/scale_lr_sweep.sh
-```
-
-It runs 100 updates each at learning rates `0.0001`, `0.0003`, and `0.001`, with a shared
-seed and 16-batch sampled validation. This is an optimization preflight on the current
-Wikipedia data, not a coding-quality evaluation.
-
-Do not launch a long training run as part of release validation. For resume, provide the
-checkpoint directory, a new output directory, and the desired total update target; the
-sampler cursor and optimizer state are restored from checkpoint metadata:
-
-```bash
-CUDARC_CUDA_VERSION=13040 cargo run --release --locked --bin octox_train -- \
-  --data-dir data/processed/wiki_en \
-  --resume-from CHECKPOINT_DIR \
-  --output-dir target/new_resume_run \
-  --updates TOTAL_UPDATE_TARGET
-```
-
-Checkpoints from before the Stage 7 metadata format are inference-only. Exact continuation
-across different CUDA devices, drivers, or CubeCL versions is not guaranteed.
-
-## Inference
-
-Inference uses the Stage 8B step-5000 model with the matching processed tokenizer. The
-loader checks dataset/tokenizer identities and rejects non-finite model parameters;
-generation runs without Autodiff or optimizer initialization. Greedy decoding masks PAD,
-stops on EOS or `max_new_tokens`, and applies the ByteLevel decoder at runtime.
-
-Stage 9 smoke command:
-
-```bash
-CUDARC_CUDA_VERSION=13040 target/release/octox_wiki_generate \
-  --checkpoint target/octox_stage8b_5000/checkpoint-005000 \
-  --data-dir data/processed/wiki_en \
-  --output target/octox_stage9_inference_smoke.json \
-  --max-new-tokens 24 \
-  --prompt "The history of the Roman Empire"
-```
-
-It completed successfully. The generated sample was:
-
-> (Marchs) is a mountain in the city of the SS. The village is the village of the village
-
-It contained no PAD token or visible `Ġ`; it stopped at the 24-token limit rather than
-EOS. The CLI refuses to overwrite an existing output file, so choose a new `--output`
-path for another run.
-
-### Inference-only package
-
-Create a portable directory containing the model, tokenizer, and a checksummed release
-manifest. It excludes optimizer state, training logs, and the dataset:
-
-```bash
-CUDARC_CUDA_VERSION=13040 target/release/octox_package export \
-  --checkpoint target/octox_stage8b_5000/checkpoint-005000 \
-  --tokenizer data/processed/wiki_en/tokenizer.json \
-  --output target/octox_release_fp32
-target/release/octox_package verify --package target/octox_release_fp32
-CUDARC_CUDA_VERSION=13040 target/release/octox_generate \
-  --package target/octox_release_fp32 \
-  --prompt "The history of the Roman Empire" \
-  --max-new-tokens 24
-```
-
-`verify` checks the package format, file checksums, model configuration, and special-token
-IDs without requiring the training dataset. Generation loads the model on CUDA and checks
-that its parameters are finite. The current package stores the model in FP32; quantized
-formats are not implemented yet.
-
-## Results
-
-- **Stage 8B:** 5,000 successful updates; final validation loss `5.31388`, best observed
-  `5.30857` at step 4800. The step-4800 validation measurement exists, but no model
-  checkpoint was saved at that step; do not reconstruct or label another checkpoint as it.
-- **Stage 8C:** three controlled 1,000-update runs at LR `0.003`, `0.001`, and `0.0005`;
-  best final validation loss was `5.92282` at LR `0.003`. These shorter runs are not
-  directly comparable as a quality claim against the full 5,000-update run.
-- Generated text is currently repetitive and limited. These results do not demonstrate
-  reasoning or general language-model quality.
-
-Detailed runs, metrics, and reports are preserved under `target/`; release artifact hashes
-and known limitations are in [RELEASE_NOTES.md](./RELEASE_NOTES.md).
-
-## Known limitations
-
-- OctoX is experimental; generation quality is limited and repetitive.
-- Reasoning, programming, and mathematical proof capabilities have not been established.
-- Lean 4 integration is absent.
-- No specialized programming or mathematics training/evaluation was performed.
-- Local checkpoint save/resume exists, but a production persistence/serving system does not.
-- Historical Python Dense/Octonion comparisons exist in `results.jsonl`, but use a different
-  architecture and materialize dense Octonion weights. No paired Dense-vs-Octonion run has
-  established a quality or speed advantage for the current Rust model and CubeCL path.
-- The parameter reduction is structural; it does not prove faster execution or better results.
+- [Architecture](ARCHITECTURE.md)
+- [Mathematical derivation](MATHEMATICAL_DERIVATION.md)
+- [Dataset preparation](scripts/DATASET_PREPARATION.md)
+- [Production baseline](PRODUCTION_BASELINE.md)
+- [Production roadmap](PRODUCTION_ROADMAP.md)
+- [Changelog](CHANGELOG.md)
+- [Release notes](RELEASE_NOTES.md)
