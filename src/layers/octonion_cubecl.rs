@@ -675,8 +675,14 @@ pub(crate) fn octonion_forward_selected_with_cache(
 pub fn resolve_kernel_str(env_val: Result<String, std::env::VarError>) -> String {
     env_val
         .map(|s| s.to_ascii_lowercase())
-        // cuBLAS GEMM is the default forward path; other kernels remain opt-in.
-        .unwrap_or_else(|_| "dense_fp16_cublas".to_owned())
+        // Match the training executable: use same-stream cuBLAS when compiled in.
+        .unwrap_or_else(|_| {
+            if cfg!(feature = "cublas-gemm") {
+                "dense_fp16_cublas".to_owned()
+            } else {
+                "dense_fp16".to_owned()
+            }
+        })
 }
 
 /// Computes the input gradient for an OctonionLinear operation.

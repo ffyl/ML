@@ -647,3 +647,20 @@ mod stage7_tests {
         Ok(())
     }
 }
+
+
+#[cfg(test)]
+mod default_kernel_selection_tests {
+    use super::*;
+
+    #[test]
+    fn default_kernel_selection_matches_compiled_features() {
+        let expected = if cfg!(feature = "cublas-gemm") {
+            "dense_fp16_cublas"
+        } else {
+            "dense_fp16"
+        };
+        assert_eq!(default_octonion_forward_kernel(), expected);
+        assert_eq!(default_octonion_dw_kernel(), "dense_fp16");
+    }
+}

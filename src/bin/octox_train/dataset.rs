@@ -52,7 +52,16 @@ fn write_run_config(path: &Path, config: &RunConfig) -> AppResult<()> {
 }
 
 fn default_octonion_forward_kernel() -> String {
-    // dense_fp16 is the current throughput baseline; tiled remains opt-in for experiments.
+    // Prefer the same-stream cuBLAS GEMM path when it is compiled in.
+    if cfg!(feature = "cublas-gemm") {
+        "dense_fp16_cublas".to_owned()
+    } else {
+        "dense_fp16".to_owned()
+    }
+}
+
+fn default_octonion_dw_kernel() -> String {
+    // dW uses the dedicated dense FP16 contraction kernel, not cuBLAS forward GEMM.
     "dense_fp16".to_owned()
 }
 

@@ -72,7 +72,7 @@ struct RunConfig {
     architecture: String,
     #[serde(default = "default_octonion_forward_kernel")]
     octonion_forward_kernel: String,
-    #[serde(default = "default_octonion_forward_kernel")]
+    #[serde(default = "default_octonion_dw_kernel")]
     octonion_dw_kernel: String,
     #[serde(default)]
     adamw_beta_1: f32,
