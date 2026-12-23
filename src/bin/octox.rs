@@ -125,64 +125,151 @@ fn edit_selected(s:&mut Settings,selected:usize){
         10|11=>toggle(s,selected),_=>{}
     }
 }
-fn draw(s:&Settings,selected:usize,message:&str){
-    clear();
-    println!("\x1b[38;5;141m  ██████╗  ██████╗████████╗ ██████╗ ██╗  ██╗\x1b[0m");
-    println!("\x1b[38;5;141m  ██╔═══██╗██╔════╝╚══██╔══╝██╔═══██╗╚██╗██╔╝\x1b[0m");
-    println!("\x1b[38;5;141m  ██║   ██║██║        ██║   ██║   ██║ ╚███╔╝ \x1b[0m");
-    println!("\x1b[38;5;141m  ██║   ██║██║        ██║   ██║   ██║ ██╔██╗ \x1b[0m");
-    println!("\x1b[38;5;141m  ╚██████╔╝╚██████╗   ██║   ╚██████╔╝██╔╝ ██╗\x1b[0m");
-    println!("\x1b[38;5;141m   ╚═════╝  ╚═════╝   ╚═╝    ╚═════╝ ╚═╝  ╚═╝\x1b[0m");
-    println!("  \x1b[90mOCTOX MODEL STUDIO\x1b[0m                                      \x1b[90mv0.1 TUI\x1b[0m");
-    println!("  ┌─ PROJECT ──────────────────────────────────────────────────────────────┐");
-    println!("  │  Training workspace     \x1b[1mOctoX\x1b[0m                                        │");
-    println!("  │  Dataset                {:<48}│",truncate(&s.data,48));
-    println!("  │  Output                 {:<48}│",truncate(&s.output,48));
-    println!("  └────────────────────────────────────────────────────────────────────────┘");
-    println!("  ┌─ DATASET OVERVIEW ───────────────────┐ ┌─ TRAINING ESTIMATE ────────────┐");
-    match data_info(&s.data){
-        Ok(d)=>{
-            println!("  │ Train tokens  {:>16} │ │ Epochs             {:>12} │",fmt(d.tokens),s.epochs);
-            println!("  │ Validation    {:>16} │ │ Batch size         {:>12} │",fmt(d.validation),s.batch);
-            println!("  │ Documents     {:>16} │ │ Updates (approx.)  {:>12} │",fmt(d.docs),fmt(d.windows.div_ceil(s.batch as u64)*s.epochs as u64));
-            println!("  │ Vocabulary    {:>16} │ │ Tokens total       {:>12} │",fmt(d.vocab),fmt(d.tokens.saturating_mul(s.epochs as u64)));
-            println!("  │ Windows       {:>16} │ │ Seq. length        {:>12} │",fmt(d.windows),d.seq);
-            if let Some(rate)=last_speed(){println!("  │ \x1b[32mDataset ready\x1b[0m                   │ │ ETA               {:>10.1}m │",d.tokens as f64*s.epochs as f64/rate/60.0);}
-            else{println!("  │ \x1b[32mDataset ready\x1b[0m                   │ │ ETA          not calibrated │");}
-        },
-        Err(e)=>{
-            println!("  │ \x1b[31mDataset not ready\x1b[0m               │ │ Estimate unavailable          │");
-            println!("  │ {:<34} │ │ Check manifest.json           │",truncate(&e,34));
-            println!("  │                                      │ │                                │");
-            println!("  │                                      │ │                                │");
-            println!("  │                                      │ │                                │");
-            println!("  │                                      │ │                                │");
+fn terminal_size() -> (usize, usize) {
+    let output = Command::new("stty").arg("size").output().ok();
+    if let Some(output) = output {
+        if output.status.success() {
+            let value = String::from_utf8_lossy(&output.stdout);
+            let mut parts = value.split_whitespace();
+            if let (Some(rows), Some(cols)) = (parts.next(), parts.next()) {
+                if let (Ok(rows), Ok(cols)) = (rows.parse::<usize>(), cols.parse::<usize>()) {
+                    return (rows.max(12), cols.max(40));
+                }
+            }
         }
     }
-    println!("  └──────────────────────────────────────┘ └────────────────────────────────┘");
-    println!("  ┌─ TRAINING CONFIGURATION ────────────────────────────────────────────────┐");
-    let rows=[
-        ("Dataset directory",s.data.clone()),
-        ("Output directory",s.output.clone()),
-        ("Batch size",s.batch.to_string()),
-        ("Epochs",s.epochs.to_string()),
-        ("Learning rate",s.lr.to_string()),
-        ("Warmup steps",s.warmup.to_string()),
-        ("Validation interval",s.val_interval.to_string()),
-        ("Validation batches",format!("{}{}",s.val_batches,if s.val_batches==0{" (full split)"}else{""})),
-        ("Random seed",s.seed.to_string()),
-        ("Forward kernel",s.kernel.clone()),
-        ("Tied embeddings",(if s.tied{"ON"}else{"OFF"}).into()),
-        ("Activation checkpointing",(if s.checkpoint{"BALANCED"}else{"OFF"}).into()),
-    ];
-    for (i,(name,value)) in rows.iter().enumerate(){
-        let marker=if i==selected{"\x1b[7m >"}else{"  "};
-        let end=if i==selected{"\x1b[0m"}else{""};
-        println!("  │{marker} {:<27} {:<43}│{end}",name,truncate(value,43));
+    (30, 100)
+}
+fn fit(value: &str, width: usize) -> String {
+    if width == 0 { return String::new(); }
+    let value = value.chars().take(width).collect::<String>();
+    format!("{value:<width$}")
+}
+fn panel(title: &str, lines: &[String], width: usize) -> Vec<String> {
+    let width = width.max(12);
+    let inner = width - 2;
+    let title = format!(" {} ", title);
+    let mut top = String::from("┌");
+    let title_len = title.chars().count().min(inner);
+    top.push_str(&title.chars().take(title_len).collect::<String>());
+    top.push_str(&"─".repeat(inner.saturating_sub(title_len)));
+    top.push('┐');
+    let mut out = vec![top];
+    for line in lines {
+        out.push(format!("│{}│", fit(line, inner)));
     }
-    println!("  └────────────────────────────────────────────────────────────────────────┘");
-    println!("  {message}");
-    println!("  \x1b[90m↑/↓ Navigate   Enter Edit   Space Toggle   ←/→ Kernel   S Start   Q Quit\x1b[0m");
+    out.push(format!("└{}┘", "─".repeat(inner)));
+    out
+}
+fn side_by_side(left: &[String], right: &[String], gap: usize) -> Vec<String> {
+    let height = left.len().max(right.len());
+    let left_width = left.iter().map(|x| x.chars().count()).max().unwrap_or(0);
+    (0..height).map(|i| {
+        let l = left.get(i).cloned().unwrap_or_else(|| " ".repeat(left_width));
+        let r = right.get(i).cloned().unwrap_or_default();
+        format!("{}{}{}", l, " ".repeat(gap), r)
+    }).collect()
+}
+fn draw(s:&Settings,selected:usize,message:&str){
+    let (rows, cols) = terminal_size();
+    let width = cols.saturating_sub(2).max(38);
+    let mut out: Vec<String> = Vec::new();
+    let title = " OCTOX MODEL STUDIO ";
+    let version = "v0.2 TUI";
+    let header = format!("{}{}", title, format!("{:>width$}", version, width=width.saturating_sub(title.len())));
+    out.push(header);
+    out.push("─".repeat(width));
+    out.push(format!("  Training workspace: OctoX    Dataset: {}", truncate(&s.data, width.saturating_sub(42))));
+    out.push(format!("  Output: {}", truncate(&s.output, width.saturating_sub(12))));
+    out.push(String::new());
+
+    let info = data_info(&s.data);
+    let mut dataset_lines = Vec::new();
+    let mut estimate_lines = Vec::new();
+    match info {
+        Ok(d) => {
+            dataset_lines = vec![
+                format!("Train tokens   {:>14}", fmt(d.tokens)),
+                format!("Validation     {:>14}", fmt(d.validation)),
+                format!("Documents      {:>14}", fmt(d.docs)),
+                format!("Vocabulary     {:>14}", fmt(d.vocab)),
+                format!("Windows        {:>14}", fmt(d.windows)),
+                format!("Sequence len.  {:>14}", fmt(d.seq)),
+            ];
+            let updates = d.windows.div_ceil(s.batch.max(1) as u64) * s.epochs as u64;
+            estimate_lines = vec![
+                format!("Epochs         {:>12}", s.epochs),
+                format!("Batch size     {:>12}", s.batch),
+                format!("Updates        {:>12}", fmt(updates)),
+                format!("Total tokens   {:>12}", fmt(d.tokens.saturating_mul(s.epochs as u64))),
+                format!("Tied weights   {:>12}", if s.tied {"ON"} else {"OFF"}),
+                format!("Checkpointing  {:>12}", if s.checkpoint {"BALANCED"} else {"OFF"}),
+            ];
+            if let Some(rate) = last_speed() {
+                estimate_lines.push(format!("ETA            {:>9.1} min", d.tokens as f64 * s.epochs as f64 / rate / 60.0));
+            } else {
+                estimate_lines.push("ETA            not calibrated".into());
+            }
+        }
+        Err(e) => {
+            dataset_lines = vec!["Dataset not ready".into(), truncate(&e, 28)];
+            estimate_lines = vec!["Training estimate unavailable".into(), "Check manifest.json".into()];
+        }
+    }
+    if width >= 88 {
+        let gap = 2;
+        let panel_width = (width - gap) / 2;
+        let left = panel("DATASET OVERVIEW", &dataset_lines, panel_width);
+        let right = panel("TRAINING ESTIMATE", &estimate_lines, width - panel_width - gap);
+        out.extend(side_by_side(&left, &right, gap));
+    } else {
+        out.extend(panel("DATASET OVERVIEW", &dataset_lines, width));
+        out.extend(panel("TRAINING ESTIMATE", &estimate_lines, width));
+    }
+    out.push(String::new());
+
+    let names = [
+        "Dataset directory", "Output directory", "Batch size", "Epochs",
+        "Learning rate", "Warmup steps", "Validation interval", "Validation batches",
+        "Random seed", "Forward kernel", "Tied embeddings", "Activation checkpointing",
+    ];
+    let values = [
+        s.data.clone(), s.output.clone(), s.batch.to_string(), s.epochs.to_string(),
+        s.lr.to_string(), s.warmup.to_string(), s.val_interval.to_string(),
+        format!("{}{}", s.val_batches, if s.val_batches == 0 {" (full split)"} else {""}),
+        s.seed.to_string(), s.kernel.clone(),
+        if s.tied {"ON"} else {"OFF"}.into(),
+        if s.checkpoint {"BALANCED"} else {"OFF"}.into(),
+    ];
+    let mut config_lines = Vec::new();
+    if width >= 100 {
+        let col_width = (width - 3) / 2;
+        for i in 0..6 {
+            let make = |idx: usize| {
+                let marker = if selected == idx { "›" } else { " " };
+                format!("{marker} {:<23} {}", names[idx], truncate(&values[idx], col_width.saturating_sub(27)))
+            };
+            let make_right = |idx: usize| {
+                let marker = if selected == idx { "›" } else { " " };
+                format!("{marker} {:<23} {}", names[idx], truncate(&values[idx], col_width.saturating_sub(27)))
+            };
+            config_lines.push(format!("{}   {}", fit(&make(i), col_width), make_right(i + 6)));
+        }
+    } else {
+        for i in 0..names.len() {
+            let marker = if selected == i { "›" } else { " " };
+            config_lines.push(format!("{marker} {:<23} {}", names[i], values[i]));
+        }
+    }
+    out.extend(panel("TRAINING CONFIGURATION", &config_lines, width));
+    out.push(String::new());
+    out.push(truncate(message, width));
+    out.push("↑/↓ Navigate   Enter Edit   Space Toggle   ←/→ Kernel   S Start   Q Quit".into());
+
+    clear();
+    for line in out.into_iter().take(rows.saturating_sub(1)) {
+        println!("{line}");
+    }
     let _=io::stdout().flush();
 }
 fn truncate(s:&str,n:usize)->String{if s.chars().count()<=n{s.into()}else{format!("{}…",s.chars().take(n.saturating_sub(1)).collect::<String>())}}
