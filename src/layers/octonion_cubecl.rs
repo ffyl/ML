@@ -675,8 +675,8 @@ pub(crate) fn octonion_forward_selected_with_cache(
 pub fn resolve_kernel_str(env_val: Result<String, std::env::VarError>) -> String {
     env_val
         .map(|s| s.to_ascii_lowercase())
-        // dense_fp16 is the current throughput baseline; tiled remains opt-in for experiments.
-        .unwrap_or_else(|_| "dense_fp16".to_owned())
+        // cuBLAS GEMM is the default forward path; other kernels remain opt-in.
+        .unwrap_or_else(|_| "dense_fp16_cublas".to_owned())
 }
 
 /// Computes the input gradient for an OctonionLinear operation.
@@ -1430,8 +1430,8 @@ mod tests {
     }
 
     #[test]
-    fn kernel_selection_defaults_to_dense_fp16_when_unset() {
+    fn kernel_selection_defaults_to_cublas_when_unset() {
         let default_val = resolve_kernel_str(Err(std::env::VarError::NotPresent));
-        assert_eq!(default_val, "dense_fp16");
+        assert_eq!(default_val, "dense_fp16_cublas");
     }
 }
