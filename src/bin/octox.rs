@@ -6,6 +6,11 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -15,8 +20,8 @@ use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{
-        Clear as TerminalClear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
-        enable_raw_mode,
+        Clear as TerminalClear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+        disable_raw_mode, enable_raw_mode,
     },
 };
 use octox::{
@@ -1578,6 +1583,7 @@ struct LiveMetrics {
     validation_loss: Option<f64>,
     targets_per_second: Option<f64>,
     elapsed_seconds: f64,
+    cuda_process_mib: Option<u64>,
     cuda_used_mib: Option<u64>,
     cuda_free_mib: Option<u64>,
 }
@@ -1647,6 +1653,10 @@ fn live_metrics(path: &Path) -> (LiveMetrics, Vec<f64>) {
             .get("elapsed_seconds")
             .and_then(|x| x.as_f64())
             .unwrap_or(current.elapsed_seconds);
+        current.cuda_process_mib = v
+            .get("cuda_process_memory_mib")
+            .and_then(|x| x.as_u64())
+            .or(current.cuda_process_mib);
         current.cuda_used_mib = v
             .get("cuda_device_memory_used_mib")
             .and_then(|x| x.as_u64())
@@ -1661,21 +1671,237 @@ fn live_metrics(path: &Path) -> (LiveMetrics, Vec<f64>) {
     }
     (current, losses)
 }
-fn system_memory() -> (Option<u64>, Option<u64>) {
-    let Ok(raw) = fs::read_to_string("/proc/meminfo") else {
-        return (None, None);
-    };
-    let mut total = None;
-    let mut available = None;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SystemRamSnapshot {
+    total_kib: u64,
+    available_kib: u64,
+    used_kib: u64,
+}
+
+fn parse_meminfo(raw: &str) -> Option<SystemRamSnapshot> {
+    let mut total_kib = None;
+    let mut available_kib = None;
     for line in raw.lines() {
         let mut parts = line.split_whitespace();
         match parts.next() {
-            Some("MemTotal:") => total = parts.next().and_then(|x| x.parse::<u64>().ok()),
-            Some("MemAvailable:") => available = parts.next().and_then(|x| x.parse::<u64>().ok()),
+            Some("MemTotal:") => total_kib = parts.next().and_then(|x| x.parse::<u64>().ok()),
+            Some("MemAvailable:") => {
+                available_kib = parts.next().and_then(|x| x.parse::<u64>().ok())
+            }
             _ => {}
         }
     }
-    (total, available)
+    let total_kib = total_kib?;
+    let available_kib = available_kib?.min(total_kib);
+    Some(SystemRamSnapshot {
+        total_kib,
+        available_kib,
+        used_kib: total_kib.saturating_sub(available_kib),
+    })
+}
+
+fn system_memory() -> Option<SystemRamSnapshot> {
+    let raw = fs::read_to_string("/proc/meminfo").ok()?;
+    parse_meminfo(&raw)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GpuLiveSnapshot {
+    used_mib: Option<u64>,
+    total_mib: Option<u64>,
+    free_mib: Option<u64>,
+    utilization_pct: Option<u64>,
+    process_vram_mib: Option<u64>,
+    available: bool,
+}
+
+fn parse_nvidia_smi_u64(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("N/A")
+        || trimmed.eq_ignore_ascii_case("[N/A]")
+        || trimmed.eq_ignore_ascii_case("[Not Supported]")
+        || trimmed.eq_ignore_ascii_case("[Unknown Error]")
+    {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+fn parse_nvidia_smi_gpu(
+    output: &str,
+) -> Option<(Option<u64>, Option<u64>, Option<u64>, Option<u64>)> {
+    let line = output.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut fields = line.split(',').map(str::trim);
+    let used_mib = fields.next().and_then(parse_nvidia_smi_u64);
+    let total_mib = fields.next().and_then(parse_nvidia_smi_u64);
+    let free_mib = fields.next().and_then(parse_nvidia_smi_u64);
+    let utilization_pct = fields.next().and_then(parse_nvidia_smi_u64);
+    if used_mib.is_none() && total_mib.is_none() && free_mib.is_none() && utilization_pct.is_none()
+    {
+        return None;
+    }
+    Some((used_mib, total_mib, free_mib, utilization_pct))
+}
+
+fn parse_nvidia_smi_process_vram(output: &str, target_pid: u32) -> Option<u64> {
+    let mut found = false;
+    let mut total_mib = 0u64;
+    for line in output.lines() {
+        let mut fields = line.split(',').map(str::trim);
+        let Some(pid) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid != target_pid {
+            continue;
+        }
+        if let Some(mib) = fields.next().and_then(parse_nvidia_smi_u64) {
+            total_mib = total_mib.saturating_add(mib);
+            found = true;
+        }
+    }
+    found.then_some(total_mib)
+}
+
+fn poll_nvidia_smi(target_pid: u32) -> GpuLiveSnapshot {
+    let gpu_out = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=memory.used,memory.total,memory.free,utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+        .output();
+    let (used_mib, total_mib, free_mib, utilization_pct, available) = match gpu_out {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            match parse_nvidia_smi_gpu(&text) {
+                Some((u, t, f, util)) => (u, t, f, util, true),
+                None => (None, None, None, None, false),
+            }
+        }
+        _ => (None, None, None, None, false),
+    };
+    let process_vram_mib = if available {
+        Command::new("nvidia-smi")
+            .args([
+                "--query-compute-apps=pid,used_memory",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                let text = String::from_utf8_lossy(&out.stdout);
+                parse_nvidia_smi_process_vram(&text, target_pid)
+            })
+    } else {
+        None
+    };
+    GpuLiveSnapshot {
+        used_mib,
+        total_mib,
+        free_mib,
+        utilization_pct,
+        process_vram_mib,
+        available,
+    }
+}
+
+struct GpuPoller {
+    stop: Arc<AtomicBool>,
+    latest: Arc<Mutex<Option<GpuLiveSnapshot>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl GpuPoller {
+    fn start(target_pid: u32) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let latest = Arc::new(Mutex::new(None));
+        let stop_bg = Arc::clone(&stop);
+        let latest_bg = Arc::clone(&latest);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let snap = poll_nvidia_smi(target_pid);
+                if let Ok(mut guard) = latest_bg.lock() {
+                    *guard = Some(snap);
+                }
+                for _ in 0..10 {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        Self {
+            stop,
+            latest,
+            handle: Some(handle),
+        }
+    }
+
+    fn snapshot(&self) -> Option<GpuLiveSnapshot> {
+        self.latest.try_lock().ok().and_then(|guard| *guard)
+    }
+}
+
+impl Drop for GpuPoller {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn format_gpu_status_lines(
+    gpu_live: Option<GpuLiveSnapshot>,
+    metrics: &LiveMetrics,
+) -> (String, String) {
+    let live = gpu_live.filter(|s| s.available);
+    let (used, total, free, util, gpu_source) = if let Some(s) = live {
+        let used = s.used_mib.or(metrics.cuda_used_mib);
+        let free = s.free_mib.or(metrics.cuda_free_mib);
+        let total = s
+            .total_mib
+            .or_else(|| used.zip(free).map(|(u, f)| u.saturating_add(f)));
+        (used, total, free, s.utilization_pct, "nvidia-smi")
+    } else if metrics.cuda_used_mib.is_some() || metrics.cuda_free_mib.is_some() {
+        let used = metrics.cuda_used_mib;
+        let free = metrics.cuda_free_mib;
+        let total = used.zip(free).map(|(u, f)| u.saturating_add(f));
+        (used, total, free, None, "metrics.jsonl fallback")
+    } else {
+        (None, None, None, None, "unavailable")
+    };
+
+    let fmt_mib = |v: Option<u64>| {
+        v.map(|x| format!("{x} MiB"))
+            .unwrap_or_else(|| "N/A".into())
+    };
+    let util_str = util
+        .map(|u| format!("{u}%"))
+        .unwrap_or_else(|| "N/A".into());
+    let gpu_line = if gpu_source == "unavailable" {
+        format!("GPU VRAM (total): N/A / N/A · free N/A   Util: N/A")
+    } else {
+        format!(
+            "GPU VRAM (total): {} / {} · free {}   Util: {} ({gpu_source})",
+            fmt_mib(used),
+            fmt_mib(total),
+            fmt_mib(free),
+            util_str,
+        )
+    };
+
+    let proc_line = if let Some(mib) = live.and_then(|s| s.process_vram_mib) {
+        format!("Training process VRAM: {mib} MiB (nvidia-smi)")
+    } else if let Some(mib) = metrics.cuda_process_mib {
+        format!("Training process VRAM: {mib} MiB (metrics.jsonl fallback)")
+    } else {
+        "Training process VRAM: N/A".into()
+    };
+
+    (gpu_line, proc_line)
 }
 fn process_rss(pid: u32) -> Option<u64> {
     let raw = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
@@ -1713,13 +1939,14 @@ fn render_training_monitor(
     steps_per_epoch: usize,
     done: bool,
     error: Option<&str>,
+    gpu_live: Option<GpuLiveSnapshot>,
 ) {
     let area = frame.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Length(9),
+            Constraint::Length(11),
             Constraint::Length(5),
             Constraint::Min(5),
             Constraint::Length(2),
@@ -1732,7 +1959,7 @@ fn render_training_monitor(
         let tail = &losses[losses.len().saturating_sub(100)..];
         Some(tail.iter().sum::<f64>() / tail.len() as f64)
     };
-    let (ram_total, ram_available) = system_memory();
+    let ram_snap = system_memory();
     let rss = process_rss(pid);
     let pct = (metrics.step as f64 / total_steps.max(1) as f64).clamp(0.0, 1.0);
     frame.render_widget(
@@ -1755,19 +1982,16 @@ fn render_training_monitor(
         .block(Block::default().borders(Borders::BOTTOM)),
         chunks[0],
     );
-    let ram = match (ram_total, ram_available) {
-        (Some(t), Some(a)) => format!(
-            "RAM {:.2}/{:.2} GiB used · {:.2} GiB available",
-            (t - a) as f64 / 1048576.0,
-            t as f64 / 1048576.0,
-            a as f64 / 1048576.0
+    let ram = match ram_snap {
+        Some(r) => format!(
+            "System RAM: {:.2}/{:.2} GiB used · {:.2} GiB available",
+            r.used_kib as f64 / 1048576.0,
+            r.total_kib as f64 / 1048576.0,
+            r.available_kib as f64 / 1048576.0
         ),
-        _ => "RAM unavailable".into(),
+        None => "System RAM: N/A".into(),
     };
-    let gpu = match (metrics.cuda_used_mib, metrics.cuda_free_mib) {
-        (Some(u), Some(f)) => format!("VRAM {} MiB used · {} MiB free (last trainer sample)", u, f),
-        _ => "VRAM waiting for trainer memory sample".into(),
-    };
+    let (gpu_total_line, gpu_process_line) = format_gpu_status_lines(gpu_live, &metrics);
     let elapsed = if metrics.elapsed_seconds > 0.0 {
         metrics.elapsed_seconds
     } else {
@@ -1823,10 +2047,11 @@ fn render_training_monitor(
         )),
         Line::from(ram),
         Line::from(format!(
-            "Training process RSS: {}",
+            "Training process RAM (RSS): {}",
             rss.map(|x| format!("{x} MiB")).unwrap_or("N/A".into())
         )),
-        Line::from(gpu),
+        Line::from(gpu_total_line),
+        Line::from(gpu_process_line),
     ];
     if let Some(e) = error {
         top.push(Line::styled(e, Style::default().fg(Color::Red)));
@@ -1878,10 +2103,12 @@ fn training_monitor(
     steps_per_epoch: usize,
 ) -> Result<(), String> {
     let started = Instant::now();
+    let gpu_poller = GpuPoller::start(child.id());
     loop {
         let run_dir = newest_run_dir(root, start_wall);
         let status = child.try_wait().map_err(|e| e.to_string())?;
         let done = status.is_some();
+        let gpu_live = gpu_poller.snapshot();
         terminal
             .draw(|frame| {
                 render_training_monitor(
@@ -1893,6 +2120,7 @@ fn training_monitor(
                     steps_per_epoch,
                     done,
                     None,
+                    gpu_live,
                 )
             })
             .map_err(|e| e.to_string())?;
@@ -1970,9 +2198,11 @@ fn attached_training_monitor(
 ) -> Result<(), String> {
     let started = Instant::now();
     let root = Path::new(&session.output);
+    let gpu_poller = GpuPoller::start(session.pid);
     loop {
         let run_dir = newest_run_dir(root, std::time::UNIX_EPOCH);
         let done = !process_is_running(session.pid);
+        let gpu_live = gpu_poller.snapshot();
         terminal
             .draw(|frame| {
                 render_training_monitor(
@@ -1984,6 +2214,7 @@ fn attached_training_monitor(
                     session.steps_per_epoch,
                     done,
                     None,
+                    gpu_live,
                 )
             })
             .map_err(|e| e.to_string())?;
@@ -2401,7 +2632,9 @@ fn tui() -> Result<(), String> {
                 }
             }
             KeyCode::Up => selected = selected.saturating_sub(1),
-            KeyCode::Down => selected = (selected + 1).min(14),
+            KeyCode::Down => {
+                selected = (selected + 1).min(setting_rows(&settings).len().saturating_sub(1));
+            }
             KeyCode::Enter => {
                 edit_setting(&mut settings, selected, &mut terminal).map_err(|e| e.to_string())?;
                 save(&settings);
@@ -2437,6 +2670,128 @@ mod checkpoint_name_tests {
         assert_eq!(checkpoint_step("checkpoint-final"), None);
         assert_eq!(checkpoint_step("checkpoint-1000x"), None);
         assert_eq!(checkpoint_step("other-001000"), None);
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::{
+        GpuLiveSnapshot, LiveMetrics, SystemRamSnapshot, format_gpu_status_lines, parse_meminfo,
+        parse_nvidia_smi_gpu, parse_nvidia_smi_process_vram,
+    };
+
+    #[test]
+    fn parses_valid_nvidia_smi_gpu_output() {
+        let out = "1234, 8192, 6958, 73\n";
+        assert_eq!(
+            parse_nvidia_smi_gpu(out),
+            Some((Some(1234), Some(8192), Some(6958), Some(73)))
+        );
+    }
+
+    #[test]
+    fn handles_missing_and_na_nvidia_smi_gpu_fields() {
+        assert_eq!(
+            parse_nvidia_smi_gpu("1234, 8192, [N/A], [Not Supported]\n"),
+            Some((Some(1234), Some(8192), None, None))
+        );
+        assert_eq!(
+            parse_nvidia_smi_gpu("N/A, [N/A], [Unknown Error], N/A\n"),
+            None
+        );
+        assert_eq!(parse_nvidia_smi_gpu(""), None);
+        assert_eq!(parse_nvidia_smi_gpu("   \n\n"), None);
+        assert_eq!(parse_nvidia_smi_gpu("bad, data, here, now"), None);
+    }
+
+    #[test]
+    fn parses_nvidia_smi_process_vram_for_target_pid() {
+        let out = "\
+101, 250
+202, 436
+bad line
+202, 10
+303, [N/A]
+";
+        assert_eq!(parse_nvidia_smi_process_vram(out, 202), Some(446));
+        assert_eq!(parse_nvidia_smi_process_vram(out, 101), Some(250));
+        assert_eq!(parse_nvidia_smi_process_vram(out, 303), None);
+        assert_eq!(parse_nvidia_smi_process_vram(out, 999), None);
+        assert_eq!(parse_nvidia_smi_process_vram("", 202), None);
+    }
+
+    #[test]
+    fn parses_meminfo_and_calculates_used_ram() {
+        let raw = "\
+MemTotal:       16384000 kB
+MemFree:         2048000 kB
+MemAvailable:    6144000 kB
+";
+        assert_eq!(
+            parse_meminfo(raw),
+            Some(SystemRamSnapshot {
+                total_kib: 16384000,
+                available_kib: 6144000,
+                used_kib: 10240000,
+            })
+        );
+
+        let clamped = "MemTotal: 1000 kB\nMemAvailable: 1200 kB\n";
+        assert_eq!(
+            parse_meminfo(clamped),
+            Some(SystemRamSnapshot {
+                total_kib: 1000,
+                available_kib: 1000,
+                used_kib: 0,
+            })
+        );
+
+        assert_eq!(parse_meminfo("MemTotal: 1000 kB\n"), None);
+        assert_eq!(parse_meminfo("MemAvailable: 500 kB\n"), None);
+        assert_eq!(parse_meminfo(""), None);
+    }
+
+    #[test]
+    fn formats_gpu_status_lines_distinguishing_total_and_process_vram() {
+        let metrics = LiveMetrics {
+            cuda_process_mib: Some(436),
+            cuda_used_mib: Some(1800),
+            cuda_free_mib: Some(6392),
+            ..Default::default()
+        };
+
+        let live = GpuLiveSnapshot {
+            used_mib: Some(2100),
+            total_mib: Some(8192),
+            free_mib: Some(6092),
+            utilization_pct: Some(84),
+            process_vram_mib: Some(440),
+            available: true,
+        };
+        let (total_line, proc_line) = format_gpu_status_lines(Some(live), &metrics);
+        assert!(total_line.contains("2100 MiB / 8192 MiB"));
+        assert!(total_line.contains("free 6092 MiB"));
+        assert!(total_line.contains("Util: 84%"));
+        assert!(total_line.contains("nvidia-smi"));
+        assert!(proc_line.contains("440 MiB"));
+        assert!(proc_line.contains("nvidia-smi"));
+        assert!(!proc_line.contains("2100"));
+
+        // Fallback to metrics.jsonl when nvidia-smi is unavailable.
+        let (fb_total, fb_proc) = format_gpu_status_lines(None, &metrics);
+        assert!(fb_total.contains("1800 MiB / 8192 MiB"));
+        assert!(fb_total.contains("free 6392 MiB"));
+        assert!(fb_total.contains("Util: N/A"));
+        assert!(fb_total.contains("metrics.jsonl fallback"));
+        assert!(fb_proc.contains("436 MiB"));
+        assert!(fb_proc.contains("metrics.jsonl fallback"));
+
+        // Both unavailable -> N/A without crashing.
+        let empty_metrics = LiveMetrics::default();
+        let (na_total, na_proc) = format_gpu_status_lines(None, &empty_metrics);
+        assert!(na_total.contains("N/A / N/A"));
+        assert!(na_total.contains("Util: N/A"));
+        assert_eq!(na_proc, "Training process VRAM: N/A");
     }
 }
 
