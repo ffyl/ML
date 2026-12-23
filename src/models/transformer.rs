@@ -51,6 +51,9 @@ impl OctonionTransformerConfig {
             n_layers: 2,
             pad_token_id: 0,
             tie_weights: false,
+            moe_enabled: false,
+            moe_experts: 4,
+            moe_start_layer: 0,
         }
     }
 
