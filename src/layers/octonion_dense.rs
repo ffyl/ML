@@ -208,9 +208,9 @@ fn octonion_dense_contract_dw_f16_kernel(
 
 
 fn device_with_autodiff_context(
-    device: burn::prelude::Device<Cuda>,
+    device: burn::prelude::Device,
     strategy: Option<GradientCheckpointingStrategy>,
-) -> burn::prelude::Device<Cuda> {
+) -> burn::prelude::Device {
     match strategy {
         Some(GradientCheckpointingStrategy::Balanced) => device.autodiff().gradient_checkpointing(),
         Some(GradientCheckpointingStrategy::Disabled) => device.autodiff(),
