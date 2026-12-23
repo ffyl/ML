@@ -348,7 +348,7 @@ fn setting_rows(s: &Settings) -> Vec<(&'static str, String)> {
             },
         ),
         ("Random seed", s.seed.to_string()),
-        ("Forward kernel / precision", s.kernel.clone()),
+        ("Octonion forward kernel / precision", s.kernel.clone()),
         ("Matrix kernel", s.matrix_kernel.clone()),
         ("Tied embeddings", if s.tied { "ON" } else { "OFF" }.into()),
         (
