@@ -1,6 +1,7 @@
 //! Dense reference expansion for measuring cuBLAS as an OctonionLinear ceiling.
 
 use burn::backend::cuda::Cuda;
+use burn::backend::GradientCheckpointingStrategy;
 use burn::cubecl;
 use burn::cubecl::prelude::{CubeCount, CubeDim, Tensor as CubeTensor, *};
 use burn::prelude::{Int, Tensor, TensorData};
@@ -38,7 +39,7 @@ pub fn octonion_dense_expand_cuda(weights: Tensor<3>) -> Result<Tensor<2>, Dense
     if weights.dtype() != DType::F32 {
         return Err(DenseExpansionError::UnsupportedDType);
     }
-    let device = weights.device();
+    let device = device_with_autodiff_context(weights.device(), weights.gradient_checkpointing_strategy());
     let weights = materialize_cuda_3d(weights)?;
     check_tiled("storage-tiled weights are unsupported")?;
 
@@ -98,7 +99,7 @@ pub fn octonion_dense_contract_dw_f16_cuda(
     if dense_grad.dtype() != DType::F16 {
         return Err(DenseExpansionError::UnsupportedDType);
     }
-    let device = dense_grad.device();
+    let device = device_with_autodiff_context(dense_grad.device(), dense_grad.gradient_checkpointing_strategy());
     let dense_grad = materialize_cuda_2d(dense_grad)?;
     check_tiled("storage-tiled dense gradient is unsupported")?;
 
@@ -202,6 +203,18 @@ fn octonion_dense_contract_dw_f16_kernel(
             + out_group * compact_grad.stride(1)
             + in_group * compact_grad.stride(2);
         compact_grad[output_offset] = sum;
+    }
+}
+
+
+fn device_with_autodiff_context(
+    device: burn::prelude::Device<Cuda>,
+    strategy: Option<GradientCheckpointingStrategy>,
+) -> burn::prelude::Device<Cuda> {
+    match strategy {
+        Some(GradientCheckpointingStrategy::Balanced) => device.autodiff().gradient_checkpointing(),
+        Some(GradientCheckpointingStrategy::Disabled) => device.autodiff(),
+        None => device,
     }
 }
 
