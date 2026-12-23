@@ -1,6 +1,10 @@
 fn run() -> AppResult<()> {
+    run_with_args(std::env::args().skip(1).collect())
+}
+
+pub(crate) fn run_with_args(args: Vec<String>) -> AppResult<()> {
     let mut active_run = None;
-    let result = run_inner(&mut active_run);
+    let result = run_inner(&mut active_run, args);
     if let Err(error) = result {
         if let Some(run) = &active_run {
             if let Err(report_error) = write_failure_report(run, &error.to_string()) {
@@ -12,8 +16,8 @@ fn run() -> AppResult<()> {
     Ok(())
 }
 
-fn run_inner(active_run: &mut Option<ActiveRun>) -> AppResult<()> {
-    let mut options = parse_options()?;
+fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult<()> {
+    let mut options = parse_options_from(args.into_iter())?;
     let octonion_forward_kernel = match std::env::var("OCTOX_OCTONION_FORWARD_KERNEL") {
         Ok(v) => v,
         Err(_) => {
