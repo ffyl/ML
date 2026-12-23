@@ -232,16 +232,31 @@ def collect_rust_instruction(quota: int, seen: set[str], stats: Counter, seed: i
     return result
 
 
+def detect_code_language(path: Any) -> str | None:
+    """Infer a supported language from the source file path."""
+    if not isinstance(path, str):
+        return None
+    name = path.replace("\\\\", "/").rsplit("/", 1)[-1].lower()
+    suffix = Path(name).suffix.lower()
+    by_suffix = {
+        ".py": "Python", ".pyw": "Python",
+        ".cpp": "C++", ".cc": "C++", ".cxx": "C++", ".hpp": "C++", ".hh": "C++", ".hxx": "C++",
+        ".c": "C", ".h": "C",
+        ".go": "Go",
+        ".js": "JavaScript", ".jsx": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
+        ".ts": "TypeScript", ".tsx": "TypeScript",
+        ".sh": "Shell", ".bash": "Shell", ".zsh": "Shell",
+        ".java": "Java",
+    }
+    if name == "dockerfile" or name.endswith(".dockerfile"):
+        return "Dockerfile"
+    return by_suffix.get(suffix)
+
+
 def collect_other_code(quota: int, seen: set[str], stats: Counter, seed: int, scan_multiplier: int) -> list[str]:
-    languages = ["Python", "C++", "C", "GO", "JavaScript", "TypeScript", "Shell", "Java"]
-    rows = load_dataset(
-        "codeparrot/github-code", split="train", streaming=True, trust_remote_code=True,
-        languages=languages, licenses=sorted(PERMISSIVE_LICENSES),
-    )
-    try:
-        rows = rows.shuffle(seed=seed, buffer_size=10_000)
-    except Exception:
-        pass
+    # This mirror is auto-converted to Parquet, so datasets>=4.x can stream it
+    # without executing the legacy codeparrot/github-code.py loading script.
+    rows = stream("macrocosm-os/code-parrot-github-code", None, "train", seed)
     result: list[str] = []
     scanned = 0
     for row in rows:
@@ -249,11 +264,20 @@ def collect_other_code(quota: int, seen: set[str], stats: Counter, seed: int, sc
         stats["other_code.scanned"] += 1
         if scanned > quota * scan_multiplier or len(result) >= quota:
             break
-        code = clean_code(row.get("code"), min_chars=80)
+        license_name = str(row.get("license") or "").lower().strip()
+        if license_name not in PERMISSIVE_LICENSES:
+            stats["other_code.license_rejected"] += 1
+            continue
+        path = row.get("path") or ""
+        language = detect_code_language(path)
+        if language is None:
+            stats["other_code.language_rejected"] += 1
+            continue
+        code = clean_code(row.get("content"), min_chars=80)
         if not code:
             stats["other_code.rejected"] += 1
             continue
-        text = f"Language: {row.get('language', 'code')} File: {row.get('path', '')}\n{code}"
+        text = f"Language: {language} File: {path}\\n{code}"
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if digest in seen:
             stats["other_code.duplicates"] += 1
@@ -261,8 +285,8 @@ def collect_other_code(quota: int, seen: set[str], stats: Counter, seed: int, sc
         seen.add(digest)
         result.append(text)
         stats["other_code.accepted"] += 1
+        stats[f"other_code.language.{language}"] += 1
     return result
-
 
 def extract_oasst(row: dict[str, Any]) -> tuple[str, str]:
     text = clean_text(row.get("text"), min_chars=24, min_words=4)
@@ -494,7 +518,7 @@ def build(args: argparse.Namespace) -> int:
         "sources": [
             {"id": "NickIBrody/rust-code-suite", "purpose": "Rust source files; permissive per-file licenses only", "license": "Per-record license metadata"},
             {"id": "Convence/Rust-Coder", "purpose": "Rust instructions, code and explanations", "license": "Apache-2.0"},
-            {"id": "codeparrot/github-code", "purpose": "Other languages; permissive per-record licenses only", "license": "Per-record license metadata"},
+            {"id": "macrocosm-os/code-parrot-github-code", "purpose": "Other programming languages from the Parquet-converted GitHub Code mirror; permissive per-record licenses only", "license": "Per-record license metadata"},
             {"id": "NickIBrody/linux-shell-corpus-ru-en", "purpose": "Bilingual Linux shell assistant dialogues", "license": "CC-BY-4.0"},
             {"id": "mecha-org/linux-command-dataset", "purpose": "Natural-language Linux command examples", "license": "Apache-2.0"},
             {"id": "sentence-transformers/askubuntu-questions", "purpose": "AskUbuntu technical questions", "license": "See source dataset card"},
