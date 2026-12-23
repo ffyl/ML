@@ -20,6 +20,9 @@ struct Options {
     allow_resume_lr_change: bool,
     tie_weights: bool,
     gradient_checkpointing: bool,
+    moe_enabled: bool,
+    moe_experts: usize,
+    moe_start_layer: usize,
     seed: u64,
 }
 
@@ -65,6 +68,14 @@ struct RunConfig {
     tie_weights: bool,
     #[serde(default)]
     gradient_checkpointing: bool,
+    #[serde(default)]
+    moe_enabled: bool,
+    #[serde(default = "default_moe_experts")]
+    moe_experts: usize,
+    #[serde(default)]
+    moe_start_layer: usize,
+    #[serde(default)]
+    moe_aux_loss_coefficient: f32,
     resumed_from: Option<String>,
     #[serde(default)]
     precision: String,
@@ -320,3 +331,5 @@ impl ModuleVisitor for GradientScaleVisitor<'_> {
     }
 }
 
+
+fn default_moe_experts() -> usize { 4 }
