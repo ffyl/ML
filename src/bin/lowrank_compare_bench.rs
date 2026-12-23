@@ -7,11 +7,11 @@ use burn::prelude::*;
 use octox::layers::lowrank_module::LowRankLinearModule;
 use octox::layers::octonion_module::OctonionLinearModule;
 
-const BATCH: usize = 8;
+const BATCH: usize = 32;
 const SEQ_LEN: usize = 128;
-const IN_FEATURES: usize = 128;
+const IN_FEATURES: usize = 512;
 const OUT_FEATURES: usize = 512;
-const LOWRANK_RANK: usize = 13;
+const LOWRANK_RANK: usize = 64;
 const WARMUP: usize = 30;
 const SAMPLES: usize = 60;
 const LEARNING_RATE: f64 = 0.001;
