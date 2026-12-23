@@ -5,7 +5,7 @@ use burn::nn::{
     attention::generate_autoregressive_mask, loss::CrossEntropyLoss,
 };
 use burn::prelude::*;
-use burn::tensor::{Int, activation::softmax};
+use burn::tensor::{IndexingUpdateOp, Int, activation::softmax};
 
 use crate::layers::octonion_module::{OctonionLinearModule, OctonionLinearModuleError};
 
@@ -19,6 +19,9 @@ pub struct OctonionTransformerConfig {
     pub n_layers: usize,
     pub pad_token_id: usize,
     pub tie_weights: bool,
+    pub moe_enabled: bool,
+    pub moe_experts: usize,
+    pub moe_start_layer: usize,
 }
 
 impl OctonionTransformerConfig {
@@ -32,6 +35,9 @@ impl OctonionTransformerConfig {
             n_layers: 1,
             pad_token_id: 0,
             tie_weights: false,
+            moe_enabled: false,
+            moe_experts: 4,
+            moe_start_layer: 0,
         }
     }
 
@@ -72,6 +78,11 @@ impl OctonionTransformerConfig {
         if self.d_model.checked_mul(4) != Some(self.d_ff) {
             return Err(OctonionTransformerError::InvalidConfig(
                 "this prototype requires d_ff = 4 * d_model",
+            ));
+        }
+        if self.moe_enabled && (self.moe_experts < 2 || self.moe_experts > 16 || self.moe_start_layer >= self.n_layers) {
+            return Err(OctonionTransformerError::InvalidConfig(
+                "MoE requires 2..=16 experts and a valid first MoE layer",
             ));
         }
         if self.d_model.checked_mul(3).is_none() {
@@ -138,7 +149,7 @@ impl OctonionTransformer {
             .init(device);
         let norm_config = RmsNormConfig::new(config.d_model).with_epsilon(1e-6);
         let blocks = (0..config.n_layers)
-            .map(|_| OctonionTransformerBlock::new(&config, device))
+            .map(|layer| OctonionTransformerBlock::new(&config, layer, device))
             .collect::<Result<Vec<_>, _>>()?;
         let final_norm = norm_config.init(device);
         let lm_head = if config.tie_weights {
@@ -173,16 +184,32 @@ impl OctonionTransformer {
             ));
         }
 
-        let device = token_ids.device();
-        let position_ids =
-            Tensor::<1, Int>::arange(0..seq_len as i64, &device).reshape([1, seq_len]);
-        let position_ids = position_ids.repeat_dim(0, batch);
-        let mut hidden =
-            self.token_embedding.forward(token_ids) + self.position_embedding.forward(position_ids);
-        let causal_mask = generate_autoregressive_mask(batch, seq_len, &device);
+        let (logits, _) = self.forward_with_aux_loss(token_ids)?;
+        Ok(logits)
+    }
 
+    /// Returns logits and the sparse-router load-balancing loss.
+    /// The auxiliary term is added only by the training objective, not inference.
+    pub fn forward_with_aux_loss(
+        &self,
+        token_ids: Tensor<2, Int>,
+    ) -> Result<(Tensor<3>, Tensor<1>), OctonionTransformerError> {
+        let [batch, seq_len] = token_ids.dims();
+        if batch == 0 || seq_len == 0 || seq_len > self.config.seq_len {
+            return Err(OctonionTransformerError::InvalidInput(
+                "batch must be nonempty and sequence length must be within the configured maximum",
+            ));
+        }
+        let device = token_ids.device();
+        let position_ids = Tensor::<1, Int>::arange(0..seq_len as i64, &device).reshape([1, seq_len]);
+        let position_ids = position_ids.repeat_dim(0, batch);
+        let mut hidden = self.token_embedding.forward(token_ids) + self.position_embedding.forward(position_ids);
+        let causal_mask = generate_autoregressive_mask(batch, seq_len, &device);
+        let mut auxiliary_loss = Tensor::<1>::zeros([1], &device);
         for block in &self.blocks {
-            hidden = block.forward(hidden, causal_mask.clone())?;
+            let (next_hidden, block_auxiliary_loss) = block.forward_with_aux_loss(hidden, causal_mask.clone())?;
+            hidden = next_hidden;
+            auxiliary_loss = auxiliary_loss + block_auxiliary_loss;
         }
 
         let norm_out = self.final_norm.forward(hidden);
@@ -197,7 +224,7 @@ impl OctonionTransformer {
                 .matmul(self.token_embedding.weight.val().transpose())
                 .reshape([batch, seq_len, self.config.vocab_size])
         };
-        Ok(logits)
+        Ok((logits, auxiliary_loss))
     }
 
     pub fn next_token_loss(
@@ -245,14 +272,25 @@ pub struct OctonionTransformerBlock {
     n_heads: usize,
     #[module(skip)]
     head_dim: usize,
+    // Appended after the original fields to preserve dense-checkpoint parameter ordering.
+    pub moe_router: Option<Linear>,
+    pub moe_extra_experts: Vec<OctonionExpert>,
 }
 
 impl OctonionTransformerBlock {
     fn new(
         config: &OctonionTransformerConfig,
+        layer_index: usize,
         device: &Device,
     ) -> Result<Self, OctonionTransformerError> {
         let head_dim = config.d_model / config.n_heads;
+        let use_moe = config.moe_enabled && layer_index >= config.moe_start_layer;
+        let moe_router = if use_moe {
+            Some(LinearConfig::new(config.d_model, config.moe_experts).with_bias(true).init(device))
+        } else { None };
+        let moe_extra_experts = if use_moe {
+            (1..config.moe_experts).map(|_| OctonionExpert::new(config.d_model, config.d_ff, device)).collect::<Result<Vec<_>, _>>()?
+        } else { Vec::new() };
         Ok(Self {
             attention_norm: RmsNormConfig::new(config.d_model)
                 .with_epsilon(1e-6)
@@ -268,14 +306,16 @@ impl OctonionTransformerBlock {
             d_model: config.d_model,
             n_heads: config.n_heads,
             head_dim,
+            moe_router,
+            moe_extra_experts,
         })
     }
 
-    fn forward(
+    fn forward_with_aux_loss(
         &self,
         hidden: Tensor<3>,
         causal_mask: Tensor<3, burn::tensor::Bool>,
-    ) -> Result<Tensor<3>, OctonionTransformerError> {
+    ) -> Result<(Tensor<3>, Tensor<1>), OctonionTransformerError> {
         let [batch, seq_len, d_model] = hidden.dims();
         let normalized = self.attention_norm.forward(hidden.clone());
         let qkv = self
@@ -313,16 +353,67 @@ impl OctonionTransformerBlock {
         let hidden = hidden + attention;
 
         let normalized = self.ffn_norm.forward(hidden.clone());
-        let expanded = self
-            .ffn_expand
-            .forward(normalized.reshape([batch * seq_len, self.d_model]))?
-            .reshape([batch, seq_len, 4 * self.d_model]);
-        let activated = self.activation.forward(expanded);
-        let contracted = self
-            .ffn_contract
-            .forward(activated.reshape([batch * seq_len, 4 * self.d_model]))?
-            .reshape([batch, seq_len, self.d_model]);
+        let flat = normalized.reshape([batch * seq_len, self.d_model]);
+        let (contracted, auxiliary_loss) = if self.moe_router.is_some() {
+            self.forward_sparse_moe(flat)?
+        } else {
+            let expanded = self.ffn_expand.forward(flat)?.reshape([batch * seq_len, 4 * self.d_model]);
+            let activated = self.activation.forward(expanded);
+            let contracted = self.ffn_contract.forward(activated.reshape([batch * seq_len, 4 * self.d_model]))?;
+            (contracted, Tensor::<1>::zeros([1], &hidden.device()))
+        };
+        Ok((hidden + contracted.reshape([batch, seq_len, self.d_model]), auxiliary_loss))
+    }
 
-        Ok(hidden + contracted)
+    fn forward_sparse_moe(&self, flat: Tensor<2>) -> Result<(Tensor<2>, Tensor<1>), OctonionTransformerError> {
+        let [tokens, width] = flat.dims();
+        let router = self.moe_router.as_ref().expect("sparse MoE requires a router");
+        let probabilities = softmax(router.forward(flat.clone()), 1);
+        let routes = probabilities.clone().argmax(1).reshape([tokens]);
+        let device = flat.device();
+        let token_indices = Tensor::<1, Int>::arange(0..tokens as i64, &device);
+        let mut output = Tensor::<2>::zeros([tokens, width], &device);
+        let mut balance_loss = Tensor::<1>::zeros([1], &device);
+        let experts = self.moe_extra_experts.len() + 1;
+        for expert_index in 0..experts {
+            let indices = token_indices.clone().mask_select(routes.clone().equal_scalar(expert_index as i64));
+            let count = indices.dims()[0];
+            if count == 0 { continue; }
+            let expert_input = flat.clone().select(0, indices.clone());
+            let expert_output = if expert_index == 0 {
+                let expanded = self.ffn_expand.forward(expert_input)?.reshape([count, 4 * width]);
+                let activated = self.activation.forward(expanded);
+                self.ffn_contract.forward(activated.reshape([count, 4 * width]))?
+            } else {
+                self.moe_extra_experts[expert_index - 1].forward(expert_input)?
+            };
+            output = output.select_assign(0, indices, expert_output, IndexingUpdateOp::Assign);
+            let mean_probability = probabilities.clone().slice([0..tokens, expert_index..expert_index + 1]).mean();
+            let fraction = count as f32 / tokens as f32;
+            balance_loss = balance_loss + mean_probability.mul_scalar(fraction * experts as f32);
+        }
+        Ok((output, balance_loss))
+    }
+}
+
+/// Additional experts use the same compact Octonion FFN parameterization as expert zero.
+#[derive(Module, Debug)]
+pub struct OctonionExpert {
+    expand: OctonionLinearModule,
+    contract: OctonionLinearModule,
+    activation: Gelu,
+}
+impl OctonionExpert {
+    fn new(d_model: usize, d_ff: usize, device: &Device) -> Result<Self, OctonionTransformerError> {
+        Ok(Self {
+            expand: OctonionLinearModule::new(d_model, d_ff, device)?,
+            contract: OctonionLinearModule::new(d_ff, d_model, device)?,
+            activation: Gelu::new(),
+        })
+    }
+    fn forward(&self, input: Tensor<2>) -> Result<Tensor<2>, OctonionTransformerError> {
+        let expanded = self.expand.forward(input)?;
+        let activated = self.activation.forward(expanded);
+        Ok(self.contract.forward(activated)?)
     }
 }
