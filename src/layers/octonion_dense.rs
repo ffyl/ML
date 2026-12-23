@@ -3,11 +3,9 @@
 use burn::backend::cuda::Cuda;
 use burn::cubecl;
 use burn::cubecl::prelude::{CubeCount, CubeDim, Tensor as CubeTensor, *};
-use burn::prelude::{Int, Tensor, TensorData};
+use burn::prelude::Tensor;
 use burn::tensor::DType;
 use half::f16;
-
-use crate::octonion::octonion_structure;
 
 #[derive(Debug)]
 pub enum DenseExpansionError {
@@ -46,19 +44,6 @@ pub fn octonion_dense_expand_cuda(weights: Tensor<3>) -> Result<Tensor<2>, Dense
     let weights = materialize_cuda_3d(weights.without_autodiff())?;
     check_tiled("storage-tiled weights are unsupported")?;
 
-    let structure = octonion_structure();
-    let mut sign_masks = [0_i32; 8];
-    for m in 0..8 {
-        for j in 0..8 {
-            let k = m ^ j;
-            if structure[m][j][k] < 0.0 {
-                sign_masks[m] |= 1 << j;
-            }
-        }
-    }
-    let signs = Tensor::<1, Int>::from_data(TensorData::new(sign_masks.to_vec(), [8]), &device);
-    let signs = materialize_cuda_1d_int(signs)?;
-
     let dense_rows = out_groups
         .checked_mul(8)
         .ok_or(DenseExpansionError::InvalidShape)?;
@@ -76,7 +61,6 @@ pub fn octonion_dense_expand_cuda(weights: Tensor<3>) -> Result<Tensor<2>, Dense
         CubeCount::Static(count, 1, 1),
         CubeDim::new_1d(256),
         weights.clone().into_tensor_arg(),
-        signs.into_tensor_arg(),
         output_cuda.clone().into_tensor_arg(),
         in_groups as u32,
         len as u32,
@@ -108,17 +92,6 @@ pub fn octonion_dense_contract_dw_f16_cuda(
     let dense_grad = materialize_cuda_2d(dense_grad.without_autodiff())?;
     check_tiled("storage-tiled dense gradient is unsupported")?;
 
-    let structure = octonion_structure();
-    let mut sign_masks = [0_i32; 8];
-    for m in 0..8 {
-        for j in 0..8 {
-            if structure[m][j][m ^ j] < 0.0 {
-                sign_masks[m] |= 1 << j;
-            }
-        }
-    }
-    let signs = Tensor::<1, Int>::from_data(TensorData::new(sign_masks.to_vec(), [8]), &device);
-    let signs = materialize_cuda_1d_int(signs)?;
     let out_len = 8usize
         .checked_mul(out_groups)
         .and_then(|value| value.checked_mul(in_groups))
@@ -132,7 +105,6 @@ pub fn octonion_dense_contract_dw_f16_cuda(
         CubeCount::Static(cube_count, 1, 1),
         CubeDim::new_1d(256),
         dense_grad.clone().into_tensor_arg(),
-        signs.into_tensor_arg(),
         output_cuda.clone().into_tensor_arg(),
         in_groups as u32,
         out_groups as u32,
@@ -144,7 +116,6 @@ pub fn octonion_dense_contract_dw_f16_cuda(
 #[cube(launch)]
 fn octonion_dense_expand_kernel(
     weights: &CubeTensor<f32>,
-    sign_masks: &CubeTensor<i32>,
     dense: &mut CubeTensor<f16>,
     in_groups: u32,
     dense_len: u32,
@@ -159,7 +130,16 @@ fn octonion_dense_expand_kernel(
         let in_group = col / 8;
         let input_component = col % 8;
         let multiplication_component = output_component ^ input_component;
-        let mask = sign_masks[multiplication_component] as u32;
+        let mask = match multiplication_component as u32 {
+            0 => 0u32,
+            1 => 106u32,
+            2 => 198u32,
+            3 => 172u32,
+            4 => 30u32,
+            5 => 116u32,
+            6 => 216u32,
+            _ => 178u32,
+        };
         let weight_index = multiplication_component * weights.stride(0)
             + out_group * weights.stride(1)
             + in_group * weights.stride(2);
@@ -177,7 +157,6 @@ fn octonion_dense_expand_kernel(
 #[cube(launch)]
 fn octonion_dense_contract_dw_f16_kernel(
     dense_grad: &CubeTensor<f16>,
-    sign_masks: &CubeTensor<i32>,
     compact_grad: &mut CubeTensor<f32>,
     in_groups: u32,
     out_groups: u32,
@@ -190,7 +169,16 @@ fn octonion_dense_contract_dw_f16_kernel(
         let rem = index % group_size;
         let out_group = rem / in_groups as usize;
         let in_group = rem % in_groups as usize;
-        let sign_mask = sign_masks[m] as u32;
+        let sign_mask = match m as u32 {
+            0 => 0u32,
+            1 => 106u32,
+            2 => 198u32,
+            3 => 172u32,
+            4 => 30u32,
+            5 => 116u32,
+            6 => 216u32,
+            _ => 178u32,
+        };
         let mut sum = 0.0f32;
         for j in 0..8usize {
             let output_component = m ^ j;
@@ -235,19 +223,6 @@ fn materialize_cuda_2d(
         .client
         .clone()
         .resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
-}
-
-fn materialize_cuda_1d_int(
-    tensor: Tensor<1, Int>,
-) -> Result<burn_cubecl::tensor::CubeTensor, DenseExpansionError> {
-    let primitive = tensor
-        .without_autodiff()
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| DenseExpansionError::Backend(format!("{error:?}")))?;
-    Ok(primitive
-        .client
-        .clone()
-        .resolve_tensor_int::<burn_cubecl::CubeBackend>(primitive))
 }
 
 fn check_tiled(_msg: &'static str) -> Result<(), DenseExpansionError> {
