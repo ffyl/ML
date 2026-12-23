@@ -19,6 +19,7 @@ struct Options {
     exclude_weight_decay: bool,
     allow_resume_lr_change: bool,
     tie_weights: bool,
+    gradient_checkpointing: bool,
     seed: u64,
 }
 
@@ -62,6 +63,8 @@ struct RunConfig {
     initialization: String,
     #[serde(default)]
     tie_weights: bool,
+    #[serde(default)]
+    gradient_checkpointing: bool,
     resumed_from: Option<String>,
     #[serde(default)]
     precision: String,
