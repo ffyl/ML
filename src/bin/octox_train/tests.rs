@@ -169,7 +169,7 @@ mod stage7_tests {
         let loss = model.next_token_loss(logits, batch)?;
         let loss_for_value = loss.clone();
         let gradients = loss.backward();
-        let norm = gradient_norm(&model, &gradients, false)?;
+        let norm = gradient_norm(&model, &gradients, &HashSet::new())?;
         // The norm read synchronizes the device, so fetch the loss afterward.
         let loss_value = read_float_scalar(loss_for_value)?;
         let gradients = GradientsParams::from_grads(gradients, &model);
