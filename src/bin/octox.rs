@@ -28,10 +28,12 @@ use ratatui::{
 };
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Settings {
     data: String, output: String, batch: usize, epochs: usize, lr: f64,
     warmup: usize, val_interval: usize, val_batches: usize, seed: u64,
     tied: bool, checkpoint: bool, kernel: String,
+    moe: bool, moe_experts: usize, moe_start_layer: usize,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -41,6 +43,7 @@ impl Default for Settings {
             batch: 16, epochs: 1, lr: 0.001, warmup: 500,
             val_interval: 1000, val_batches: 32, seed: 12345,
             tied: true, checkpoint: true, kernel: "dense_fp16_cublas".into(),
+            moe: false, moe_experts: 4, moe_start_layer: 2,
         }
     }
 }
@@ -70,7 +73,7 @@ fn data_info(path: &str) -> Result<DataInfo, String> {
     }
     Ok(d)
 }
-fn model_parameter_count(data: &DataInfo, tied_embeddings: bool) -> u64 {
+fn model_parameter_count(data: &DataInfo, tied_embeddings: bool, settings: &Settings) -> u64 {
     let d_model = trainer::D_MODEL as u64;
     let d_ff = trainer::D_FF as u64;
     let layers = trainer::LAYERS as u64;
@@ -93,7 +96,21 @@ fn model_parameter_count(data: &DataInfo, tied_embeddings: bool) -> u64 {
     let lm_head = if tied_embeddings { 0 } else { vocab * d_model };
     let final_norm = d_model;
 
-    token_embeddings + position_embeddings + lm_head + layers * block_parameters + final_norm
+    let dense_total = token_embeddings + position_embeddings + lm_head + layers * block_parameters + final_norm;
+    if settings.moe {
+        let moe_layers = trainer::LAYERS.saturating_sub(settings.moe_start_layer) as u64;
+        let extra_experts = settings.moe_experts.saturating_sub(1) as u64;
+        let router = d_model * settings.moe_experts as u64 + settings.moe_experts as u64;
+        dense_total + moe_layers * (extra_experts * (ffn_expand + ffn_contract) + router)
+    } else { dense_total }
+}
+
+fn model_active_parameter_count(data: &DataInfo, tied_embeddings: bool, settings: &Settings) -> u64 {
+    let dense_settings = Settings { moe: false, ..settings.clone() };
+    let base = model_parameter_count(data, tied_embeddings, &dense_settings);
+    if !settings.moe { return base; }
+    let router_per_layer = trainer::D_MODEL as u64 * settings.moe_experts as u64 + settings.moe_experts as u64;
+    base + trainer::LAYERS.saturating_sub(settings.moe_start_layer) as u64 * router_per_layer
 }
 
 fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> {
@@ -123,7 +140,10 @@ fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> 
                 && config.get("heads").and_then(|v| v.as_u64()) == Some(trainer::HEADS as u64)
                 && config.get("tie_weights").and_then(|v| v.as_bool()) == Some(settings.tied)
                 && config.get("gradient_checkpointing").and_then(|v| v.as_bool()) == Some(settings.checkpoint)
-                && config.get("octonion_forward_kernel").and_then(|v| v.as_str()) == Some(settings.kernel.as_str());
+                && config.get("octonion_forward_kernel").and_then(|v| v.as_str()) == Some(settings.kernel.as_str())
+                && config.get("moe_enabled").and_then(|v| v.as_bool()).unwrap_or(false) == settings.moe
+                && config.get("moe_experts").and_then(|v| v.as_u64()).unwrap_or(4) == settings.moe_experts as u64
+                && config.get("moe_start_layer").and_then(|v| v.as_u64()).unwrap_or(0) == if settings.moe { settings.moe_start_layer as u64 } else { 0 };
             if !matches { continue; }
 
             let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -187,6 +207,7 @@ fn toggle(settings: &mut Settings, selected: usize) {
         },
         10 => settings.tied = !settings.tied,
         11 => settings.checkpoint = !settings.checkpoint,
+        12 => settings.moe = !settings.moe,
         _ => {}
     }
 }
@@ -204,12 +225,15 @@ fn setting_rows(s: &Settings) -> Vec<(&'static str, String)> {
         ("Forward kernel", s.kernel.clone()),
         ("Tied embeddings", if s.tied { "ON" } else { "OFF" }.into()),
         ("Activation checkpointing", if s.checkpoint { "BALANCED" } else { "OFF" }.into()),
+        ("Sparse MoE", if s.moe { "TOP-1 ON" } else { "OFF" }.into()),
+        ("MoE experts", s.moe_experts.to_string()),
+        ("First MoE layer (0-based)", s.moe_start_layer.to_string()),
     ]
 }
 fn edit_setting(settings: &mut Settings, index: usize, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
     let rows = setting_rows(settings);
     let Some((label, current)) = rows.get(index) else { return Ok(()); };
-    if index >= 9 {
+    if index >= 9 && index != 13 && index != 14 {
         toggle(settings, index);
         return Ok(());
     }
@@ -242,6 +266,8 @@ fn edit_setting(settings: &mut Settings, index: usize, terminal: &mut Terminal<C
                         6 => if let Ok(v) = value.parse() { settings.val_interval = v; },
                         7 => if let Ok(v) = value.parse() { settings.val_batches = v; },
                         8 => if let Ok(v) = value.parse() { settings.seed = v; },
+                        13 => if let Ok(v) = value.parse::<usize>() { if (2..=16).contains(&v) { settings.moe_experts = v; } },
+                        14 => if let Ok(v) = value.parse::<usize>() { settings.moe_start_layer = v; },
                         _ => {}
                     }
                     break;
@@ -668,9 +694,12 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
 
     let model = match data_info(&settings.data) {
         Ok(d) => {
-            let parameters = model_parameter_count(&d, settings.tied);
+            let parameters = model_parameter_count(&d, settings.tied, settings);
+            let active_parameters = model_active_parameter_count(&d, settings.tied, settings);
             vec![
-                Line::from(format!("Trainable params  {}", fmt(parameters))),
+                Line::from(format!("Total params      {}", fmt(parameters))),
+                Line::from(format!("Active params/token {}", fmt(active_parameters))),
+                Line::from(format!("MoE               {}", if settings.moe { format!("Top-1 / {} experts / layers {}..{}", settings.moe_experts, settings.moe_start_layer, trainer::LAYERS - 1) } else { "OFF".into() })),
                 Line::from(format!("FP32 model weights {}", human_bytes(parameters.saturating_mul(4)))),
                 Line::from(format!("FP16 equivalent   {}", human_bytes(parameters.saturating_mul(2)))),
                 Line::from(format!("D model / FFN     {} / {}", trainer::D_MODEL, trainer::D_FF)),
@@ -936,12 +965,14 @@ fn launch(settings: &Settings, terminal: &mut Terminal<CrosstermBackend<io::Stdo
     if !(1..=100).contains(&settings.epochs) { return Err("epochs must be 1..=100".into()); }
     if !settings.lr.is_finite() || settings.lr <= 0.0 { return Err("learning rate must be positive".into()); }
     if settings.kernel == "dense_fp16_cublas" && !cfg!(feature = "cublas-gemm") { return Err("binary lacks cublas-gemm feature".into()); }
+    if settings.moe && (!(2..=16).contains(&settings.moe_experts) || settings.moe_start_layer >= trainer::LAYERS) { return Err("MoE requires 2..=16 experts and a valid first layer".into()); }
     let steps_per_epoch = d.windows.div_ceil(settings.batch as u64) as usize;
     let total_steps = steps_per_epoch * settings.epochs;
     let exe=env::current_exe().map_err(|e|e.to_string())?;
     let mut args=vec!["--cli-internal".into(),"--data-dir".into(),settings.data.clone(),"--output-dir".into(),settings.output.clone(),"--epochs".into(),settings.epochs.to_string(),"--batch-size".into(),settings.batch.to_string(),"--lr".into(),settings.lr.to_string(),"--warmup-steps".into(),settings.warmup.to_string(),"--validation-interval".into(),settings.val_interval.to_string(),"--validation-batches".into(),settings.val_batches.to_string(),"--seed".into(),settings.seed.to_string()];
     if settings.tied { args.push("--tie-weights".into()); }
     if settings.checkpoint { args.extend(["--gradient-checkpointing".into(),"balanced".into()]); }
+    if settings.moe { args.push("--moe".into()); args.extend(["--moe-experts".into(), settings.moe_experts.to_string(), "--moe-start-layer".into(), settings.moe_start_layer.to_string()]); }
     let start_wall=std::time::SystemTime::now();
     let mut child=Command::new("setsid").arg(exe).args(args).env("OCTOX_OCTONION_FORWARD_KERNEL",&settings.kernel)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
@@ -1018,7 +1049,7 @@ fn tui() -> Result<(), String> {
                 }
             }
             KeyCode::Up => selected = selected.saturating_sub(1),
-            KeyCode::Down => selected = (selected + 1).min(11),
+            KeyCode::Down => selected = (selected + 1).min(14),
             KeyCode::Enter => {
                 edit_setting(&mut settings, selected, &mut terminal).map_err(|e| e.to_string())?;
                 save(&settings);
