@@ -29,11 +29,13 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     if octonion_forward_kernel != "baseline"
         && octonion_forward_kernel != "tiled"
         && octonion_forward_kernel != "dense_fp16"
+        && octonion_forward_kernel != "dense_bf16"
         && !(cfg!(feature = "cublas-gemm")
-            && octonion_forward_kernel == "dense_fp16_cublas")
+            && (octonion_forward_kernel == "dense_fp16_cublas"
+                || octonion_forward_kernel == "dense_bf16_cublas"))
     {
         return Err(
-            "OCTOX_OCTONION_FORWARD_KERNEL must be baseline, tiled, dense_fp16, or (with cublas-gemm) dense_fp16_cublas"
+            "OCTOX_OCTONION_FORWARD_KERNEL must be baseline, tiled, dense_fp16, dense_bf16, or a cublas variant when cublas-gemm is enabled"
                 .into(),
         );
     }
@@ -48,8 +50,9 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     if octonion_dw_kernel != "baseline"
         && octonion_dw_kernel != "tiled"
         && octonion_dw_kernel != "dense_fp16"
+        && octonion_dw_kernel != "dense_bf16"
     {
-        return Err("OCTOX_OCTONION_DW_KERNEL must be baseline, tiled, or dense_fp16".into());
+        return Err("OCTOX_OCTONION_DW_KERNEL must be baseline, tiled, dense_fp16, or dense_bf16".into());
     }
     let manifest = load_manifest(&options.data_dir)?;
     if manifest.vocabulary_size != VOCAB_SIZE
@@ -143,7 +146,11 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
             .resume_from
             .as_ref()
             .map(|path| path.display().to_string()),
-        precision: "FP32".to_owned(),
+        precision: if octonion_forward_kernel.contains("bf16") || octonion_dw_kernel == "dense_bf16" {
+            "FP32 master weights/optimizer; BF16 Octonion GEMM operands; FP32 GEMM accumulation/output".to_owned()
+        } else {
+            "FP32".to_owned()
+        },
         model_record_version: 2,
         architecture: if options.moe_enabled {
             format!("decoder-only; shared Octonion attention; Top-1 sparse MoE FFN; {} experts in layers {}..{}; load-balancing coefficient=0.01; {}", options.moe_experts, options.moe_start_layer, LAYERS - 1, if options.tie_weights { "tied FP32 LM projection" } else { "independent dense bias-free LM head" })
