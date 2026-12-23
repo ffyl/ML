@@ -582,15 +582,18 @@ fn octonion_forward_selected(
     Ok(octonion_forward_selected_with_cache(input, weights)?.0)
 }
 
+pub(crate) fn selected_forward_kernel() -> &'static str {
+    static FORWARD_KERNEL: OnceLock<String> = OnceLock::new();
+    FORWARD_KERNEL
+        .get_or_init(|| resolve_kernel_str(std::env::var("OCTOX_OCTONION_FORWARD_KERNEL")))
+        .as_str()
+}
+
 pub(crate) fn octonion_forward_selected_with_cache(
     input: Tensor<2>,
     weights: Tensor<3>,
 ) -> Result<(Tensor<2>, Option<Tensor<2>>, Option<Tensor<2>>), OctonionKernelError> {
-    static FORWARD_KERNEL: OnceLock<String> = OnceLock::new();
-    match FORWARD_KERNEL
-        .get_or_init(|| resolve_kernel_str(std::env::var("OCTOX_OCTONION_FORWARD_KERNEL")))
-        .as_str()
-    {
+    match selected_forward_kernel() {
         "tiled" => Ok((octonion_forward_cuda_tiled(input, weights)?, None, None)),
         "dense_fp16" => {
             let (output, dense_weights, input_f16) = octonion_forward_cuda_dense_fp16_cached(input, weights)?;

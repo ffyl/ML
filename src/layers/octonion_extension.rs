@@ -89,6 +89,7 @@ pub fn octonion_forward_fusion(
         || in_groups == 0
         || out_groups == 0
         || in_groups.checked_mul(8) != Some(in_features)
+        || out_groups.checked_mul(8).is_none()
     {
         return Err(OctonionKernelError::InvalidShape);
     }
@@ -169,14 +170,70 @@ impl OctonionExtension for CubeBackend {
 }
 
 fn selected_dense_forward() -> bool {
-    use std::sync::OnceLock;
-    static FORWARD_KERNEL: OnceLock<String> = OnceLock::new();
-    let selected = FORWARD_KERNEL
-        .get_or_init(|| crate::layers::octonion_cubecl::resolve_kernel_str(
-            std::env::var("OCTOX_OCTONION_FORWARD_KERNEL")
-        ))
-        .as_str();
-    selected == "dense_fp16" || (cfg!(feature = "cublas-gemm") && selected == "dense_fp16_cublas")
+    let selected = crate::layers::octonion_cubecl::selected_forward_kernel();
+    selected == "dense_fp16"
+        || (cfg!(feature = "cublas-gemm") && selected == "dense_fp16_cublas")
+}
+
+impl<B: OctonionExtension, C: CheckpointStrategy> OctonionExtension for Autodiff<B, C> {
+    fn octonion_forward(
+        input: FloatTensor<Self>,
+        weights: FloatTensor<Self>,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct OctonionBackward;
+
+        impl<B: OctonionExtension> Backward<B, 2> for OctonionBackward {
+            type State = (NodeId, NodeId);
+
+            fn backward(
+                self,
+                ops: Ops<Self::State, 2>,
+                grads: &mut Gradients,
+                checkpointer: &mut Checkpointer,
+            ) {
+                let [input_node, weights_node] = ops.parents;
+                let (input_id, weights_id) = ops.state;
+                let input: FloatTensor<B> = checkpointer.retrieve_node_output(input_id);
+                let weights: FloatTensor<B> = checkpointer.retrieve_node_output(weights_id);
+                let grad = grads.consume::<B>(&ops.node);
+
+                let grad_input = B::octonion_backward_dx(grad.clone(), weights);
+                let grad_weights = B::octonion_backward_dw(input, grad);
+
+                if let Some(node) = input_node {
+                    grads.register::<B>(node.id, grad_input);
+                }
+                if let Some(node) = weights_node {
+                    grads.register::<B>(node.id, grad_weights);
+                }
+            }
+        }
+
+        match OctonionBackward
+            .prepare::<C>([input.node(), weights.node()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(mut prep) => {
+                let input_id = prep.checkpoint(&input);
+                let weights_id = prep.checkpoint(&weights);
+                let output = B::octonion_forward(
+                    input.primitive().clone(),
+                    weights.primitive().clone(),
+                );
+                prep.finish((input_id, weights_id), output)
+            }
+            OpsKind::UnTracked(prep) => {
+                let output = B::octonion_forward(input.into_primitive(), weights.into_primitive());
+                prep.finish(output)
+            }
+        }
+    }
+}fn selected_dense_forward() -> bool {
+    let selected = crate::layers::octonion_cubecl::selected_forward_kernel();
+    selected == "dense_fp16"
+        || (cfg!(feature = "cublas-gemm") && selected == "dense_fp16_cublas")
 }
 
 impl<B: OctonionExtension, C: CheckpointStrategy> OctonionExtension for Autodiff<B, C> {
