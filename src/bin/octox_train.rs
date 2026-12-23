@@ -17,7 +17,8 @@ use burn::{
 use octox::{
     data::wiki::{DatasetSplit, PAD_ID, SPLIT_SEED, VOCAB_SIZE, load_dataset, load_manifest},
     models::transformer::{
-        OctonionTransformer, OctonionTransformerConfig, load_transformer_checkpoint,
+        MatrixKernel, OctonionTransformer, OctonionTransformerConfig,
+        load_transformer_checkpoint_with_matrix_kernel,
     },
     training::TokenWeightedLoss,
 };
