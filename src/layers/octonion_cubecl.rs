@@ -838,7 +838,7 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
                             out_features_i32,
                             &beta as *const f32 as *const std::ffi::c_void,
                             output_ptr as usize as *mut std::ffi::c_void,
-                            cudarc::cublas::sys::cudaDataType::CUDA_R_32F,
+                            cudarc::cublas::sys::cudaDataType::CUDA_R_16F,
                             in_features_i32,
                             cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                             cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
@@ -1051,7 +1051,9 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
             i32::try_from(out_features).map_err(|_| OctonionKernelError::DimensionOverflow)?;
 
         let device = input_f16.device().without_autodiff();
-        let output = Tensor::<2>::empty([out_features, in_features], &device);
+        // The dense contraction kernel consumes an FP16 dense gradient.
+        // Keep the GEMM output FP16 while accumulating products in FP32.
+        let output = Tensor::<2>::empty([out_features, in_features], &device).cast(DType::F16);
         let input_cuda = materialize_cuda_2d(input_f16)?;
         let grad_cuda = materialize_cuda_2d(grad.cast(DType::F16))?;
         let output_cuda = materialize_cuda_2d(output.clone())?;
@@ -1064,7 +1066,7 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
             };
         if input_cuda.dtype != DType::F16
             || grad_cuda.dtype != DType::F16
-            || output_cuda.dtype != DType::F32
+            || output_cuda.dtype != DType::F16
             || !is_contiguous(&input_cuda, batch, in_features)
             || !is_contiguous(&grad_cuda, batch, out_features)
             || !is_contiguous(&output_cuda, out_features, in_features)
