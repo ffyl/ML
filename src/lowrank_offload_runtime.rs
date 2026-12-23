@@ -1191,12 +1191,25 @@ impl OffloadedLowRankModel {
         .detach();
         let causal_mask = generate_autoregressive_mask(batch, seq_len, device);
 
-        // Save only block input activations in CPU RAM (activation checkpointing).
-        // Enqueue each checkpoint D2H asynchronously so it overlaps with the next
-        // block's forward compute on `compute_stream`.
-        let mut pending_checkpoints: Vec<PendingD2H> = Vec::with_capacity(n_layers);
+        // Save only block input activations (activation checkpointing).
+        // By default, stream checkpoints to CPU RAM asynchronously. With
+        // `OCTOX_OFFLOAD_GPU_CKPT=1`, keep detached `h_in` tensors on GPU to avoid
+        // large PCIe roundtrips when VRAM headroom permits.
+        let gpu_ckpt = matches!(
+            std::env::var("OCTOX_OFFLOAD_GPU_CKPT").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+        );
+        let mut pending_checkpoints: Vec<PendingD2H> = Vec::new();
+        let mut checkpoints_gpu: Vec<Tensor<3>> = Vec::new();
+        if gpu_ckpt {
+            checkpoints_gpu.reserve(n_layers);
+        } else {
+            pending_checkpoints.reserve(n_layers);
+        }
         for layer in 0..n_layers {
-            {
+            if gpu_ckpt {
+                checkpoints_gpu.push(hidden.clone().detach());
+            } else {
                 let cuda = self.cuda.as_mut().expect("cuda initialized");
                 pending_checkpoints.push(enqueue_d2h_t3(cuda, hidden.clone())?);
             }
@@ -1374,31 +1387,50 @@ impl OffloadedLowRankModel {
 
         // Drain any remaining forward activation checkpoint D2H events into CPU RAM
         // right before block backward begins reusing the D2H pinned buffer pool.
-        let mut checkpoints_cpu: Vec<Vec<f32>> = Vec::with_capacity(n_layers);
+        let mut checkpoints_cpu: Vec<Vec<f32>> = Vec::with_capacity(pending_checkpoints.len());
         {
             let cuda = self.cuda.as_mut().expect("cuda initialized");
             if let Some(t0) = t_head_bwd {
                 cuda.profile.head_bwd_ms += t0.elapsed().as_secs_f64() * 1000.0;
             }
-            let t_ckpt = if cuda.profile.enabled {
-                Some(Instant::now())
-            } else {
-                None
-            };
-            for pending in pending_checkpoints {
-                checkpoints_cpu.push(cuda.finish_d2h_vec(pending)?);
-            }
-            if let Some(t0) = t_ckpt {
-                cuda.profile.ckpt_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            if !pending_checkpoints.is_empty() {
+                let t_ckpt = if cuda.profile.enabled {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                for pending in pending_checkpoints {
+                    checkpoints_cpu.push(cuda.finish_d2h_vec(pending)?);
+                }
+                if let Some(t0) = t_ckpt {
+                    cuda.profile.ckpt_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                }
             }
         }
 
         // 2b. Per-block recomputation & backward in reverse order (L-1 ..= 0).
         for layer in (0..n_layers).rev() {
             let t_admit = if prof_on { Some(Instant::now()) } else { None };
-            let h_in_cpu = checkpoints_cpu.pop().expect("checkpoint per layer");
             let meta = self.blocks[layer].clone();
-            let (h_in_var, attn_g_var, ffn_g_var) = {
+            let (h_in_var, attn_g_var, ffn_g_var) = if gpu_ckpt {
+                let h_in = checkpoints_gpu
+                    .pop()
+                    .expect("gpu checkpoint per layer")
+                    .require_grad();
+                let cuda = self.cuda.as_mut().expect("cuda initialized");
+                let ag = cuda
+                    .upload_f32_async(
+                        &meta.attention_norm.values,
+                        [meta.attention_norm.shape[0]],
+                        device,
+                    )?
+                    .require_grad();
+                let fg = cuda
+                    .upload_f32_async(&meta.ffn_norm.values, [meta.ffn_norm.shape[0]], device)?
+                    .require_grad();
+                (h_in, ag, fg)
+            } else {
+                let h_in_cpu = checkpoints_cpu.pop().expect("checkpoint per layer");
                 let cuda = self.cuda.as_mut().expect("cuda initialized");
                 let h_in = cuda
                     .upload_f32_async(&h_in_cpu, [batch, seq_len, d_model], device)?
