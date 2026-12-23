@@ -108,6 +108,8 @@ fn print_usage() {
     println!(
         "Usage:\n  octox_data prepare [--input wiki_en_train.txt] \
          [--output data/processed/wiki_en] [--seq-len 128]\n  \
-         octox_data verify [--input data/processed/wiki_en]"
+         octox_data prepare-custom --input corpus.txt --output data/processed/custom \
+         [--seq-len 128] [--validation-docs 900] [--vocab-size 8192] [--seed 20260326]\n  \
+         octox_data verify [--input data/processed/custom]"
     );
 }
