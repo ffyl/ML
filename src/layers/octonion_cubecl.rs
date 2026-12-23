@@ -250,9 +250,7 @@ fn octonion_forward_cuda_dense_fp16_cublas_cached(
             })
         })
         .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
-    let gemm_result = server_result
-        .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
-    gemm_result.map_err(OctonionKernelError::BackendConversion)?;
+    server_result.map_err(OctonionKernelError::BackendConversion)?;
 
     Ok((output, dense, input_f16))
 }
@@ -1279,7 +1277,6 @@ fn octonion_forward_tensor_core_kernel(
     }
 }
 
-#[cfg(feature = "fusion")]
 pub fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
     let primitive = tensor
         .try_into_primitive::<Cuda>()
@@ -1287,26 +1284,11 @@ pub fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::Cub
     Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
 }
 
-#[cfg(not(feature = "fusion"))]
-pub fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
-    tensor
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))
-}
-
-#[cfg(feature = "fusion")]
 pub fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
     let primitive = tensor
         .try_into_primitive::<Cuda>()
         .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
     Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
-}
-
-#[cfg(not(feature = "fusion"))]
-pub fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
-    tensor
-        .try_into_primitive::<Cuda>()
-        .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))
 }
 
 fn check_tiled_cubecl(_name: &'static str) -> Result<(), OctonionKernelError> {
