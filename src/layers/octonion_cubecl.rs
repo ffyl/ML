@@ -600,7 +600,7 @@ fn octonion_forward_selected(
     Ok(octonion_forward_selected_with_cache(input, weights)?.0)
 }
 
-fn octonion_forward_selected_with_cache(
+pub(crate) fn octonion_forward_selected_with_cache(
     input: Tensor<2>,
     weights: Tensor<3>,
 ) -> Result<(Tensor<2>, Option<Tensor<2>>, Option<Tensor<2>>), OctonionKernelError> {
