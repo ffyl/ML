@@ -4,7 +4,7 @@ mod trainer;
 use std::{
     env, fs,
     io,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -252,13 +252,14 @@ fn render_checkpoint_manager(frame: &mut Frame, output_dir: &Path, entries: &[Ch
         ])).block(Block::default().borders(Borders::BOTTOM)), outer[0]);
 
     let total = entries.iter().fold(0u64, |sum, item| sum.saturating_add(item.size_bytes));
+    let content = Layout::default().direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(3)]).split(outer[1]);
     let info = vec![
         Line::from(vec![Span::styled("Output: ", Style::default().fg(Color::Cyan)), Span::raw(output_dir.display().to_string())]),
         Line::from(format!("Checkpoints: {}    Total size: {}", entries.len(), human_bytes(total))),
     ];
-    frame.render_widget(Paragraph::new(info).block(Block::default().title(" STORAGE ").borders(Borders::ALL)), outer[1]);
-    let list_area = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Min(3)]).split(outer[1])[0];
+    frame.render_widget(Paragraph::new(info).block(Block::default().title(" STORAGE ").borders(Borders::ALL)), content[0]);
+    let list_area = content[1];
     let items = if entries.is_empty() {
         vec![ListItem::new("No checkpoints found in this output directory.")]
     } else {
@@ -330,6 +331,17 @@ fn checkpoint_manager(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, out
                         message = "Refusing to remove a non-directory checkpoint path.".into();
                     } else {
                         fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+                        let summary_path = output_dir.join("summary.json");
+                        if let Ok(raw) = fs::read_to_string(&summary_path) {
+                            if let Ok(mut summary) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                if let Some(inventory) = summary.get_mut("checkpoint_inventory").and_then(|v| v.as_array_mut()) {
+                                    inventory.retain(|item| item.get("step").and_then(|v| v.as_u64()) != Some(step as u64));
+                                    if let Ok(updated) = serde_json::to_vec_pretty(&summary) {
+                                        let _ = fs::write(&summary_path, updated);
+                                    }
+                                }
+                            }
+                        }
                         message = format!("Deleted checkpoint-{:06}; freed approximately {}.", step, size);
                         entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
                         selected = selected.min(entries.len().saturating_sub(1));
