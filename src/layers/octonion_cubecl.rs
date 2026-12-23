@@ -954,12 +954,13 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
     if grad.dtype() != DType::F32 {
         return Err(OctonionKernelError::UnsupportedDType("grad"));
     }
-    if dense_weights.dtype() != DType::F16 {
+    let compute_dtype = dense_weights.dtype();
+    if compute_dtype != DType::F16 && compute_dtype != DType::BF16 {
         return Err(OctonionKernelError::UnsupportedDType("dense weights"));
     }
     #[cfg(not(feature = "cublas-gemm"))]
     {
-        return Ok(grad.cast(DType::F16).matmul(dense_weights).cast(DType::F32));
+        return Ok(grad.cast(compute_dtype).matmul(dense_weights).cast(DType::F32));
     }
 
     #[cfg(feature = "cublas-gemm")]
@@ -976,7 +977,7 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
         let fallback_grad = grad.clone();
         let fallback_weights = dense_weights.clone();
         let device = grad.device().without_autodiff();
-        let grad_f16 = grad.cast(DType::F16);
+        let grad_f16 = grad.cast(compute_dtype);
         let output = Tensor::<2>::empty([batch, in_features], &device);
         let grad_cuda = materialize_cuda_2d(grad_f16)?;
         let weights_cuda = materialize_cuda_2d(dense_weights)?;
@@ -987,8 +988,8 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
             let strides = tensor.meta.strides();
             shape[0] == rows && shape[1] == cols && strides[0] == cols && strides[1] == 1
         };
-        if grad_cuda.dtype != DType::F16
-            || weights_cuda.dtype != DType::F16
+        if grad_cuda.dtype != compute_dtype
+            || weights_cuda.dtype != compute_dtype
             || output_cuda.dtype != DType::F32
             || !is_contiguous(&grad_cuda, batch, out_features)
             || !is_contiguous(&weights_cuda, out_features, in_features)
@@ -997,10 +998,16 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
             // Same FP16-input / FP32-output operation as cuBLAS, dispatched
             // through CubeCL so it can handle non-contiguous storage layouts.
             return Ok(fallback_grad
-                .cast(DType::F16)
+                .cast(compute_dtype)
                 .matmul(fallback_weights)
                 .cast(DType::F32));
         }
+
+        let cublas_dtype = if compute_dtype == DType::BF16 {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_16BF
+        } else {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_16F
+        };
 
         // Row-major dX[B,K] = grad[B,N] * W[N,K]. In column-major form,
         // dX^T[K,B] = W^T[K,N] * grad^T[N,B]; row-major buffers are already
@@ -1030,10 +1037,10 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
                             out_features_i32,
                             &alpha as *const f32 as *const std::ffi::c_void,
                             weights_ptr as usize as *const std::ffi::c_void,
-                            cudarc::cublas::sys::cudaDataType::CUDA_R_16F,
+                            cublas_dtype,
                             in_features_i32,
                             grad_ptr as usize as *const std::ffi::c_void,
-                            cudarc::cublas::sys::cudaDataType::CUDA_R_16F,
+                            cublas_dtype,
                             out_features_i32,
                             &beta as *const f32 as *const std::ffi::c_void,
                             output_ptr as usize as *mut std::ffi::c_void,
@@ -1067,6 +1074,14 @@ pub fn octonion_backward_dw_cuda(
         .as_str()
     {
         "tiled" => return octonion_backward_dw_cuda_tiled(input, grad),
+        "dense_bf16" => {
+            let [_, in_features] = input.dims();
+            let [_, out_features] = grad.dims();
+            let in_groups = in_features / 8;
+            let out_groups = out_features / 8;
+            let input_bf16 = input.cast(DType::BF16);
+            return octonion_backward_dw_dense_bf16_cuda(input_bf16, grad, out_groups, in_groups);
+        }
         "dense_fp16" => {
             let [_, in_features] = input.dims();
             let [_, out_features] = grad.dims();
@@ -1204,6 +1219,17 @@ pub fn octonion_backward_dw_cuda_tiled(
 
 /// Computes compact dW by FP16 dense GEMM followed by the exact octonion
 /// contraction. The result and optimizer-facing gradients remain FP32.
+
+/// BF16 variant of the dense octonion weight-gradient path.
+pub fn octonion_backward_dw_dense_bf16_cuda(
+    input_bf16: Tensor<2>,
+    grad: Tensor<2>,
+    out_groups: usize,
+    in_groups: usize,
+) -> Result<Tensor<3>, OctonionKernelError> {
+    octonion_backward_dw_dense_fp16_cuda(input_bf16, grad, out_groups, in_groups)
+}
+
 pub fn octonion_backward_dw_dense_fp16_cuda(
     input_f16: Tensor<2>,
     grad: Tensor<2>,
@@ -1224,17 +1250,22 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
     if input_f16.device() != grad.device() {
         return Err(OctonionKernelError::DeviceMismatch);
     }
-    if input_f16.dtype() != DType::F16 {
-        return Err(OctonionKernelError::UnsupportedDType("input_f16"));
+    let compute_dtype = input_f16.dtype();
+    if compute_dtype != DType::F16 && compute_dtype != DType::BF16 {
+        return Err(OctonionKernelError::UnsupportedDType("low-precision input"));
     }
     if grad.dtype() != DType::F32 {
         return Err(OctonionKernelError::UnsupportedDType("grad"));
     }
     #[cfg(not(feature = "cublas-gemm"))]
     {
-        let dense_grad = grad.cast(DType::F16).transpose().matmul(input_f16);
-        return octonion_dense_contract_dw_f16_cuda(dense_grad, out_groups, in_groups)
-            .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
+        let dense_grad = grad.cast(compute_dtype).transpose().matmul(input_f16);
+        let contracted = if compute_dtype == DType::BF16 {
+            octonion_dense_contract_dw_bf16_cuda(dense_grad, out_groups, in_groups)
+        } else {
+            octonion_dense_contract_dw_f16_cuda(dense_grad, out_groups, in_groups)
+        };
+        return contracted.map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
     }
 
     #[cfg(feature = "cublas-gemm")]
@@ -1253,9 +1284,9 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
 
         // The dense contraction kernel consumes an FP16 dense gradient.
         // Keep the GEMM output FP16 while accumulating products in FP32.
-        let output = Tensor::<2>::empty([out_features, in_features], (&device, DType::F16));
+        let output = Tensor::<2>::empty([out_features, in_features], (&device, compute_dtype));
         let input_cuda = materialize_cuda_2d(input_f16)?;
-        let grad_cuda = materialize_cuda_2d(grad.cast(DType::F16))?;
+        let grad_cuda = materialize_cuda_2d(grad.cast(compute_dtype))?;
         let output_cuda = materialize_cuda_2d(output.clone())?;
 
         let is_contiguous = |tensor: &burn_cubecl::tensor::CubeTensor, rows: usize, cols: usize| {
@@ -1263,9 +1294,9 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
             let strides = tensor.meta.strides();
             shape[0] == rows && shape[1] == cols && strides[0] == cols && strides[1] == 1
         };
-        if input_cuda.dtype != DType::F16
-            || grad_cuda.dtype != DType::F16
-            || output_cuda.dtype != DType::F16
+        if input_cuda.dtype != compute_dtype
+            || grad_cuda.dtype != compute_dtype
+            || output_cuda.dtype != compute_dtype
             || !is_contiguous(&input_cuda, batch, in_features)
             || !is_contiguous(&grad_cuda, batch, out_features)
             || !is_contiguous(&output_cuda, out_features, in_features)
@@ -1273,12 +1304,22 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
             // Match the non-cuBLAS path: form the FP16 dense gradient with
             // CubeCL, then run the same octonion contraction kernel.
             let dense_grad = fallback_grad
-                .cast(DType::F16)
+                .cast(compute_dtype)
                 .transpose()
                 .matmul(fallback_input);
-            return octonion_dense_contract_dw_f16_cuda(dense_grad, out_groups, in_groups)
-                .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
+            let contracted = if compute_dtype == DType::BF16 {
+                octonion_dense_contract_dw_bf16_cuda(dense_grad, out_groups, in_groups)
+            } else {
+                octonion_dense_contract_dw_f16_cuda(dense_grad, out_groups, in_groups)
+            };
+            return contracted.map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
         }
+
+        let cublas_dtype = if compute_dtype == DType::BF16 {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_16BF
+        } else {
+            cudarc::cublas::sys::cudaDataType::CUDA_R_16F
+        };
 
         // Row-major dense_grad[N,K] = grad[B,N]^T * input[B,K].
         // In column-major form: dense_grad^T[K,N] = input^T[K,B] * grad[B,N].
@@ -1307,14 +1348,14 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
                             batch_i32,
                             &alpha as *const f32 as *const std::ffi::c_void,
                             input_ptr as usize as *const std::ffi::c_void,
-                            cudarc::cublas::sys::cudaDataType::CUDA_R_16F,
+                            cublas_dtype,
                             in_features_i32,
                             grad_ptr as usize as *const std::ffi::c_void,
-                            cudarc::cublas::sys::cudaDataType::CUDA_R_16F,
+                            cublas_dtype,
                             out_features_i32,
                             &beta as *const f32 as *const std::ffi::c_void,
                             output_ptr as usize as *mut std::ffi::c_void,
-                            cudarc::cublas::sys::cudaDataType::CUDA_R_16F,
+                            cublas_dtype,
                             in_features_i32,
                             cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                             cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
@@ -1326,8 +1367,12 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
             .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
         server_result.map_err(OctonionKernelError::BackendConversion)?;
 
-        octonion_dense_contract_dw_f16_cuda(output, out_groups, in_groups)
-            .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))
+        let contracted = if compute_dtype == DType::BF16 {
+            octonion_dense_contract_dw_bf16_cuda(output, out_groups, in_groups)
+        } else {
+            octonion_dense_contract_dw_f16_cuda(output, out_groups, in_groups)
+        };
+        contracted.map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))
     }
 }
 
