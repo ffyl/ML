@@ -714,6 +714,9 @@ pub fn load_transformer_checkpoint_with_matrix_kernel(
                 ffn_expand: block.ffn_expand.octonion.expect("Octonion model has Octonion FFN expand"),
                 ffn_contract: block.ffn_contract.octonion.expect("Octonion model has Octonion FFN contract"),
                 activation: block.activation,
+                d_model: block.d_model,
+                n_heads: block.n_heads,
+                head_dim: block.head_dim,
                 moe_router: block.moe_router,
                 moe_extra_experts: block.moe_extra_experts.into_iter().map(|expert| LegacyV2OctonionExpert {
                     expand: expert.expand.octonion.expect("Octonion expert has Octonion expand"),
