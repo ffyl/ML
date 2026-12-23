@@ -598,9 +598,14 @@ struct LiveMetrics {
     cuda_used_mib: Option<u64>, cuda_free_mib: Option<u64>,
 }
 fn newest_run_dir(root: &Path, started: std::time::SystemTime) -> Option<std::path::PathBuf> {
+    let parent = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let base = root.file_name()?.to_string_lossy();
     let mut candidates = Vec::new();
-    for entry in fs::read_dir(root).ok()?.flatten() {
+    for entry in fs::read_dir(parent).ok()?.flatten() {
         if !entry.file_type().ok()?.is_dir() { continue; }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name != base && !name.strip_prefix(base.as_ref()).is_some_and(|suffix| suffix.starts_with('_')) { continue; }
         let p = entry.path();
         if !p.join("run.json").is_file() { continue; }
         let modified = entry.metadata().ok()?.modified().ok()?;
