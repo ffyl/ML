@@ -9,6 +9,13 @@ fn usage() -> &'static str {
 }
 
 fn parse_options() -> AppResult<Options> {
+    parse_options_from(std::env::args().skip(1))
+}
+
+fn parse_options_from<I>(mut args: I) -> AppResult<Options>
+where
+    I: Iterator<Item = String>,
+{
     let mut options = Options {
         data_dir: PathBuf::from("data/processed/wiki_en"),
         output_dir: PathBuf::from("target/octox_train_run"),
@@ -33,7 +40,6 @@ fn parse_options() -> AppResult<Options> {
         seed: DEFAULT_SEED,
     };
     let mut updates_were_set = false;
-    let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         if argument == "--allow-resume-smoke-update" {
             options.allow_resume_smoke_update = true;
