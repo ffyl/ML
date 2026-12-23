@@ -1,10 +1,13 @@
 #![cfg(feature = "cublas-gemm")]
 
+use std::time::Instant;
+
 use burn::backend::GradientCheckpointingStrategy;
 use burn::prelude::*;
 use octox::layers::octonion_cubecl::{
     octonion_backward_dw_cuda, octonion_backward_dx_cuda, octonion_forward_cuda,
-    octonion_forward_cuda_autodiff,
+    octonion_forward_cuda_autodiff, octonion_forward_cuda_dense_fp16,
+    octonion_forward_cuda_dense_fp16_cublas,
 };
 
 fn values(len: usize, multiplier: usize, modulus: usize, divisor: f32) -> Vec<f32> {
@@ -38,6 +41,22 @@ fn relative_l2(actual: &[f32], expected: &[f32]) -> f64 {
         .map(|value| (*value as f64) * (*value as f64))
         .sum::<f64>();
     difference.sqrt() / reference.sqrt().max(1.0e-12)
+}
+
+
+fn average_forward_ms<F>(run: F) -> f64
+where
+    F: Fn() -> Tensor<2>,
+{
+    for _ in 0..2 {
+        let _ = run().into_data();
+    }
+    let iterations = 6;
+    let start = Instant::now();
+    for _ in 0..iterations {
+        let _ = run().into_data();
+    }
+    start.elapsed().as_secs_f64() * 1000.0 / iterations as f64
 }
 
 #[test]
@@ -134,4 +153,39 @@ fn cublas_gemm_matches_fp32_reference_and_preserves_octonion_gradients() {
             "dW relative L2 error for {in_features}->{out_features}: {dw_error}"
         );
     }
+
+    // Small standalone comparison so the experiment can be evaluated without
+    // running a full training epoch. Both paths include the same FP16 expansion
+    // and input cast; only the dense matrix multiply implementation differs.
+    let batch = 16usize;
+    let in_features = 2048usize;
+    let out_features = 8192usize;
+    let in_groups = in_features / 8;
+    let out_groups = out_features / 8;
+    let input = Tensor::<2>::from_data(
+        TensorData::new(
+            values(batch * in_features, 13, 61, 67.0),
+            [batch, in_features],
+        ),
+        &device,
+    );
+    let weights = Tensor::<3>::from_data(
+        TensorData::new(
+            values(8 * out_groups * in_groups, 17, 71, 79.0),
+            [8, out_groups, in_groups],
+        ),
+        &device,
+    );
+    let burn_ms = average_forward_ms(|| {
+        octonion_forward_cuda_dense_fp16(input.clone(), weights.clone())
+            .expect("Burn dense FP16 forward benchmark")
+    });
+    let cublas_ms = average_forward_ms(|| {
+        octonion_forward_cuda_dense_fp16_cublas(input.clone(), weights.clone())
+            .expect("cuBLAS dense FP16 forward benchmark")
+    });
+    println!(
+        "forward_microbench batch={batch} shape={in_features}->{out_features} burn_dense_fp16_ms={burn_ms:.3} cublas_gemm_ex_ms={cublas_ms:.3} speedup={:.3}x",
+        burn_ms / cublas_ms
+    );
 }
