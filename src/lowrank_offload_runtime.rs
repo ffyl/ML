@@ -1245,6 +1245,8 @@ impl OffloadedLowRankModel {
         let mut missing_grads = 0usize;
 
         // 2a. Head backward (final_norm + lm_head / tied token_embedding + loss)
+        let prof_on = self.cuda.as_ref().is_some_and(|c| c.profile.enabled);
+        let t_head_bwd = if prof_on { Some(Instant::now()) } else { None };
         let final_g_var = {
             let cuda = self.cuda.as_mut().expect("cuda initialized");
             cuda.upload_f32_async(&self.final_norm.values, [self.final_norm.shape[0]], device)?
@@ -1277,9 +1279,18 @@ impl OffloadedLowRankModel {
         let loss_for_val = loss.clone().detach();
         let head_grads = loss.backward();
 
+        let fuse_tied_grad = !matches!(
+            std::env::var("OCTOX_OFFLOAD_FUSE_TIED_GRAD").as_deref(),
+            Ok("0") | Ok("false") | Ok("FALSE") | Ok("no")
+        );
+
         // Enqueue head backward D2H transfers back-to-back asynchronously so DMA
         // overlaps across all head gradients.
-        let (pending_loss, pending_final_g, pending_head_w, pending_tied_tok, pending_grad_h) = {
+        // Keep `grad_h_gpu` on GPU across the entire backward pass (saves 5x4 MiB D2H + 5x4 MiB H2D).
+        // When `--tie-weights` is active and `fuse_tied_grad` is enabled, also keep `tok_grad_head_gpu`
+        // on GPU and sum it with `tok_grad_emb` in `emb_bwd` (saves one 64 MiB D2H + CPU accumulate).
+        let mut tok_grad_head_gpu: Option<Tensor<2>> = None;
+        let (pending_loss, pending_final_g, pending_head_w, pending_tied_tok, mut grad_h_gpu) = {
             let cuda = self.cuda.as_mut().expect("cuda initialized");
             let p_loss = enqueue_d2h_t1(cuda, loss_for_val)?;
             let p_final_g = match final_g_var.grad(&head_grads) {
@@ -1302,6 +1313,10 @@ impl OffloadedLowRankModel {
             };
             let p_tied_tok = if let Some(tok_var) = &tied_tok_var_opt {
                 match tok_var.grad(&head_grads) {
+                    Some(g) if fuse_tied_grad => {
+                        tok_grad_head_gpu = Some(g);
+                        None
+                    }
                     Some(g) => Some(enqueue_d2h_t2(cuda, g)?),
                     None => {
                         missing_grads += 1;
@@ -1311,15 +1326,15 @@ impl OffloadedLowRankModel {
             } else {
                 None
             };
-            let p_grad_h = match h_var.grad(&head_grads) {
-                Some(g) => enqueue_d2h_t3(cuda, g)?,
+            let grad_h = match h_var.grad(&head_grads) {
+                Some(g) => g,
                 None => {
                     return Err(OffloadError::Tensor(
                         "head backward produced no gradient for final block output".to_owned(),
                     ));
                 }
             };
-            (p_loss, p_final_g, p_head_w, p_tied_tok, p_grad_h)
+            (p_loss, p_final_g, p_head_w, p_tied_tok, grad_h)
         };
 
         let loss_value = {
@@ -1351,10 +1366,6 @@ impl OffloadedLowRankModel {
                 optimizer.accumulate_grad(self.token_embedding_opt_idx, slice)
             })??;
         }
-        let mut grad_h_cpu = {
-            let cuda = self.cuda.as_mut().expect("cuda initialized");
-            cuda.finish_d2h_vec(pending_grad_h)?
-        };
         drop(head_grads);
         drop(h_var);
         drop(final_g_var);
@@ -1366,21 +1377,32 @@ impl OffloadedLowRankModel {
         let mut checkpoints_cpu: Vec<Vec<f32>> = Vec::with_capacity(n_layers);
         {
             let cuda = self.cuda.as_mut().expect("cuda initialized");
+            if let Some(t0) = t_head_bwd {
+                cuda.profile.head_bwd_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
+            let t_ckpt = if cuda.profile.enabled {
+                Some(Instant::now())
+            } else {
+                None
+            };
             for pending in pending_checkpoints {
                 checkpoints_cpu.push(cuda.finish_d2h_vec(pending)?);
+            }
+            if let Some(t0) = t_ckpt {
+                cuda.profile.ckpt_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
             }
         }
 
         // 2b. Per-block recomputation & backward in reverse order (L-1 ..= 0).
         for layer in (0..n_layers).rev() {
+            let t_admit = if prof_on { Some(Instant::now()) } else { None };
             let h_in_cpu = checkpoints_cpu.pop().expect("checkpoint per layer");
             let meta = self.blocks[layer].clone();
-            let (h_in_var, grad_h_tensor, attn_g_var, ffn_g_var) = {
+            let (h_in_var, attn_g_var, ffn_g_var) = {
                 let cuda = self.cuda.as_mut().expect("cuda initialized");
                 let h_in = cuda
                     .upload_f32_async(&h_in_cpu, [batch, seq_len, d_model], device)?
                     .require_grad();
-                let gh = cuda.upload_f32_async(&grad_h_cpu, [batch, seq_len, d_model], device)?;
                 let ag = cuda
                     .upload_f32_async(
                         &meta.attention_norm.values,
@@ -1391,8 +1413,9 @@ impl OffloadedLowRankModel {
                 let fg = cuda
                     .upload_f32_async(&meta.ffn_norm.values, [meta.ffn_norm.shape[0]], device)?
                     .require_grad();
-                (h_in, gh, ag, fg)
+                (h_in, ag, fg)
             };
+            let grad_h_tensor = grad_h_gpu;
 
             // Pin LowRank factors in GPU cache BEFORE creating autograd variables,
             // and keep them pinned until `block_grads` is fully extracted and dropped.
@@ -1406,6 +1429,12 @@ impl OffloadedLowRankModel {
             let exp_b = exp_b_base.require_grad();
             let con_a = con_a_base.require_grad();
             let con_b = con_b_base.require_grad();
+            if let Some(t0) = t_admit {
+                if let Some(cuda) = self.cuda.as_mut() {
+                    cuda.profile.blk_admit_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
+            let t_recomp = if prof_on { Some(Instant::now()) } else { None };
 
             let h_out = self.run_block_forward(
                 layer,
@@ -1425,14 +1454,25 @@ impl OffloadedLowRankModel {
             );
 
             // Exact reverse-mode VJP: d/dtheta sum(h_out * grad_h)
+            if let Some(t0) = t_recomp {
+                if let Some(cuda) = self.cuda.as_mut() {
+                    cuda.profile.blk_recomp_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
+            let t_bwd = if prof_on { Some(Instant::now()) } else { None };
             let surrogate = (h_out * grad_h_tensor).sum();
             let block_grads = surrogate.backward();
+            if let Some(t0) = t_bwd {
+                if let Some(cuda) = self.cuda.as_mut() {
+                    cuda.profile.blk_bwd_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
 
             // Enqueue all 11 block gradient D2H transfers back-to-back on the
             // dedicated non-blocking transfer stream (overlapped DMA!).
             let mut pending_1d: Vec<(usize, PendingD2H)> = Vec::with_capacity(2);
             let mut pending_2d: Vec<(usize, PendingD2H)> = Vec::with_capacity(8);
-            let pending_in_grad = {
+            grad_h_gpu = {
                 let cuda = self.cuda.as_mut().expect("cuda initialized");
                 for (var, opt_idx) in [
                     (&attn_g_var, meta.attention_norm_opt_idx),
@@ -1461,7 +1501,7 @@ impl OffloadedLowRankModel {
                     }
                 }
                 if let Some(g) = h_in_var.grad(&block_grads) {
-                    enqueue_d2h_t3(cuda, g)?
+                    g
                 } else {
                     return Err(OffloadError::Tensor(format!(
                         "block {layer} backward produced no gradient for block input"
@@ -1472,6 +1512,7 @@ impl OffloadedLowRankModel {
             // Accumulate directly from pinned host memory as each transfer event completes.
             {
                 let cuda = self.cuda.as_mut().expect("cuda initialized");
+                let t_wait = if prof_on { Some(Instant::now()) } else { None };
                 for (opt_idx, pending) in pending_1d {
                     cuda.finish_d2h_with(pending, |slice| {
                         optimizer.accumulate_grad(opt_idx, slice)
@@ -1482,7 +1523,9 @@ impl OffloadedLowRankModel {
                         optimizer.accumulate_grad(opt_idx, slice)
                     })??;
                 }
-                grad_h_cpu = cuda.finish_d2h_vec(pending_in_grad)?;
+                if let Some(t0) = t_wait {
+                    cuda.profile.blk_d2h_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                }
             }
 
             // Explicitly destroy the block autograd graph BEFORE unpinning its factors.
@@ -1503,22 +1546,24 @@ impl OffloadedLowRankModel {
         }
 
         // 2c. Embeddings backward (reuses step-scoped `tok_w_detached` and `pos_w_detached`!)
+        let t_emb = if prof_on { Some(Instant::now()) } else { None };
         let tok_var = tok_w_detached.require_grad();
         let pos_var = pos_w_detached.require_grad();
         let emb_out =
             tensor_embedding(tok_var.clone(), token_ids) + tensor_embedding(pos_var.clone(), pos_ids);
-        let grad_h_tensor = {
-            let cuda = self.cuda.as_mut().expect("cuda initialized");
-            cuda.upload_f32_async(&grad_h_cpu, [batch, seq_len, d_model], device)?
-        };
-        let emb_surrogate = (emb_out * grad_h_tensor).sum();
+        let emb_surrogate = (emb_out * grad_h_gpu).sum();
         let emb_grads = emb_surrogate.backward();
 
         let (p_tok_g, p_pos_g) = {
             let cuda = self.cuda.as_mut().expect("cuda initialized");
-            let pt = match tok_var.grad(&emb_grads) {
-                Some(g) => Some(enqueue_d2h_t2(cuda, g)?),
-                None => {
+            let pt = match (tok_grad_head_gpu.take(), tok_var.grad(&emb_grads)) {
+                (Some(head_g), Some(emb_g)) => Some(enqueue_d2h_t2(cuda, head_g + emb_g)?),
+                (Some(head_g), None) => {
+                    missing_grads += 1;
+                    Some(enqueue_d2h_t2(cuda, head_g)?)
+                }
+                (None, Some(emb_g)) => Some(enqueue_d2h_t2(cuda, emb_g)?),
+                (None, None) => {
                     missing_grads += 1;
                     None
                 }
@@ -1543,6 +1588,9 @@ impl OffloadedLowRankModel {
                 cuda.finish_d2h_with(p, |slice| {
                     optimizer.accumulate_grad(self.position_embedding_opt_idx, slice)
                 })??;
+            }
+            if let Some(t0) = t_emb {
+                cuda.profile.emb_bwd_ms += t0.elapsed().as_secs_f64() * 1000.0;
             }
             cuda.profile.steps += 1;
         }

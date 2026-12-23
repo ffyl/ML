@@ -16,7 +16,19 @@ fn run_offload_training(
     let run_id = config.run_id.clone();
     // Bounded GPU cache budget: default to one transformer block's LowRank factors
     // so only the currently executing block's factors must fit in VRAM simultaneously.
-    let vram_budget_bytes = min_block_vram_budget_bytes(&model_config, options.lowrank_rank);
+    let min_budget_bytes = min_block_vram_budget_bytes(&model_config, options.lowrank_rank);
+    let vram_budget_bytes = match std::env::var("OCTOX_OFFLOAD_VRAM_BUDGET_MIB") {
+        Ok(raw) => {
+            let mib: usize = raw.trim().parse().map_err(|_| {
+                format!("OCTOX_OFFLOAD_VRAM_BUDGET_MIB must be a positive integer, got '{raw}'")
+            })?;
+            let bytes = mib
+                .checked_mul(1024 * 1024)
+                .ok_or("OCTOX_OFFLOAD_VRAM_BUDGET_MIB overflowed usize")?;
+            bytes.max(min_budget_bytes)
+        }
+        Err(_) => min_budget_bytes,
+    };
     let (mut model, mut optimizer) = if let (Some(checkpoint_path), Some(_metadata)) =
         (options.resume_from.as_deref(), resume_metadata)
     {
@@ -653,6 +665,13 @@ fn run_offload_training(
                     "prefetch_issued": prof.prefetch_issued,
                     "prefetch_hits": prof.prefetch_hits,
                     "peak_pinned_bytes": prof.peak_pinned_bytes,
+                    "head_bwd_ms": prof.head_bwd_ms,
+                    "ckpt_wait_ms": prof.ckpt_wait_ms,
+                    "blk_admit_ms": prof.blk_admit_ms,
+                    "blk_recomp_ms": prof.blk_recomp_ms,
+                    "blk_bwd_ms": prof.blk_bwd_ms,
+                    "blk_d2h_wait_ms": prof.blk_d2h_wait_ms,
+                    "emb_bwd_ms": prof.emb_bwd_ms,
                 }),
             );
         }

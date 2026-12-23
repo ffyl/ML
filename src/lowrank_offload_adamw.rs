@@ -125,11 +125,48 @@ impl CpuAdamW {
             )));
         }
         if !param.has_grad {
-            param.grad.copy_from_slice(values);
+            let len = values.len();
+            if cpu_adamw_sequential_env() || len < CPU_OFFLOAD_MIN_PARALLEL_ELEMS {
+                param.grad.copy_from_slice(values);
+            } else {
+                let num_chunks = len.div_ceil(CPU_OFFLOAD_CHUNK_ELEMS);
+                let dst_ptr = SendMutPtr(param.grad.as_mut_ptr());
+                let src_ptr = SendConstPtr(values.as_ptr());
+                parallel_for_chunks(num_chunks, active_cpu_threads(), |c_idx| {
+                    let start = c_idx * CPU_OFFLOAD_CHUNK_ELEMS;
+                    let clen = (len - start).min(CPU_OFFLOAD_CHUNK_ELEMS);
+                    let dp = dst_ptr;
+                    let sp = src_ptr;
+                    unsafe {
+                        let d = std::slice::from_raw_parts_mut(dp.0.add(start), clen);
+                        let s = std::slice::from_raw_parts(sp.0.add(start), clen);
+                        d.copy_from_slice(s);
+                    }
+                });
+            }
             param.has_grad = true;
         } else {
-            for (dst, src) in param.grad.iter_mut().zip(values) {
-                *dst += *src;
+            let len = values.len();
+            if cpu_adamw_sequential_env() || len < CPU_OFFLOAD_MIN_PARALLEL_ELEMS {
+                for (dst, src) in param.grad.iter_mut().zip(values) {
+                    *dst += *src;
+                }
+            } else {
+                let use_simd = cpu_adamw_simd_enabled();
+                let num_chunks = len.div_ceil(CPU_OFFLOAD_CHUNK_ELEMS);
+                let dst_ptr = SendMutPtr(param.grad.as_mut_ptr());
+                let src_ptr = SendConstPtr(values.as_ptr());
+                parallel_for_chunks(num_chunks, active_cpu_threads(), |c_idx| {
+                    let start = c_idx * CPU_OFFLOAD_CHUNK_ELEMS;
+                    let clen = (len - start).min(CPU_OFFLOAD_CHUNK_ELEMS);
+                    let dp = dst_ptr;
+                    let sp = src_ptr;
+                    unsafe {
+                        let d = std::slice::from_raw_parts_mut(dp.0.add(start), clen);
+                        let s = std::slice::from_raw_parts(sp.0.add(start), clen);
+                        accumulate_grad_chunk(d, s, use_simd);
+                    }
+                });
             }
         }
         Ok(())

@@ -78,6 +78,13 @@ pub struct OffloadProfile {
     pub prefetch_issued: u64,
     pub prefetch_hits: u64,
     pub peak_pinned_bytes: usize,
+    pub head_bwd_ms: f64,
+    pub ckpt_wait_ms: f64,
+    pub blk_admit_ms: f64,
+    pub blk_recomp_ms: f64,
+    pub blk_bwd_ms: f64,
+    pub blk_d2h_wait_ms: f64,
+    pub emb_bwd_ms: f64,
 }
 
 impl OffloadProfile {

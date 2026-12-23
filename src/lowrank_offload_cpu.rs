@@ -448,6 +448,42 @@ unsafe fn scale_grad_avx2(grad: &mut [f32], scale: f32) {
     }
 }
 
+#[inline]
+pub(crate) fn accumulate_grad_chunk(dst: &mut [f32], src: &[f32], use_simd: bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if use_simd && std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { accumulate_grad_avx2(dst, src) };
+            return;
+        }
+    }
+    let _ = use_simd;
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d += *s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn accumulate_grad_avx2(dst: &mut [f32], src: &[f32]) {
+    use std::arch::x86_64::*;
+
+    let len = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let vd = unsafe { _mm256_loadu_ps(d_ptr.add(i)) };
+        let vs = unsafe { _mm256_loadu_ps(s_ptr.add(i)) };
+        unsafe { _mm256_storeu_ps(d_ptr.add(i), _mm256_add_ps(vd, vs)) };
+        i += 8;
+    }
+    while i < len {
+        unsafe { *d_ptr.add(i) += *s_ptr.add(i) };
+        i += 1;
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct AdamWStepParams {
     pub(crate) beta_1: f32,
