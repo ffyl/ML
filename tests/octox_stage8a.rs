@@ -7,7 +7,10 @@ use octox::{
     },
 };
 
-const DATA_DIR: &str = "data/processed/wiki_en";
+// Use the small, versioned pilot fixture committed to the repository. The old
+// wiki_en path is not part of the checked-in dataset and made this test fail
+// on clean CI checkouts.
+const DATA_DIR: &str = "data/octox_rust_pilot_v2/processed";
 
 #[test]
 fn byte_level_decode_preserves_ids_and_checkpoint_comparison_reuses_prompts() {
