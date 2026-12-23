@@ -428,7 +428,7 @@ fn cuda_sparse_moe_gradients_match_actual_expert_routing() {
     let updated = optimizer.step(1e-3, model, gradients);
     for (expert_index, active) in activity[0].iter().copied().enumerate() {
         let block = &updated.blocks[0];
-        let mut after = if expert_index == 0 {
+        let after = if expert_index == 0 {
             let mut values = snapshot(&block.ffn_expand);
             values.extend(snapshot(&block.ffn_contract));
             values
