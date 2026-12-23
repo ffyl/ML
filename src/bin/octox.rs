@@ -3,7 +3,7 @@ mod trainer;
 
 use std::{env, fs, io::{self, Write}, path::Path, process::Command};
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Settings {
     data: String, output: String, batch: usize, epochs: usize, lr: f64,
     warmup: usize, val_interval: usize, val_batches: usize, seed: u64,
@@ -120,7 +120,8 @@ fn launch(s:&Settings)->Result<(),String>{
     Ok(())
 }
 fn tui()->Result<(),String>{
-    let mut s=Settings::default();
+    let mut s=fs::read_to_string("target/octox_tui.json").ok()
+        .and_then(|raw|serde_json::from_str::<Settings>(&raw).ok()).unwrap_or_default();
     loop{
         render(&s);let mut c=String::new();
         io::stdin().read_line(&mut c).map_err(|e|e.to_string())?;
@@ -139,6 +140,8 @@ fn tui()->Result<(),String>{
             "s"=>{clear();match launch(&s){Ok(())=>println!("\nTraining completed."),Err(e)=>println!("\n\x1b[1;31mTraining error: {e}\x1b[0m")};pause();},
             "q"=>return Ok(()),_=>{}
         }
+        let _=fs::create_dir_all("target");
+        if let Ok(saved)=serde_json::to_vec_pretty(&s){let _=fs::write("target/octox_tui.json",saved);}
     }
 }
 fn main(){
