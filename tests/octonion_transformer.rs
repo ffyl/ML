@@ -446,33 +446,35 @@ fn cuda_sparse_moe_gradients_match_actual_expert_routing() {
         .expect("derive inactive expert parameter allowlist");
     assert!(!allowed_missing.is_empty());
 
+    let expert_has_nonzero_gradient: Vec<bool> = (0..4)
+        .map(|expert_index| {
+            if expert_index == 0 {
+                module_has_nonzero_gradient(&block.ffn_expand, &gradients)
+                    || module_has_nonzero_gradient(&block.ffn_contract, &gradients)
+            } else {
+                module_has_nonzero_gradient(
+                    &block.moe_extra_experts[expert_index - 1],
+                    &gradients,
+                )
+            }
+        })
+        .collect();
     let gradients = GradientsParams::from_grads(gradients, &model);
     let mut optimizer = AdamConfig::new().init();
     let updated = optimizer.step(1e-3, model, gradients);
     for (expert_index, active) in activity[0].iter().copied().enumerate() {
         let block = &updated.blocks[0];
-        let (after, has_nonzero_gradient) = if expert_index == 0 {
+        let after = if expert_index == 0 {
             let mut values = snapshot(&block.ffn_expand);
             values.extend(snapshot(&block.ffn_contract));
-            let has_gradient = module_has_nonzero_gradient(
-                &model.blocks[0].ffn_expand,
-                &gradients,
-            ) || module_has_nonzero_gradient(
-                &model.blocks[0].ffn_contract,
-                &gradients,
-            );
-            (values, has_gradient)
+            values
         } else {
-            let expert = &model.blocks[0].moe_extra_experts[expert_index - 1];
-            (
-                snapshot(&block.moe_extra_experts[expert_index - 1]),
-                module_has_nonzero_gradient(expert, &gradients),
-            )
+            snapshot(&block.moe_extra_experts[expert_index - 1])
         };
         let before = &expert_snapshots[expert_index];
         assert_eq!(before.len(), after.len());
         let changed = before.iter().zip(&after).any(|(old, new)| old != new);
-        if active && has_nonzero_gradient {
+        if active && expert_has_nonzero_gradient[expert_index] {
             assert!(changed, "expert {expert_index} has non-zero gradients but did not update");
         } else {
             assert!(
