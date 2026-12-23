@@ -787,13 +787,39 @@ fn normalize_document(text: &str) -> (String, usize) {
     let mut normalized = String::with_capacity(text.len());
     let mut pending_space = false;
     let mut replacement_count = 0usize;
-    for mut ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(mut ch) = chars.next() {
+        // The Python corpus builder escapes in-document newlines/tabs so each
+        // physical line remains exactly one source document.
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some('n') => {
+                    chars.next();
+                    while normalized.ends_with(' ') {
+                        normalized.pop();
+                    }
+                    normalized.push('\n');
+                    pending_space = false;
+                    continue;
+                }
+                Some('t') => {
+                    chars.next();
+                    while normalized.ends_with(' ') {
+                        normalized.pop();
+                    }
+                    normalized.push('\t');
+                    pending_space = false;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if ch == '\u{009D}' {
             ch = ' ';
             replacement_count += 1;
         }
         if ch.is_whitespace() {
-            pending_space = !normalized.is_empty();
+            pending_space = !normalized.is_empty() && !normalized.ends_with('\n');
             continue;
         }
         if pending_space {
