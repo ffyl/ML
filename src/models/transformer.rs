@@ -489,6 +489,12 @@ impl OctonionTransformerBlock {
         // Compact all expert index lists after a single router readback.
         for (expert_index, token_ids) in expert_token_indices.into_iter().enumerate() {
             let count = token_ids.len();
+            let mean_probability = probabilities
+                .clone()
+                .slice([0..tokens, expert_index..expert_index + 1])
+                .mean();
+            let fraction = count as f32 / tokens as f32;
+            balance_loss = balance_loss + mean_probability.mul_scalar(fraction * experts as f32);
             if count == 0 {
                 continue;
             }
@@ -511,12 +517,6 @@ impl OctonionTransformerBlock {
                 .slice([0..count, expert_index..expert_index + 1]);
             let expert_output = expert_output * gate;
             output = output.select_assign(0, indices, expert_output, IndexingUpdateOp::Add);
-            let mean_probability = probabilities
-                .clone()
-                .slice([0..tokens, expert_index..expert_index + 1])
-                .mean();
-            let fraction = count as f32 / tokens as f32;
-            balance_loss = balance_loss + mean_probability.mul_scalar(fraction * experts as f32);
         }
         Ok((output, balance_loss, active_experts))
     }
