@@ -249,6 +249,8 @@ fn validate_resume_config(
     comparable.resumed_from = current.resumed_from.clone();
     comparable.precision = current.precision.clone();
     comparable.architecture = current.architecture.clone();
+    // The loader upgrades version-1 dense records into the current module layout.
+    comparable.model_record_version = current.model_record_version;
     comparable.adamw_beta_1 = current.adamw_beta_1;
     comparable.adamw_beta_2 = current.adamw_beta_2;
     comparable.adamw_epsilon = current.adamw_epsilon;
