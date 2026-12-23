@@ -166,13 +166,16 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         model_record_version: 3,
         matrix_kernel: options.matrix_kernel.clone(),
         lowrank_rank: options.lowrank_rank,
-        architecture: format!(
-            "decoder-only; learned absolute positions; pre-RMSNorm (epsilon 1e-6); fused {matrix_name} QKV D->3D; causal scaled dot-product attention; {matrix_name} attention output; {matrix_name} FFN D->4D->D with GELU; residual connections; {}; {}",
-            if options.tie_weights { "tied FP32 LM projection using token_embedding.weight transpose" } else { "independent dense bias-free LM head" },
-            if options.moe_enabled {
-                format!("Top-1 sparse MoE with {} experts in layers {}..{}; load-balancing coefficient=0.01", options.moe_experts, options.moe_start_layer, LAYERS - 1)
-            } else { "dense FFN".to_owned() },
-        ).replace("{matrix_name}", if options.matrix_kernel == "lowrank" { "LowRank" } else { "Octonion" }),
+        architecture: {
+            let matrix_name = if options.matrix_kernel == "lowrank" { "LowRank" } else { "Octonion" };
+            format!(
+                "decoder-only; learned absolute positions; pre-RMSNorm (epsilon 1e-6); fused {matrix_name} QKV D->3D; causal scaled dot-product attention; {matrix_name} attention output; {matrix_name} FFN D->4D->D with GELU; residual connections; {}; {}",
+                if options.tie_weights { "tied FP32 LM projection using token_embedding.weight transpose" } else { "independent dense bias-free LM head" },
+                if options.moe_enabled {
+                    format!("Top-1 sparse MoE with {} experts in layers {}..{}; load-balancing coefficient=0.01", options.moe_experts, options.moe_start_layer, LAYERS - 1)
+                } else { "dense FFN".to_owned() },
+            )
+        },
         octonion_forward_kernel: octonion_forward_kernel.clone(),
         octonion_dw_kernel: octonion_dw_kernel.clone(),
         adamw_beta_1: 0.9,
