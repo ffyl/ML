@@ -2,7 +2,7 @@ use burn::backend::GradientCheckpointingStrategy;
 use burn::module::{Module, ModuleVisitor, Param};
 use burn::optim::{AdamConfig, GradientsParams};
 use burn::prelude::*;
-use burn::tensor::{Int, TensorData};
+use burn::tensor::{Gradients, Int, TensorData};
 use octox::layers::octonion_module::OctonionLinearModule;
 use octox::models::transformer::{
     OctonionTransformer, OctonionTransformerConfig, OctonionTransformerError,
@@ -35,6 +35,43 @@ struct ParameterSnapshot {
 impl ModuleVisitor for ParameterSnapshot {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
         self.tensors.push(read_f32(param.val()));
+    }
+}
+
+
+
+struct GradientPresenceVisitor<'a> {
+    gradients: &'a Gradients,
+    present: usize,
+    missing: usize,
+}
+
+impl ModuleVisitor for GradientPresenceVisitor<'_> {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        if param.val().grad(self.gradients).is_some() {
+            self.present += 1;
+        } else {
+            self.missing += 1;
+        }
+    }
+}
+
+fn assert_module_gradient_presence<M: Module>(
+    module: &M,
+    gradients: &Gradients,
+    expect_gradients: bool,
+) {
+    let mut visitor = GradientPresenceVisitor {
+        gradients,
+        present: 0,
+        missing: 0,
+    };
+    module.visit(&mut visitor);
+    assert!(visitor.present + visitor.missing > 0, "module had no parameters");
+    if expect_gradients {
+        assert_eq!(visitor.missing, 0, "active expert parameter missed a gradient");
+    } else {
+        assert_eq!(visitor.present, 0, "inactive expert unexpectedly received gradients");
     }
 }
 
@@ -324,4 +361,63 @@ fn debug_and_small_config_parameter_counts_match_expected_layouts() {
         let actual: usize = snapshot(&model).iter().map(Vec::len).sum();
         assert_eq!(actual, expected);
     }
+}
+
+
+#[test]
+fn cuda_sparse_moe_gradients_match_actual_expert_routing() {
+    let device = cuda_device(GradientCheckpointingStrategy::Disabled);
+    device.seed(0x4d4f_455f_4752);
+    let mut config = OctonionTransformerConfig::debug();
+    config.moe_enabled = true;
+    config.moe_experts = 4;
+    config.moe_start_layer = 0;
+    let model = OctonionTransformer::new(config, &device)
+        .expect("build sparse MoE Transformer")
+        .train();
+    let tokens = tensor_tokens(
+        (0..4 * 32).map(|i| (i % 1023 + 1) as i64).collect(),
+        [4, 32],
+        &device,
+    );
+    let (logits, auxiliary_loss, activity) = model
+        .forward_with_aux_loss_and_routing(tokens.clone())
+        .expect("MoE forward with routing metadata");
+    assert_eq!(activity.len(), 1);
+    assert_eq!(activity[0].len(), 4);
+    assert!(activity[0].iter().any(|active| *active));
+    assert!(
+        activity[0].iter().any(|active| !*active),
+        "test batch should leave at least one expert inactive"
+    );
+
+    let loss = model
+        .next_token_loss(logits, tokens)
+        .expect("MoE next-token loss")
+        + auxiliary_loss.mul_scalar(0.01);
+    let gradients = loss.backward();
+    let block = &model.blocks[0];
+    assert_module_gradient_presence(
+        block.moe_router.as_ref().expect("MoE router"),
+        &gradients,
+        true,
+    );
+
+    for (expert_index, active) in activity[0].iter().copied().enumerate() {
+        if expert_index == 0 {
+            assert_module_gradient_presence(&block.ffn_expand, &gradients, active);
+            assert_module_gradient_presence(&block.ffn_contract, &gradients, active);
+        } else {
+            assert_module_gradient_presence(
+                &block.moe_extra_experts[expert_index - 1],
+                &gradients,
+                active,
+            );
+        }
+    }
+
+    let allowed_missing = model
+        .inactive_moe_parameter_ids(&activity)
+        .expect("derive inactive expert parameter allowlist");
+    assert!(!allowed_missing.is_empty());
 }
