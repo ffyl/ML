@@ -31,6 +31,8 @@ opt-level = 3
 # long rebuilds during CUDA development and profiling.
 lto = false
 codegen-units = 16
+# Reuse compiler work between release builds during local CUDA development.
+incremental = true
 
 [features]
 default = ["cuda", "cublas-gemm"]
