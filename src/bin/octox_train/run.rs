@@ -137,8 +137,8 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         gradient_checkpointing: options.gradient_checkpointing,
         moe_enabled: options.moe_enabled,
         moe_experts: options.moe_experts,
-        moe_start_layer: options.moe_start_layer,
-        moe_aux_loss_coefficient: 0.01,
+        moe_start_layer: if options.moe_enabled { options.moe_start_layer } else { 0 },
+        moe_aux_loss_coefficient: if options.moe_enabled { 0.01 } else { 0.0 },
         resumed_from: options
             .resume_from
             .as_ref()
@@ -229,7 +229,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     model_config.tie_weights = options.tie_weights;
     model_config.moe_enabled = options.moe_enabled;
     model_config.moe_experts = options.moe_experts;
-    model_config.moe_start_layer = options.moe_start_layer;
+    model_config.moe_start_layer = if options.moe_enabled { options.moe_start_layer } else { 0 };
     model_config.validate()?;
     let (mut model, mut optimizer) = if let (Some(checkpoint_path), Some(metadata)) =
         (options.resume_from.as_deref(), resume_metadata.as_ref())
