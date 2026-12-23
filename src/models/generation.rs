@@ -46,6 +46,14 @@ pub struct InferenceRunConfig {
     #[serde(default)]
     pub tie_weights: bool,
     #[serde(default)]
+    pub moe_enabled: bool,
+    #[serde(default = "default_moe_experts")]
+    pub moe_experts: usize,
+    #[serde(default)]
+    pub moe_start_layer: usize,
+    #[serde(default)]
+    pub moe_aux_loss_coefficient: f32,
+    #[serde(default)]
     pub run_id: Option<String>,
 }
 
@@ -177,6 +185,9 @@ pub fn load_inference_checkpoint(
         n_layers: run.layers,
         pad_token_id: run.pad_token_id as usize,
         tie_weights: run.tie_weights,
+        moe_enabled: run.moe_enabled,
+        moe_experts: run.moe_experts,
+        moe_start_layer: run.moe_start_layer,
     };
     model_config.validate()?;
     let model = OctonionTransformer::new(model_config, device)?
@@ -349,3 +360,5 @@ pub fn compare_fixed_prompts(
     }
     Ok(comparisons)
 }
+
+fn default_moe_experts() -> usize { 4 }
