@@ -181,7 +181,10 @@ pub fn load_release_package(
     };
     model_config.validate()?;
     let model = super::transformer::load_transformer_checkpoint(
-        &model_path, model_config, device, manifest.run.model_record_version,
+        &model_path,
+        model_config,
+        device,
+        manifest.run.model_record_version,
     )?;
     let model_parameter_tensor_count = validate_finite_parameters(&model)?;
     Ok(LoadedRelease {

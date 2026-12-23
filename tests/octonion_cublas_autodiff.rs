@@ -44,12 +44,10 @@ fn default_cublas_autodiff_backward_matches_fp32_reference_on_rectangular_shapes
         .map(|i| ((i * 13 % 37) as f32 - 18.0) / 41.0)
         .collect();
 
-    let input = Tensor::<2>::from_data(
-        TensorData::new(input_values, [batch, in_features]),
-        &device,
-    )
-    .autodiff()
-    .require_grad();
+    let input =
+        Tensor::<2>::from_data(TensorData::new(input_values, [batch, in_features]), &device)
+            .autodiff()
+            .require_grad();
     let weights = Tensor::<3>::from_data(
         TensorData::new(weight_values, [8, out_groups, in_groups]),
         &device,
@@ -76,13 +74,18 @@ fn default_cublas_autodiff_backward_matches_fp32_reference_on_rectangular_shapes
             .expect("FP32 reference dX"),
     );
     let reference_dw = read(
-        octonion_backward_dw_cuda(input.clone().inner(), upstream)
-            .expect("FP32 reference dW"),
+        octonion_backward_dw_cuda(input.clone().inner(), upstream).expect("FP32 reference dW"),
     );
 
     let dx_error = max_abs_error(&actual_dx, &reference_dx);
     let dw_error = max_abs_error(&actual_dw, &reference_dw);
     println!("default cuBLAS autodiff: max_abs_dX={dx_error:.8e} max_abs_dW={dw_error:.8e}");
-    assert!(dx_error < 5e-3, "dX differs from FP32 reference: {dx_error}");
-    assert!(dw_error < 5e-3, "dW differs from FP32 reference: {dw_error}");
+    assert!(
+        dx_error < 5e-3,
+        "dX differs from FP32 reference: {dx_error}"
+    );
+    assert!(
+        dw_error < 5e-3,
+        "dW differs from FP32 reference: {dw_error}"
+    );
 }

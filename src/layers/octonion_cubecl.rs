@@ -9,8 +9,6 @@ use burn::cubecl::prelude::{Tensor as CubeTensor, *};
 use burn::prelude::Tensor;
 use burn::tensor::DType;
 use burn::tensor::DispatchTensor;
-#[cfg(feature = "cublas-gemm")]
-use cubecl_cuda::CudaServer;
 use burn_autodiff::{
     Autodiff, NodeId,
     checkpoint::{
@@ -20,6 +18,8 @@ use burn_autodiff::{
     grads::Gradients,
     ops::{Backward, Ops, OpsKind, binary},
 };
+#[cfg(feature = "cublas-gemm")]
+use cubecl_cuda::CudaServer;
 use half::f16;
 
 use super::octonion_dense::{octonion_dense_contract_dw_f16_cuda, octonion_dense_expand_cuda};
@@ -131,7 +131,6 @@ fn octonion_forward_cuda_dense_fp16_cached(
     Ok((output, dense, input_f16))
 }
 
-
 /// Experimental dense FP16-input / FP32-output forward using cuBLAS GEMMEx.
 ///
 /// Compact FP32 octonion master weights are expanded to FP16 exactly as in the
@@ -172,8 +171,7 @@ fn octonion_forward_cuda_dense_fp16_cublas_cached(
     let out_features = out_groups
         .checked_mul(8)
         .ok_or(OctonionKernelError::DimensionOverflow)?;
-    let batch_i32 =
-        i32::try_from(batch).map_err(|_| OctonionKernelError::DimensionOverflow)?;
+    let batch_i32 = i32::try_from(batch).map_err(|_| OctonionKernelError::DimensionOverflow)?;
     let in_features_i32 =
         i32::try_from(in_features).map_err(|_| OctonionKernelError::DimensionOverflow)?;
     let out_features_i32 =
@@ -503,7 +501,8 @@ fn octonion_forward_cuda_impl(
 ) -> Result<Tensor<2>, OctonionKernelError> {
     let [batch, in_features] = input.dims();
     let [components, out_groups, in_groups] = weights.dims();
-    let device = device_with_autodiff_context(input.device(), input.gradient_checkpointing_strategy());
+    let device =
+        device_with_autodiff_context(input.device(), input.gradient_checkpointing_strategy());
 
     if components != 8
         || batch == 0
@@ -585,7 +584,8 @@ fn octonion_forward_cuda_tensor_core_impl(
 ) -> Result<Tensor<2>, OctonionKernelError> {
     let [batch, in_features] = input.dims();
     let [components, out_groups, in_groups] = weights.dims();
-    let device = device_with_autodiff_context(input.device(), input.gradient_checkpointing_strategy());
+    let device =
+        device_with_autodiff_context(input.device(), input.gradient_checkpointing_strategy());
     if components != 8
         || batch == 0
         || in_groups == 0
@@ -651,7 +651,8 @@ pub(crate) fn octonion_forward_selected_with_cache(
     match selected_forward_kernel() {
         "tiled" => Ok((octonion_forward_cuda_tiled(input, weights)?, None, None)),
         "dense_fp16" => {
-            let (output, dense_weights, input_f16) = octonion_forward_cuda_dense_fp16_cached(input, weights)?;
+            let (output, dense_weights, input_f16) =
+                octonion_forward_cuda_dense_fp16_cached(input, weights)?;
             Ok((output, Some(dense_weights), Some(input_f16)))
         }
 
@@ -701,7 +702,8 @@ pub fn octonion_backward_dx_cuda(
 ) -> Result<Tensor<2>, OctonionKernelError> {
     let [batch, out_features] = grad.dims();
     let [components, out_groups, in_groups] = weights.dims();
-    let device = device_with_autodiff_context(grad.device(), grad.gradient_checkpointing_strategy());
+    let device =
+        device_with_autodiff_context(grad.device(), grad.gradient_checkpointing_strategy());
 
     if components != 8
         || batch == 0
@@ -783,8 +785,7 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
 
     #[cfg(feature = "cublas-gemm")]
     {
-        let batch_i32 =
-            i32::try_from(batch).map_err(|_| OctonionKernelError::DimensionOverflow)?;
+        let batch_i32 = i32::try_from(batch).map_err(|_| OctonionKernelError::DimensionOverflow)?;
         let out_features_i32 =
             i32::try_from(out_features).map_err(|_| OctonionKernelError::DimensionOverflow)?;
         let in_features_i32 =
@@ -802,12 +803,11 @@ pub fn octonion_backward_dx_dense_fp16_cuda(
         let weights_cuda = materialize_cuda_2d(dense_weights)?;
         let output_cuda = materialize_cuda_2d(output.clone())?;
 
-        let is_contiguous =
-            |tensor: &burn_cubecl::tensor::CubeTensor, rows: usize, cols: usize| {
-                let shape = tensor.meta.shape();
-                let strides = tensor.meta.strides();
-                shape[0] == rows && shape[1] == cols && strides[0] == cols && strides[1] == 1
-            };
+        let is_contiguous = |tensor: &burn_cubecl::tensor::CubeTensor, rows: usize, cols: usize| {
+            let shape = tensor.meta.shape();
+            let strides = tensor.meta.strides();
+            shape[0] == rows && shape[1] == cols && strides[0] == cols && strides[1] == 1
+        };
         if grad_cuda.dtype != DType::F16
             || weights_cuda.dtype != DType::F16
             || output_cuda.dtype != DType::F32
@@ -1053,18 +1053,14 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
     }
     #[cfg(not(feature = "cublas-gemm"))]
     {
-        let dense_grad = grad
-            .cast(DType::F16)
-            .transpose()
-            .matmul(input_f16);
+        let dense_grad = grad.cast(DType::F16).transpose().matmul(input_f16);
         return octonion_dense_contract_dw_f16_cuda(dense_grad, out_groups, in_groups)
             .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()));
     }
 
     #[cfg(feature = "cublas-gemm")]
     {
-        let batch_i32 =
-            i32::try_from(batch).map_err(|_| OctonionKernelError::DimensionOverflow)?;
+        let batch_i32 = i32::try_from(batch).map_err(|_| OctonionKernelError::DimensionOverflow)?;
         let in_features_i32 =
             i32::try_from(in_features).map_err(|_| OctonionKernelError::DimensionOverflow)?;
         let out_features_i32 =
@@ -1083,12 +1079,11 @@ pub fn octonion_backward_dw_dense_fp16_cuda(
         let grad_cuda = materialize_cuda_2d(grad.cast(DType::F16))?;
         let output_cuda = materialize_cuda_2d(output.clone())?;
 
-        let is_contiguous =
-            |tensor: &burn_cubecl::tensor::CubeTensor, rows: usize, cols: usize| {
-                let shape = tensor.meta.shape();
-                let strides = tensor.meta.strides();
-                shape[0] == rows && shape[1] == cols && strides[0] == cols && strides[1] == 1
-            };
+        let is_contiguous = |tensor: &burn_cubecl::tensor::CubeTensor, rows: usize, cols: usize| {
+            let shape = tensor.meta.shape();
+            let strides = tensor.meta.strides();
+            shape[0] == rows && shape[1] == cols && strides[0] == cols && strides[1] == 1
+        };
         if input_cuda.dtype != DType::F16
             || grad_cuda.dtype != DType::F16
             || output_cuda.dtype != DType::F16
@@ -1530,8 +1525,7 @@ fn octonion_forward_tensor_core_kernel(
     }
 }
 
-pub 
-fn device_with_autodiff_context(
+pub fn device_with_autodiff_context(
     device: burn::prelude::Device,
     strategy: Option<GradientCheckpointingStrategy>,
 ) -> burn::prelude::Device {
@@ -1542,20 +1536,30 @@ fn device_with_autodiff_context(
     }
 }
 
-fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
+fn materialize_cuda_3d(
+    tensor: Tensor<3>,
+) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
     let primitive = tensor
         .without_autodiff()
         .try_into_primitive::<Cuda>()
         .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
-    Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
+    Ok(primitive
+        .client
+        .clone()
+        .resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
 }
 
-pub fn materialize_cuda_2d(tensor: Tensor<2>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
+pub fn materialize_cuda_2d(
+    tensor: Tensor<2>,
+) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
     let primitive = tensor
         .without_autodiff()
         .try_into_primitive::<Cuda>()
         .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
-    Ok(primitive.client.clone().resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
+    Ok(primitive
+        .client
+        .clone()
+        .resolve_tensor_float::<burn_cubecl::CubeBackend>(primitive))
 }
 
 fn check_tiled_cubecl(_name: &'static str) -> Result<(), OctonionKernelError> {
@@ -1564,11 +1568,11 @@ fn check_tiled_cubecl(_name: &'static str) -> Result<(), OctonionKernelError> {
 
 #[cfg(test)]
 mod tests {
+    use super::resolve_kernel_str;
     use burn::backend::cuda::Cuda;
     use burn::cubecl;
     use burn::cubecl::prelude::*;
     use burn::prelude::{Device, Tensor as BurnTensor};
-    use super::resolve_kernel_str;
 
     use crate::octonion::octonion_structure;
 

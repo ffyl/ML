@@ -15,7 +15,9 @@ use burn::{
 };
 use octox::{
     data::wiki::{DatasetSplit, PAD_ID, SPLIT_SEED, VOCAB_SIZE, load_dataset, load_manifest},
-    models::transformer::{OctonionTransformer, OctonionTransformerConfig, load_transformer_checkpoint},
+    models::transformer::{
+        OctonionTransformer, OctonionTransformerConfig, load_transformer_checkpoint,
+    },
     training::TokenWeightedLoss,
 };
 use serde::{Deserialize, Serialize};
@@ -44,7 +46,6 @@ const DEFAULT_WEIGHT_DECAY: f64 = 0.1;
 const DEFAULT_SEED: u64 = 0x6c_2026_12_19;
 
 pub(crate) type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
-
 
 // Training executable modules. `include!` keeps the existing private item namespace
 // intact while separating the CLI, runtime, persistence, evaluation, and training flow.

@@ -1,4 +1,5 @@
 use burn::prelude::*;
+use octox::layers::octonion_cubecl::resolve_kernel_str;
 use octox::layers::octonion_cubecl::{
     octonion_backward_dw_cuda, octonion_backward_dw_cuda_tiled, octonion_backward_dx_cuda,
     octonion_forward_cuda, octonion_forward_cuda_dense_fp16, octonion_forward_cuda_tensor_core,
@@ -9,7 +10,6 @@ use octox::layers::octonion_dense::{
 };
 use octox::layers::octonion_linear::OctonionLinear;
 use octox::octonion::octonion_structure;
-use octox::layers::octonion_cubecl::resolve_kernel_str;
 
 fn init_baseline_env() {
     unsafe {
@@ -271,8 +271,11 @@ fn sliced_cuda_views_keep_their_offset_and_strides() {
     let out_features = 8 * out_groups;
 
     let alignment = {
-        let probe = octox::layers::octonion_cubecl::materialize_cuda_2d(Tensor::<2>::zeros([1, 1], &device))
-            .expect("CUDA alignment probe");
+        let probe = octox::layers::octonion_cubecl::materialize_cuda_2d(Tensor::<2>::zeros(
+            [1, 1],
+            &device,
+        ))
+        .expect("CUDA alignment probe");
         usize::try_from(probe.client.properties().memory.alignment)
             .expect("CUDA memory alignment fits usize")
     };
@@ -351,8 +354,9 @@ fn sliced_cuda_views_keep_their_offset_and_strides() {
         .expect("input view CUDA primitive");
     let weights_base_raw = octox::layers::octonion_cubecl::materialize_cuda_3d(weights_base)
         .expect("weights base CUDA primitive");
-    let weights_view_raw = octox::layers::octonion_cubecl::materialize_cuda_3d(weights_view.clone())
-        .expect("weights view CUDA primitive");
+    let weights_view_raw =
+        octox::layers::octonion_cubecl::materialize_cuda_3d(weights_view.clone())
+            .expect("weights view CUDA primitive");
 
     assert_eq!(
         input_base_raw.handle.clone().binding().memory.id(),
@@ -701,8 +705,11 @@ fn cuda_backward_kernels_respect_sliced_tensor_strides() {
     let in_features = in_groups * 8;
     let out_features = out_groups * 8;
     let alignment = {
-        let probe = octox::layers::octonion_cubecl::materialize_cuda_2d(Tensor::<2>::zeros([1, 1], &device))
-            .expect("CUDA alignment probe");
+        let probe = octox::layers::octonion_cubecl::materialize_cuda_2d(Tensor::<2>::zeros(
+            [1, 1],
+            &device,
+        ))
+        .expect("CUDA alignment probe");
         usize::try_from(probe.client.properties().memory.alignment)
             .expect("CUDA memory alignment fits usize")
     };

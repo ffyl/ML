@@ -49,20 +49,40 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let custom = command == "prepare-custom";
     let mut source = PathBuf::from("wiki_en_train.txt");
-    let mut output = PathBuf::from(if custom { "data/processed/octox_mixed" } else { "data/processed/wiki_en" });
+    let mut output = PathBuf::from(if custom {
+        "data/processed/octox_mixed"
+    } else {
+        "data/processed/wiki_en"
+    });
     let mut sequence_length = 128usize;
     let mut validation_documents = 900usize;
     let mut split_seed = 20_260_326u64;
     let mut vocabulary_size = 8_192usize;
     while let Some(option) = args.next() {
-        let value = args.next().ok_or_else(|| format!("missing value for {option}"))?;
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {option}"))?;
         match option.as_str() {
             "--input" => source = PathBuf::from(value),
             "--output" => output = PathBuf::from(value),
-            "--seq-len" => sequence_length = value.parse().map_err(|e| format!("invalid --seq-len: {e}"))?,
-            "--validation-docs" if custom => validation_documents = value.parse().map_err(|e| format!("invalid --validation-docs: {e}"))?,
-            "--seed" if custom => split_seed = value.parse().map_err(|e| format!("invalid --seed: {e}"))?,
-            "--vocab-size" if custom => vocabulary_size = value.parse().map_err(|e| format!("invalid --vocab-size: {e}"))?,
+            "--seq-len" => {
+                sequence_length = value
+                    .parse()
+                    .map_err(|e| format!("invalid --seq-len: {e}"))?
+            }
+            "--validation-docs" if custom => {
+                validation_documents = value
+                    .parse()
+                    .map_err(|e| format!("invalid --validation-docs: {e}"))?
+            }
+            "--seed" if custom => {
+                split_seed = value.parse().map_err(|e| format!("invalid --seed: {e}"))?
+            }
+            "--vocab-size" if custom => {
+                vocabulary_size = value
+                    .parse()
+                    .map_err(|e| format!("invalid --vocab-size: {e}"))?
+            }
             _ => return Err(format!("unknown option for {command}: {option}").into()),
         }
     }

@@ -193,7 +193,10 @@ pub fn load_inference_checkpoint(
     };
     model_config.validate()?;
     let model = super::transformer::load_transformer_checkpoint(
-        &model_path, model_config, device, run.model_record_version,
+        &model_path,
+        model_config,
+        device,
+        run.model_record_version,
     )?;
     let model_parameter_tensor_count = validate_finite_parameters(&model)?;
     let model_digest = Sha256::digest(fs::read(&model_path)?);
@@ -363,6 +366,10 @@ pub fn compare_fixed_prompts(
     Ok(comparisons)
 }
 
-fn default_moe_experts() -> usize { 4 }
+fn default_moe_experts() -> usize {
+    4
+}
 
-fn default_model_record_version() -> u32 { 1 }
+fn default_model_record_version() -> u32 {
+    1
+}

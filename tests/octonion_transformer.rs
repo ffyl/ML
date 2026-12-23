@@ -226,7 +226,13 @@ fn cuda_gradients_and_optimizer_updates_cover_every_parameter_for_both_strategie
         assert_gradient!(model.token_embedding.weight);
         assert_gradient!(model.position_embedding.weight);
         assert_gradient!(model.final_norm.gamma);
-        assert_gradient!(model.lm_head.as_ref().expect("untied model has an LM head").weight);
+        assert_gradient!(
+            model
+                .lm_head
+                .as_ref()
+                .expect("untied model has an LM head")
+                .weight
+        );
         for block in &model.blocks {
             assert_gradient!(block.attention_norm.gamma);
             assert_gradient!(block.qkv_projection.weights);
