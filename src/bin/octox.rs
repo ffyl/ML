@@ -831,7 +831,7 @@ fn checkpoint_manager(
             _ => {}
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn render_inference_playground(
@@ -1935,10 +1935,10 @@ fn launch(
     if !settings.lr.is_finite() || settings.lr <= 0.0 {
         return Err("learning rate must be positive".into());
     }
-    if settings.kernel == "dense_fp16_cublas" && !cfg!(feature = "cublas-gemm") {
+    if resume_from.is_none() && settings.kernel == "dense_fp16_cublas" && !cfg!(feature = "cublas-gemm") {
         return Err("binary lacks cublas-gemm feature".into());
     }
-    if settings.moe
+    if resume_from.is_none() && settings.moe
         && (!(2..=16).contains(&settings.moe_experts)
             || settings.moe_start_layer >= trainer::LAYERS)
     {
@@ -1985,13 +1985,13 @@ fn launch(
         "--seed".into(),
         settings.seed.to_string(),
     ];
-    if settings.tied {
+    if resume_config.is_none() && settings.tied {
         args.push("--tie-weights".into());
     }
-    if settings.checkpoint {
+    if resume_config.is_none() && settings.checkpoint {
         args.extend(["--gradient-checkpointing".into(), "balanced".into()]);
     }
-    if settings.moe {
+    if resume_config.is_none() && settings.moe {
         args.push("--moe".into());
         args.extend([
             "--moe-experts".into(),
