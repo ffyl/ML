@@ -326,8 +326,16 @@ where
     let input_guard = input.node();
     let weights_guard = weights.node();
 
-    let input_primitive = Tensor::<2>::from_primitive::<Cuda>(input.primitive().clone());
-    let weights_primitive = Tensor::<3>::from_primitive::<Cuda>(weights.primitive().clone());
+    // The inner Fusion tensors inherit the device's default (Disabled) autodiff
+    // context when rebuilt from Autodiff primitives. Restore the exact context before
+    // running Fusion ops: newly allocated intermediates (cast/expand/GEMM output) inherit
+    // their input device context and must match the outer Autodiff<Cuda, C> graph.
+    let input_primitive = Tensor::<2>::from_primitive::<Cuda>(input.primitive().clone())
+        .autodiff()
+        .with_gradient_checkpointing_strategy(strategy);
+    let weights_primitive = Tensor::<3>::from_primitive::<Cuda>(weights.primitive().clone())
+        .autodiff()
+        .with_gradient_checkpointing_strategy(strategy);
     let (output, dense_weights, input_f16) =
         octonion_forward_selected_with_cache(input_primitive, weights_primitive)?;
     let dense_weights = dense_weights
@@ -374,6 +382,7 @@ where
                     weights_id,
                     dense_weights,
                     input_f16,
+                    strategy,
                 },
                 output,
             )
@@ -393,6 +402,7 @@ struct OctonionBackwardState {
     weights_id: Option<NodeId>,
     dense_weights: Option<<Cuda as BackendTypes>::FloatTensorPrimitive>,
     input_f16: Option<<Cuda as BackendTypes>::FloatTensorPrimitive>,
+    strategy: GradientCheckpointingStrategy,
 }
 
 impl Backward<Cuda, 2> for OctonionBackward {
@@ -412,21 +422,31 @@ impl Backward<Cuda, 2> for OctonionBackward {
         });
         let dense_weights = ops.state.dense_weights;
         let input_f16 = ops.state.input_f16;
+        let strategy = ops.state.strategy;
 
         binary::<Cuda, _, _>(
             ops.parents,
             ops.node,
             grads,
             move |grad| {
-                let grad = Tensor::<2>::from_primitive::<Cuda>(grad);
+                let grad = Tensor::<2>::from_primitive::<Cuda>(grad)
+                    .autodiff()
+                    .with_gradient_checkpointing_strategy(strategy);
                 let result = if let Some(dense_weights) = dense_weights {
                     octonion_backward_dx_dense_fp16_cuda(
                         grad,
-                        Tensor::<2>::from_primitive::<Cuda>(dense_weights),
+                        Tensor::<2>::from_primitive::<Cuda>(dense_weights)
+                            .autodiff()
+                            .with_gradient_checkpointing_strategy(strategy),
                     )
                 } else {
                     let weights = weights.expect("tracked Octonion input requires its weights");
-                    octonion_backward_dx_cuda(grad, Tensor::<3>::from_primitive::<Cuda>(weights))
+                    octonion_backward_dx_cuda(
+                        grad,
+                        Tensor::<3>::from_primitive::<Cuda>(weights)
+                            .autodiff()
+                            .with_gradient_checkpointing_strategy(strategy),
+                    )
                 };
                 result
                     .unwrap_or_else(|error| panic!("Octonion dX CUDA backward failed: {error}"))
@@ -436,17 +456,26 @@ impl Backward<Cuda, 2> for OctonionBackward {
                     })
             },
             move |grad| {
-                let grad = Tensor::<2>::from_primitive::<Cuda>(grad);
+                let grad = Tensor::<2>::from_primitive::<Cuda>(grad)
+                    .autodiff()
+                    .with_gradient_checkpointing_strategy(strategy);
                 let [_, out_features] = grad.dims();
                 let out_groups = out_features / 8;
                 let result = if let Some(input_f16) = input_f16 {
-                    let input_f16 = Tensor::<2>::from_primitive::<Cuda>(input_f16);
+                    let input_f16 = Tensor::<2>::from_primitive::<Cuda>(input_f16)
+                        .autodiff()
+                        .with_gradient_checkpointing_strategy(strategy);
                     let [_, in_features] = input_f16.dims();
                     let in_groups = in_features / 8;
                     octonion_backward_dw_dense_fp16_cuda(input_f16, grad, out_groups, in_groups)
                 } else {
                     let input = input.expect("tracked Octonion weights require their input");
-                    octonion_backward_dw_cuda(Tensor::<2>::from_primitive::<Cuda>(input), grad)
+                    octonion_backward_dw_cuda(
+                        Tensor::<2>::from_primitive::<Cuda>(input)
+                            .autodiff()
+                            .with_gradient_checkpointing_strategy(strategy),
+                        grad,
+                    )
                 };
                 result
                     .unwrap_or_else(|error| panic!("Octonion dW CUDA backward failed: {error}"))
