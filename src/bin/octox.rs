@@ -425,6 +425,13 @@ fn inference_playground(
     if tokenizer.get_vocab_size(true) != checkpoint.run.vocab_size {
         return Err("dataset tokenizer vocabulary does not match checkpoint".into());
     }
+    if checkpoint.run.pad_token_id != PAD_ID
+        || tokenizer.token_to_id("<|octox_pad|>") != Some(PAD_ID)
+        || tokenizer.token_to_id("<|octox_bos|>") != Some(BOS_ID)
+        || tokenizer.token_to_id("<|octox_eos|>") != Some(EOS_ID)
+    {
+        return Err("dataset tokenizer special-token IDs do not match the checkpoint".into());
+    }
 
     let mut transcript = format!(
         "Loaded {}\nModel tensors: {}\nGreedy decoding; max context: {} tokens.\n\n",
@@ -648,8 +655,10 @@ fn tui() -> Result<(), String> {
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => { save(&settings); break; }
             KeyCode::Char('i') | KeyCode::Char('I') => {
-                inference_playground(&mut terminal, &settings)?;
-                message = "Returned from Inference Playground.".into();
+                match inference_playground(&mut terminal, &settings) {
+                    Ok(()) => message = "Returned from Inference Playground.".into(),
+                    Err(error) => message = format!("Inference unavailable: {error}"),
+                }
             }
             KeyCode::Char('c') | KeyCode::Char('C') => {
                 checkpoint_manager(&mut terminal, Path::new(&settings.output))?;
