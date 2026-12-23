@@ -32,6 +32,8 @@ jobs:
 
   cuda-tests:
     name: CUDA release tests
+    # Never execute untrusted fork code on the self-hosted machine.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Register a self-hosted runner with this exact custom label on a machine
     # that has an NVIDIA GPU, driver, and the CUDA Toolkit installed.
     runs-on: [self-hosted, linux, x64, octox-cuda]
