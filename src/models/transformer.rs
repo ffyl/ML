@@ -446,10 +446,13 @@ pub fn load_transformer_checkpoint(
     device: &Device,
     model_record_version: u32,
 ) -> Result<OctonionTransformer, Box<dyn std::error::Error + Send + Sync>> {
-    if model_record_version >= 2 {
+    if model_record_version == 2 {
         return Ok(OctonionTransformer::new(config, device)?
             .try_load_file(path)?
             .valid());
+    }
+    if model_record_version != 1 {
+        return Err(format!("unsupported model checkpoint record version {model_record_version}").into());
     }
     if config.moe_enabled {
         return Err("legacy checkpoint records cannot contain MoE experts".into());
