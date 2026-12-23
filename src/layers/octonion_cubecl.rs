@@ -1630,7 +1630,7 @@ mod tests {
             output.clone().into_tensor_arg(),
         );
 
-        let actual = BurnTensor::<1>::from_primitive::<burn_cubecl::CubeBackend>(output)
+        let actual = BurnTensor::<1>::from_primitive::<Cuda>(output)
             .into_data()
             .try_to_vec::<f32>()
             .expect("read shuffle probe");
