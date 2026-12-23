@@ -1926,13 +1926,13 @@ fn launch(
         let _ = fs::remove_file(active_training_path());
     }
     let d = data_info(&settings.data)?;
-    if !(1..=64).contains(&settings.batch) {
+    if resume_from.is_none() && !(1..=64).contains(&settings.batch) {
         return Err("batch size must be 1..=64".into());
     }
     if !(1..=100).contains(&settings.epochs) {
         return Err("epochs must be 1..=100".into());
     }
-    if !settings.lr.is_finite() || settings.lr <= 0.0 {
+    if resume_from.is_none() && (!settings.lr.is_finite() || settings.lr <= 0.0) {
         return Err("learning rate must be positive".into());
     }
     if resume_from.is_none() && settings.kernel == "dense_fp16_cublas" && !cfg!(feature = "cublas-gemm") {
@@ -1962,7 +1962,19 @@ fn launch(
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(settings.batch);
     let steps_per_epoch = d.windows.div_ceil(batch_size as u64) as usize;
-    let total_steps = steps_per_epoch * settings.epochs;
+    let completed_updates = resume_from
+        .and_then(|path| fs::read(path.join("checkpoint.json")).ok())
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|value| value.get("completed_updates").and_then(|v| v.as_u64()))
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(0);
+    let minimum_resume_epochs = completed_updates / steps_per_epoch + 1;
+    let target_epochs = if resume_from.is_some() {
+        settings.epochs.max(minimum_resume_epochs)
+    } else {
+        settings.epochs
+    };
+    let total_steps = steps_per_epoch * target_epochs;
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let mut args = vec![
         "--cli-internal".into(),
