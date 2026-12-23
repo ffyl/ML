@@ -181,7 +181,7 @@ fn octonion_forward_cuda_dense_fp16_cublas_cached(
 
     let dense = octonion_dense_expand_cuda(weights)
         .map_err(|error| OctonionKernelError::BackendConversion(error.to_string()))?;
-    let device = input.device();
+    let device = device_with_autodiff_context(input.device(), input.gradient_checkpointing_strategy());
     let input_f16 = input.cast(DType::F16);
     let output = Tensor::<2>::empty([batch, out_features], &device);
 
@@ -495,7 +495,7 @@ fn octonion_forward_cuda_impl(
 ) -> Result<Tensor<2>, OctonionKernelError> {
     let [batch, in_features] = input.dims();
     let [components, out_groups, in_groups] = weights.dims();
-    let device = input.device();
+    let device = device_with_autodiff_context(input.device(), input.gradient_checkpointing_strategy());
 
     if components != 8
         || batch == 0
@@ -681,7 +681,7 @@ pub fn octonion_backward_dx_cuda(
 ) -> Result<Tensor<2>, OctonionKernelError> {
     let [batch, out_features] = grad.dims();
     let [components, out_groups, in_groups] = weights.dims();
-    let device = grad.device();
+    let device = device_with_autodiff_context(grad.device(), grad.gradient_checkpointing_strategy());
 
     if components != 8
         || batch == 0
@@ -1317,7 +1317,19 @@ fn octonion_forward_tensor_core_kernel(
     }
 }
 
-pub fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
+pub 
+fn device_with_autodiff_context(
+    device: burn::prelude::Device,
+    strategy: Option<GradientCheckpointingStrategy>,
+) -> burn::prelude::Device {
+    match strategy {
+        Some(GradientCheckpointingStrategy::Balanced) => device.autodiff().gradient_checkpointing(),
+        Some(GradientCheckpointingStrategy::Disabled) => device.autodiff(),
+        None => device,
+    }
+}
+
+fn materialize_cuda_3d(tensor: Tensor<3>) -> Result<burn_cubecl::tensor::CubeTensor, OctonionKernelError> {
     let primitive = tensor
         .try_into_primitive::<Cuda>()
         .map_err(|error| OctonionKernelError::BackendConversion(format!("{error:?}")))?;
