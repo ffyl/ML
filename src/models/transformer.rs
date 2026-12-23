@@ -390,6 +390,9 @@ impl OctonionTransformerBlock {
             } else {
                 self.moe_extra_experts[expert_index - 1].forward(expert_input)?
             };
+            let gate = probabilities.clone().select(0, indices.clone())
+                .slice([0..count, expert_index..expert_index + 1]);
+            let expert_output = expert_output * gate;
             output = output.select_assign(0, indices, expert_output, IndexingUpdateOp::Add);
             let mean_probability = probabilities.clone().slice([0..tokens, expert_index..expert_index + 1]).mean();
             let fraction = count as f32 / tokens as f32;
