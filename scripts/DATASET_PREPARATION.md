@@ -13,7 +13,7 @@ Default target proportions (document counts; actual proportions are printed afte
 |---|---:|---|
 | Rust source code | **25%** | `NickIBrody/rust-code-suite` (per-record permissive-license filter) |
 | Rust tasks and explanations | **5%** | `Convence/Rust-Coder` |
-| Other programming languages | **15%** | `codeparrot/github-code` (selected languages and permissive licenses) |
+| Other programming languages | **15%** | `macrocosm-os/code-parrot-github-code` (Parquet mirror; selected languages and permissive licenses) |
 | Linux, shell and administration | **15%** | Linux shell corpus, Linux command dataset, AskUbuntu |
 | English education/general knowledge | 15% | `HuggingFaceFW/fineweb-edu` |
 | English conversations | 7% | `OpenAssistant/oasst1` |
@@ -30,7 +30,7 @@ license/provenance metadata must still be reviewed before redistributing a corpu
 The Stack-style GitHub corpora contain code from many repositories and do not have one
 universal license. See the [Rust Code Suite card](https://huggingface.co/datasets/NickIBrody/rust-code-suite),
 [Rust-Coder card](https://huggingface.co/datasets/Convence/Rust-Coder), and
-[GitHub Code card](https://huggingface.co/datasets/codeparrot/github-code).
+[Parquet-converted GitHub Code mirror](https://huggingface.co/datasets/macrocosm-os/code-parrot-github-code).
 
 FineWeb-Edu is ODC-By 1.0 and subject to Common Crawl terms; OpenAssistant OASST1 is
 Apache-2.0. Linux source licenses vary and must be checked on each dataset card.
