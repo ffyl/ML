@@ -182,7 +182,7 @@ fn greedy_generation_is_repeatable_and_never_emits_pad_or_eos() {
         &tokenizer,
         "A deterministic generation prompt",
         4,
-        32,
+        128,
         manifest.special_tokens.pad,
         manifest.special_tokens.bos,
         manifest.special_tokens.eos,
