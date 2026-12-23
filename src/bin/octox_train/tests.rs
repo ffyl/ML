@@ -109,6 +109,8 @@ mod stage7_tests {
             model_record_version: 2,
             octonion_forward_kernel: "baseline".to_owned(),
             octonion_dw_kernel: "baseline".to_owned(),
+            matrix_kernel: "octonion".to_owned(),
+            lowrank_rank: 64,
             adamw_beta_1: 0.9,
             adamw_beta_2: 0.999,
             adamw_epsilon: 1e-5,
