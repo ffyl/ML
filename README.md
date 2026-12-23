@@ -32,7 +32,7 @@ The current trainer configuration is:
 | Embeddings | Tied by default |
 | Trainable parameters | 42,223,616 with tied embeddings |
 
-The model uses learned token and position embeddings, pre-RMSNorm blocks, causal scaled dot-product attention, GELU feed-forward layers, residual connections, a final RMSNorm, and a language-model head. QKV, attention-output, and FFN projections use Octonion linear layers. The output head remains dense.
+The model uses learned token and position embeddings, pre-RMSNorm blocks, causal scaled dot-product attention, GELU feed-forward layers, residual connections, a final RMSNorm, and a language-model head. QKV, attention-output, and FFN projections use Octonion linear layers. The output head remains dense.\n\nAn optional sparse **Top-1 MoE** mode replaces the FFN computation in selected later layers with a router and multiple Octonion FFN experts. The existing FFN is expert 0; additional experts are independent trainable modules. Each token is dispatched to only its highest-scoring expert, and a load-balancing auxiliary loss is added to the training objective. The default experiment uses four experts in the last two layers (`--moe --moe-experts 4 --moe-start-layer 2`). The model studio reports both total parameters and active parameters per token. Dense mode remains the default and is used when MoE is disabled. RAM offload is not enabled by this initial MoE implementation; expert parameters currently reside on the selected compute device.
 
 An Octonion layer stores its trainable weights as:
 
@@ -92,7 +92,7 @@ The main menu is a Ratatui terminal interface. It stores its UI settings in `tar
 | I | Open Inference Playground |
 | Q | Quit Model Studio |
 
-The Training Settings screen displays dataset information, model parameter count and estimated weight size, plus an ETA when a matching previous run is available for calibration.
+The Training Settings screen displays dataset information, total and active model parameter counts, estimated weight size, MoE controls, and an ETA when a matching previous run is available for calibration. MoE is off by default; enable **Sparse MoE** to configure expert count and the first MoE layer (zero-based).
 
 The Checkpoint Manager shows checkpoint sizes, protects the best-validation checkpoint from manual deletion, and supports refresh and confirmed deletion. The Inference Playground lets you select a run and checkpoint and generate text with greedy decoding. It is raw causal generation, not an instruction-tuned chat interface.
 
@@ -274,7 +274,7 @@ vendor/                       Pinned local CubeCL patches
 - The current corpus is a pretraining corpus, not a supervised instruction-tuning dataset.
 - Reliable instruction following, reasoning, mathematics, and coding-task performance have not been established.
 - No equal-budget dense Transformer comparison demonstrates an Octonion speed or quality advantage.
-- Quantized inference, a production serving stack, and a dedicated SFT pipeline are not yet provided.
+- RAM offload for MoE experts is not yet implemented; all experts are currently resident on the compute device.\n- Quantized inference, a production serving stack, and a dedicated SFT pipeline are not yet provided.
 - Dataset source licenses and provenance must be reviewed before redistributing derived datasets or model weights.
 
 ## Technical notes
