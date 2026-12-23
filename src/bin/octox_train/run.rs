@@ -447,7 +447,12 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         let backward_seconds = backward_started.elapsed().as_secs_f64();
         let grad_norm_started = Instant::now();
         let (gradient_norm_before_clip, gradient_norm_after_clip) =
-            clip_global_gradient_norm(&model, &mut gradients, options.grad_clip)?;
+            clip_global_gradient_norm(
+                &model,
+                &mut gradients,
+                options.grad_clip,
+                options.moe_enabled,
+            )?;
         let grad_norm_seconds = grad_norm_started.elapsed().as_secs_f64();
         // gradient_norm() has already synchronized the device to obtain its
         // scalar. Reading loss after that synchronization avoids an additional
