@@ -294,7 +294,7 @@ impl OctonionTransformer {
         Ok(inactive_ids)
     }
 
-    pub fn next_token_loss,
+    pub fn next_token_loss(
         &self,
         logits: Tensor<3>,
         token_ids: Tensor<2, Int>,
