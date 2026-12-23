@@ -4,7 +4,7 @@ mod trainer;
 use std::{
     env, fs,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
@@ -181,6 +181,167 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     let width = area.width.saturating_mul(percent_x) / 100;
     Rect::new(area.x + area.width.saturating_sub(width) / 2, vertical[0].y, width, vertical[0].height)
 }
+
+#[derive(Clone)]
+struct CheckpointEntry { step: usize, size_bytes: u64, is_best: bool }
+
+fn directory_size(path: &Path) -> io::Result<u64> {
+    let mut total = 0u64;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() { continue; }
+        if kind.is_dir() { total = total.saturating_add(directory_size(&entry.path())?); }
+        else if kind.is_file() { total = total.saturating_add(entry.metadata()?.len()); }
+    }
+    Ok(total)
+}
+
+fn best_checkpoint_step(output_dir: &Path) -> Option<usize> {
+    if let Ok(raw) = fs::read_to_string(output_dir.join("summary.json")) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(step) = value.get("best_validation_step").and_then(|v| v.as_u64()) {
+                return usize::try_from(step).ok();
+            }
+        }
+    }
+    let metrics = fs::read_to_string(output_dir.join("metrics.jsonl")).ok()?;
+    metrics.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|row| {
+            let step = usize::try_from(row.get("step")?.as_u64()?).ok()?;
+            let loss = row.get("validation_loss")?.as_f64()?;
+            loss.is_finite().then_some((step, loss))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(step, _)| step)
+}
+
+fn checkpoint_entries(output_dir: &Path) -> io::Result<Vec<CheckpointEntry>> {
+    if !output_dir.is_dir() { return Ok(Vec::new()); }
+    let best = best_checkpoint_step(output_dir);
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(output_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() { continue; }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue; };
+        let Some(step) = name.strip_prefix("checkpoint-").and_then(|v| v.parse::<usize>().ok()) else { continue; };
+        entries.push(CheckpointEntry { step, size_bytes: directory_size(&entry.path())?, is_best: best == Some(step) });
+    }
+    entries.sort_by_key(|entry| entry.step);
+    Ok(entries)
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 { value /= 1024.0; unit += 1; }
+    format!("{value:.2} {}", UNITS[unit])
+}
+
+fn render_checkpoint_manager(frame: &mut Frame, output_dir: &Path, entries: &[CheckpointEntry], selected: usize, message: &str) {
+    let area = frame.area();
+    let outer = Layout::default().direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(6), Constraint::Length(3)]).split(area);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" OCTOX ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+            Span::raw("CHECKPOINT MANAGER"),
+        ])).block(Block::default().borders(Borders::BOTTOM)), outer[0]);
+
+    let total = entries.iter().fold(0u64, |sum, item| sum.saturating_add(item.size_bytes));
+    let info = vec![
+        Line::from(vec![Span::styled("Output: ", Style::default().fg(Color::Cyan)), Span::raw(output_dir.display().to_string())]),
+        Line::from(format!("Checkpoints: {}    Total size: {}", entries.len(), human_bytes(total))),
+    ];
+    frame.render_widget(Paragraph::new(info).block(Block::default().title(" STORAGE ").borders(Borders::ALL)), outer[1]);
+    let list_area = Layout::default().direction(Direction::Vertical)
+        .constraints([Constraint::Min(3)]).split(outer[1])[0];
+    let items = if entries.is_empty() {
+        vec![ListItem::new("No checkpoints found in this output directory.")]
+    } else {
+        entries.iter().enumerate().map(|(index, item)| {
+            let mut spans = vec![
+                Span::raw(format!("checkpoint-{:06}", item.step)),
+                Span::raw(format!("    {}", human_bytes(item.size_bytes))),
+            ];
+            if item.is_best { spans.push(Span::styled("    BEST", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))); }
+            let style = if index == selected { Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD) } else { Style::default() };
+            ListItem::new(Line::from(spans)).style(style)
+        }).collect()
+    };
+    let mut state = ListState::default();
+    if !entries.is_empty() { state.select(Some(selected.min(entries.len() - 1))); }
+    frame.render_stateful_widget(List::new(items).block(Block::default().title(" CHECKPOINTS ").borders(Borders::ALL)).highlight_symbol("› "), list_area, &mut state);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(message, Style::default().fg(Color::Yellow))),
+            Line::from(Span::styled("↑/↓ Select  D Delete  R Refresh  Esc Back", Style::default().fg(Color::DarkGray))),
+        ]).block(Block::default().borders(Borders::TOP)), outer[2]);
+}
+
+fn checkpoint_manager(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, output_dir: &Path) -> Result<(), String> {
+    let mut selected = 0usize;
+    let mut message = "Best checkpoint is protected from manual deletion.".to_string();
+    let mut entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
+    loop {
+        terminal.draw(|frame| render_checkpoint_manager(frame, output_dir, &entries, selected, &message)).map_err(|e| e.to_string())?;
+        if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? { continue; }
+        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else { continue; };
+        if key.kind != KeyEventKind::Press { continue; }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => break,
+            KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Down => selected = (selected + 1).min(entries.len().saturating_sub(1)),
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
+                selected = selected.min(entries.len().saturating_sub(1));
+                message = "Checkpoint list refreshed.".into();
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') if !entries.is_empty() => {
+                let item = &entries[selected.min(entries.len() - 1)];
+                if item.is_best { message = "Refusing to delete the best-validation checkpoint.".into(); continue; }
+                let step = item.step;
+                let size = human_bytes(item.size_bytes);
+                let path = output_dir.join(format!("checkpoint-{step:06}"));
+                let mut confirmed = false;
+                loop {
+                    terminal.draw(|frame| {
+                        let area = centered_rect(76, 8, frame.area());
+                        frame.render_widget(Clear, area);
+                        let block = Block::default().title(" Confirm checkpoint deletion ").borders(Borders::ALL).border_style(Style::default().fg(Color::Red));
+                        frame.render_widget(Paragraph::new(vec![
+                            Line::from(format!("Delete checkpoint-{:06} ({})?", step, size)),
+                            Line::from("This removes its model and optimizer state."),
+                            Line::from("Y: delete permanently    Any other key: cancel"),
+                        ]).block(block).wrap(Wrap { trim: true }), area);
+                    }).map_err(|e| e.to_string())?;
+                    if let Event::Key(confirm) = event::read().map_err(|e| e.to_string())? {
+                        if confirm.kind != KeyEventKind::Press { continue; }
+                        confirmed = matches!(confirm.code, KeyCode::Char('y') | KeyCode::Char('Y'));
+                        break;
+                    }
+                }
+                if confirmed {
+                    let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                        message = "Refusing to remove a non-directory checkpoint path.".into();
+                    } else {
+                        fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+                        message = format!("Deleted checkpoint-{:06}; freed approximately {}.", step, size);
+                        entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
+                        selected = selected.min(entries.len().saturating_sub(1));
+                    }
+                } else { message = "Deletion cancelled.".into(); }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str) {
     let area = frame.area();
     let outer = Layout::default().direction(Direction::Vertical)
@@ -272,7 +433,7 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
 
     let footer = Paragraph::new(vec![
         Line::from(Span::styled(message, Style::default().fg(Color::Green))),
-        Line::from(Span::styled("↑/↓ Navigate  Enter Edit  Space Toggle  ←/→ Change kernel  S Start  Q Quit",
+        Line::from(Span::styled("↑/↓ Navigate  Enter Edit  Space Toggle  ←/→ Change kernel  S Start  C Checkpoints  Q Quit",
             Style::default().fg(Color::DarkGray))),
     ]).block(Block::default().borders(Borders::TOP));
     frame.render_widget(footer, outer[3]);
@@ -340,6 +501,10 @@ fn tui() -> Result<(), String> {
         if key.kind != KeyEventKind::Press { continue; }
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => { save(&settings); break; }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                checkpoint_manager(&mut terminal, Path::new(&settings.output))?;
+                message = "Returned from Checkpoint Manager.".into();
+            }
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 save(&settings);
                 drop(terminal);
