@@ -628,6 +628,78 @@ impl OffloadCudaContext {
         shape: [usize; D],
         device: &Device,
     ) -> Result<Tensor<D>, OffloadError> {
+        let (t, _) = self.upload_f32_async_inner(values, shape, device, false)?;
+        Ok(t)
+    }
+
+    /// Launches an async H2D transfer on `transfer_stream` WITHOUT immediately ordering
+    /// `compute_stream` to wait on `h2d_done`. Returns `(tensor, Some(done_event_raw))`.
+    /// Caller MUST call `wait_h2d_events_on_compute` before any compute kernel reads `tensor`.
+    #[cfg(feature = "cublas-gemm")]
+    pub fn upload_f32_prefetch<const D: usize>(
+        &mut self,
+        values: &[f32],
+        shape: [usize; D],
+        device: &Device,
+    ) -> Result<(Tensor<D>, Option<usize>), OffloadError> {
+        self.upload_f32_async_inner(values, shape, device, true)
+    }
+
+    /// Orders `compute_stream` to wait on all deferred H2D completion events so
+    /// subsequent compute kernels safely observe prefetched GPU tensors.
+    #[cfg(feature = "cublas-gemm")]
+    pub fn wait_h2d_events_on_compute(
+        &mut self,
+        events: &[usize],
+        anchor: &Tensor<2>,
+    ) -> Result<(), OffloadError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let cube = match materialize_cuda_tensor(anchor.clone()) {
+            Ok(c) => c,
+            Err(_) => {
+                // Conservative fallback if tensor handle is unavailable.
+                return self.drain_transfers();
+            }
+        };
+        let handle = cube.handle.clone();
+        let client = cube.client.clone();
+        let evs: Vec<usize> = events.to_vec();
+        let res = client.execute_on_server::<CudaServer, _, _>(move |server, stream_id| {
+            server.with_cublas_buffers(
+                stream_id,
+                [handle.clone(), handle.clone(), handle],
+                move |_cublas, compute_stream, _pointers| {
+                    unsafe {
+                        for ev in evs {
+                            cudarc::driver::result::stream::wait_event(
+                                compute_stream,
+                                ev as CUevent,
+                                CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
+                            )
+                            .map_err(|e| format!("cuStreamWaitEvent(compute <- prefetch): {e}"))?;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        });
+        match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(OffloadError::Tensor(format!("wait_h2d_events_on_compute: {e}"))),
+            Err(e) => Err(OffloadError::Tensor(format!("wait_h2d_events_on_compute: {e:?}"))),
+        }
+    }
+
+    #[cfg(feature = "cublas-gemm")]
+    fn upload_f32_async_inner<const D: usize>(
+        &mut self,
+        values: &[f32],
+        shape: [usize; D],
+        device: &Device,
+        defer_wait: bool,
+    ) -> Result<(Tensor<D>, Option<usize>), OffloadError> {
         let expected: usize = shape.iter().product();
         if values.len() != expected {
             return Err(OffloadError::InvalidParameter(format!(
@@ -642,9 +714,9 @@ impl OffloadCudaContext {
             Ok(c) if is_contiguous_row_major(&c) => c,
             _ => {
                 self.profile.record_h2d(byte_len as u64);
-                return Ok(Tensor::<D>::from_data(
-                    TensorData::new(values.to_vec(), shape),
-                    device,
+                return Ok((
+                    Tensor::<D>::from_data(TensorData::new(values.to_vec(), shape), device),
+                    None,
                 ));
             }
         };
@@ -692,14 +764,16 @@ impl OffloadCudaContext {
                         }
                         cudarc::driver::result::event::record(done_raw, t_stream)
                             .map_err(|e| format!("cuEventRecord(h2d done): {e}"))?;
-                        // Safety invariant: order `compute_stream` strictly AFTER `h2d_done`
-                        // before any compute kernel reads `dst_ptr`.
-                        cudarc::driver::result::stream::wait_event(
-                            compute_stream,
-                            done_raw,
-                            CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
-                        )
-                        .map_err(|e| format!("cuStreamWaitEvent(compute <- h2d): {e}"))?;
+                        if !defer_wait {
+                            // Safety invariant: order `compute_stream` strictly AFTER `h2d_done`
+                            // before any compute kernel reads `dst_ptr`.
+                            cudarc::driver::result::stream::wait_event(
+                                compute_stream,
+                                done_raw,
+                                CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
+                            )
+                            .map_err(|e| format!("cuStreamWaitEvent(compute <- h2d): {e}"))?;
+                        }
                     }
                     Ok(())
                 },
@@ -709,14 +783,14 @@ impl OffloadCudaContext {
             Ok(Ok(())) => {
                 slot.in_flight = true;
                 self.profile.record_h2d(byte_len as u64);
-                Ok(tensor)
+                Ok((tensor, if defer_wait { Some(done_raw) } else { None }))
             }
             Ok(Err(_)) | Err(_) => {
                 // Safe fallback if CubeCL backend dispatch isn't CUDA (e.g. non-CUDA check).
                 self.profile.record_h2d(byte_len as u64);
-                Ok(Tensor::<D>::from_data(
-                    TensorData::new(values.to_vec(), shape),
-                    device,
+                Ok((
+                    Tensor::<D>::from_data(TensorData::new(values.to_vec(), shape), device),
+                    None,
                 ))
             }
         }
@@ -735,6 +809,26 @@ impl OffloadCudaContext {
             TensorData::new(values.to_vec(), shape),
             device,
         ))
+    }
+
+    #[cfg(not(feature = "cublas-gemm"))]
+    pub fn upload_f32_prefetch<const D: usize>(
+        &mut self,
+        values: &[f32],
+        shape: [usize; D],
+        device: &Device,
+    ) -> Result<(Tensor<D>, Option<usize>), OffloadError> {
+        let t = self.upload_f32_async(values, shape, device)?;
+        Ok((t, None))
+    }
+
+    #[cfg(not(feature = "cublas-gemm"))]
+    pub fn wait_h2d_events_on_compute(
+        &mut self,
+        _events: &[usize],
+        _anchor: &Tensor<2>,
+    ) -> Result<(), OffloadError> {
+        Ok(())
     }
 
     /// Enqueues an asynchronous D2H copy of `tensor` onto the dedicated transfer stream,

@@ -638,8 +638,7 @@ fn run_offload_training(
         "metrics_csv": "metrics.csv",
         "metrics_jsonl": "metrics.jsonl",
         "limitations": [
-            "Experimental LowRank CPU offload: master weights and AdamW state live in CPU RAM with a bounded LRU GPU cache for one block's LowRank factors.",
-            "Dense FFN only (MoE is rejected in offload mode)."
+            "Experimental LowRank CPU offload: master weights and AdamW state live in CPU RAM with a bounded LRU GPU cache for active LowRank factors and demand-paged MoE experts."
         ],
         "deviations": [],
     });
@@ -649,6 +648,12 @@ fn run_offload_training(
         obj.insert("offload_cache_hits".to_owned(), serde_json::json!(model.factors.stats.cache_hits));
         obj.insert("offload_evictions".to_owned(), serde_json::json!(model.factors.stats.evictions));
         obj.insert("offload_uploads".to_owned(), serde_json::json!(model.factors.stats.uploads));
+        obj.insert("offload_expert_cache_hits".to_owned(), serde_json::json!(model.factors.stats.expert_cache_hits));
+        obj.insert("offload_expert_cache_misses".to_owned(), serde_json::json!(model.factors.stats.expert_cache_misses));
+        obj.insert("offload_expert_loads".to_owned(), serde_json::json!(model.factors.stats.expert_loads));
+        obj.insert("offload_expert_evictions".to_owned(), serde_json::json!(model.factors.stats.expert_evictions));
+        obj.insert("offload_expert_prefetch_wait_ms".to_owned(), serde_json::json!(model.factors.stats.expert_prefetch_wait_ms));
+        obj.insert("offload_expert_tokens".to_owned(), serde_json::json!(model.factors.stats.expert_tokens));
         if let Some(prof) = model.offload_profile() {
             obj.insert(
                 "offload_profile".to_owned(),

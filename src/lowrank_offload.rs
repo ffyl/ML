@@ -185,6 +185,9 @@ impl LowRankResidencyManager {
     pub fn is_pinned(&self, id: FactorId) -> bool { self.resident.get(&id).is_some_and(|entry| entry.pinned) }
     pub fn resident_count(&self) -> usize { self.resident.len() }
     pub fn pinned_count(&self) -> usize { self.resident.values().filter(|entry| entry.pinned).count() }
+    pub fn pinned_bytes(&self) -> usize {
+        self.resident.values().filter(|entry| entry.pinned).map(|entry| entry.bytes).sum()
+    }
     pub fn budget_bytes(&self) -> usize { self.budget_bytes }
     pub fn resident_bytes(&self) -> usize { self.resident_bytes }
     pub fn host_bytes(&self) -> usize { self.host.values().map(HostFactor::byte_len).sum() }
@@ -1069,6 +1072,303 @@ mod tests {
             assert_close(&opt_acc.params[i].m, &opt_sum.params[i].m, 1e-7);
             assert_close(&opt_acc.params[i].v, &opt_sum.params[i].v, 1e-7);
         }
+    }
+
+    #[test]
+    fn demand_paged_moe_matches_resident_forward_and_gradients() {
+        let _guard = cuda_test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = Device::cuda(0).autodiff();
+        device.seed(4242);
+        let config = OctonionTransformerConfig {
+            vocab_size: 32,
+            d_model: 32,
+            n_heads: 4,
+            seq_len: 8,
+            d_ff: 128,
+            n_layers: 2,
+            pad_token_id: 0,
+            tie_weights: true,
+            moe_enabled: true,
+            moe_experts: 4,
+            moe_start_layer: 1,
+        };
+        let rank = 4;
+        let aux_coeff = 0.01_f32;
+        let resident =
+            crate::models::transformer::OctonionTransformer::new_with_matrix_kernel(
+                config.clone(),
+                &device,
+                crate::models::transformer::MatrixKernel::LowRank,
+                rank,
+            )
+            .unwrap();
+
+        let batch = Tensor::<2, Int>::from_data(
+            TensorData::new(
+                vec![
+                    1, 2, 3, 4, 5, 6, 7, 8,
+                    9, 10, 11, 12, 13, 14, 15, 16,
+                ],
+                [2, 8],
+            ),
+            &device,
+        );
+
+        // Resident forward + backward reference.
+        let (res_logits, res_aux, res_active) =
+            resident.forward_with_aux_loss_and_routing(batch.clone()).unwrap();
+        let res_logits_vec = read_tensor_vec(res_logits.clone()).unwrap();
+        let res_ce = CrossEntropyLoss::new(Some(0), &device).forward(
+            res_logits.slice([0..2, 0..7, 0..32]).reshape([14, 32]),
+            batch.clone().slice([0..2, 1..8]).reshape([14]),
+        );
+        let res_total_loss = res_ce + res_aux.mul_scalar(aux_coeff);
+        let res_loss_val = read_tensor_vec(res_total_loss.clone().detach()).unwrap()[0];
+        let res_grads = res_total_loss.backward();
+
+        // Snapshot resident gradients for MoE layer 1 router & active experts.
+        let res_rw_g = read_tensor_vec(
+            resident.blocks[1]
+                .moe_router
+                .as_ref()
+                .unwrap()
+                .weight
+                .grad(&res_grads)
+                .expect("resident router weight grad"),
+        )
+        .unwrap();
+        let res_rb_g = read_tensor_vec(
+            resident.blocks[1]
+                .moe_router
+                .as_ref()
+                .unwrap()
+                .bias
+                .as_ref()
+                .unwrap()
+                .grad(&res_grads)
+                .expect("resident router bias grad"),
+        )
+        .unwrap();
+        let mut res_exp_a_grads: Vec<Option<Vec<f32>>> = Vec::new();
+        for e in 0..config.moe_experts {
+            let g_opt = if e == 0 {
+                resident.blocks[1]
+                    .ffn_expand
+                    .lowrank
+                    .as_ref()
+                    .unwrap()
+                    .a
+                    .grad(&res_grads)
+            } else {
+                resident.blocks[1].moe_extra_experts[e - 1]
+                    .expand
+                    .lowrank
+                    .as_ref()
+                    .unwrap()
+                    .a
+                    .grad(&res_grads)
+            };
+            res_exp_a_grads.push(g_opt.map(|g| read_tensor_vec(g).unwrap()));
+        }
+
+        // Convert to Demand-Paged OffloadedLowRankModel with minimum VRAM budget.
+        let min_budget = min_block_vram_budget_bytes(&config, rank);
+        let (mut offloaded, mut opt) = OffloadedLowRankModel::from_transformer(
+            resident,
+            config.clone(),
+            rank,
+            min_budget,
+            0.95,
+            0.1,
+            true,
+        )
+        .unwrap();
+        offloaded.moe_aux_loss_coefficient = aux_coeff;
+
+        // Forward equivalence.
+        let off_logits = offloaded.forward_eval(batch.clone(), &device).unwrap();
+        let off_logits_vec = read_tensor_vec(off_logits).unwrap();
+        let max_logit_diff = res_logits_vec
+            .iter()
+            .zip(&off_logits_vec)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_logit_diff < 1e-4,
+            "MoE forward logits mismatch: max_diff={max_logit_diff}"
+        );
+
+        // Backward equivalence.
+        opt.zero_grad();
+        let step_out = offloaded
+            .forward_backward_step(batch, &device, &mut opt)
+            .unwrap();
+        assert_eq!(step_out.missing_grads, 0);
+        assert!(
+            (step_out.loss_value - res_loss_val).abs() < 1e-4,
+            "MoE loss mismatch: off={} res={}",
+            step_out.loss_value,
+            res_loss_val
+        );
+        assert_eq!(step_out.active_experts_by_layer[1], res_active[1]);
+
+        let (rw_idx, rb_idx) = match &offloaded.blocks[1].moe_router {
+            Some((_, wi, _, bi)) => (*wi, *bi),
+            None => panic!("expected MoE router on layer 1"),
+        };
+        let rw_diff = res_rw_g
+            .iter()
+            .zip(&opt.params[rw_idx].grad)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let rb_diff = res_rb_g
+            .iter()
+            .zip(&opt.params[rb_idx].grad)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(rw_diff < 1e-4, "router weight grad max_diff={rw_diff}");
+        assert!(rb_diff < 1e-4, "router bias grad max_diff={rb_diff}");
+
+        // Active expert grads match; inactive experts have no grad and do not change.
+        let mut before_inactive: Vec<(FactorId, Vec<f32>)> = Vec::new();
+        for e in 0..config.moe_experts {
+            let (exp_lr, con_lr) = offloaded.expert_lr_ids(1, e);
+            if res_active[1][e] {
+                assert!(opt.params[exp_lr.a_opt_idx].has_grad);
+                assert!(opt.params[exp_lr.b_opt_idx].has_grad);
+                assert!(opt.params[con_lr.a_opt_idx].has_grad);
+                assert!(opt.params[con_lr.b_opt_idx].has_grad);
+                if let Some(ref res_g) = res_exp_a_grads[e] {
+                    let diff = res_g
+                        .iter()
+                        .zip(&opt.params[exp_lr.a_opt_idx].grad)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(diff < 1e-4, "expert {e} expand.a grad max_diff={diff}");
+                }
+            } else {
+                assert!(!opt.params[exp_lr.a_opt_idx].has_grad);
+                assert!(!opt.params[exp_lr.b_opt_idx].has_grad);
+                assert!(!opt.params[con_lr.a_opt_idx].has_grad);
+                assert!(!opt.params[con_lr.b_opt_idx].has_grad);
+                before_inactive.push((
+                    exp_lr.a_id,
+                    offloaded
+                        .factors
+                        .residency
+                        .host_factor(exp_lr.a_id)
+                        .unwrap()
+                        .values()
+                        .to_vec(),
+                ));
+            }
+        }
+
+        offloaded.apply_optimizer_step(&mut opt, 1e-2).unwrap();
+        for (fid, before) in before_inactive {
+            let after = offloaded
+                .factors
+                .residency
+                .host_factor(fid)
+                .unwrap()
+                .values();
+            assert_eq!(before.as_slice(), after, "inactive expert {fid:?} was modified!");
+        }
+    }
+
+    #[test]
+    fn demand_paged_moe_checkpoint_resume_and_eviction_correctness() {
+        let _guard = cuda_test_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = Device::cuda(0).autodiff();
+        device.seed(7777);
+        let config = OctonionTransformerConfig {
+            vocab_size: 32,
+            d_model: 32,
+            n_heads: 4,
+            seq_len: 8,
+            d_ff: 128,
+            n_layers: 2,
+            pad_token_id: 0,
+            tie_weights: true,
+            moe_enabled: true,
+            moe_experts: 4,
+            moe_start_layer: 1,
+        };
+        let rank = 4;
+        let min_budget = min_block_vram_budget_bytes(&config, rank);
+        let large_budget = min_budget * 8;
+        let batch = Tensor::<2, Int>::from_data(
+            TensorData::new((0..16).map(|i| (i % 31 + 1) as i32).collect::<Vec<_>>(), [2, 8]),
+            &device,
+        );
+
+        // Large budget: verify no redundant expert reloads between fwd and bwd in one step.
+        let (mut m, mut opt) = OffloadedLowRankModel::new_initialized(
+            config.clone(),
+            rank,
+            &device,
+            large_budget,
+            0.95,
+            0.1,
+            true,
+        )
+        .unwrap();
+        opt.zero_grad();
+        let step_out = m.forward_backward_step(batch.clone(), &device, &mut opt).unwrap();
+        let active_count = step_out.active_experts_by_layer[1]
+            .iter()
+            .filter(|&&a| a)
+            .count() as u64;
+        assert!(active_count > 0);
+        assert_eq!(
+            m.factors.stats.expert_loads, active_count,
+            "expected each active expert to load exactly once per step when budget fits"
+        );
+        m.apply_optimizer_step(&mut opt, 1e-2).unwrap();
+
+        // Save V2 checkpoint regardless of GPU residency (evicted state after step).
+        let dir = std::env::temp_dir().join(format!(
+            "octox_moe_ckpt_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model_path = dir.join("model.bin");
+        let opt_path = dir.join("optimizer.bin");
+        m.save_checkpoint(&model_path).unwrap();
+        opt.save_file(&opt_path).unwrap();
+
+        // Load back with tight budget + eager eviction and verify exact logits parity.
+        let expected_logits = read_tensor_vec(m.forward_eval(batch.clone(), &device).unwrap()).unwrap();
+        let loaded_opt = CpuAdamW::load_file(&opt_path).unwrap();
+        let mut loaded_m = OffloadedLowRankModel::load_checkpoint(
+            &model_path,
+            config.clone(),
+            rank,
+            min_budget,
+            &loaded_opt,
+        )
+        .unwrap();
+        loaded_m.eager_evict_after_block = true;
+        let loaded_logits =
+            read_tensor_vec(loaded_m.forward_eval(batch.clone(), &device).unwrap()).unwrap();
+        let max_diff = expected_logits
+            .iter()
+            .zip(&loaded_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff == 0.0,
+            "MoE checkpoint/resume logits mismatch under eager eviction: max_diff={max_diff}"
+        );
+        assert!(
+            loaded_m.factors.stats.expert_evictions > 0,
+            "expected expert evictions under eager_evict_after_block"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

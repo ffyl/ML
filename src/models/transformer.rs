@@ -688,8 +688,8 @@ impl ModuleVisitor for ParameterIdCollector {
 /// Additional experts use the same compact Octonion FFN parameterization as expert zero.
 #[derive(Module, Debug)]
 pub struct OctonionExpert {
-    expand: MatrixLinearModule,
-    contract: MatrixLinearModule,
+    pub(crate) expand: MatrixLinearModule,
+    pub(crate) contract: MatrixLinearModule,
     activation: Gelu,
 }
 impl OctonionExpert {

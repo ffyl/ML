@@ -150,12 +150,6 @@ where
     if options.lowrank_cpu_offload && options.matrix_kernel != "lowrank" {
         return Err("--lowrank-cpu-offload requires --matrix-kernel lowrank".into());
     }
-    if options.lowrank_cpu_offload && options.moe_enabled {
-        return Err(
-            "--lowrank-cpu-offload currently supports dense FFN only (incompatible with --moe)"
-                .into(),
-        );
-    }
     if options.moe_enabled && !(2..=16).contains(&options.moe_experts) {
         return Err("MoE expert count must be in 2..=16".into());
     }
