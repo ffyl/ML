@@ -38,14 +38,14 @@ jobs:
     # that has an NVIDIA GPU, driver, and the CUDA Toolkit installed.
     runs-on: [self-hosted, linux, x64, octox-cuda]
     timeout-minutes: 120
-    env:
-      # Keep artifacts outside the checkout: actions/checkout cleans the workspace.
-      CARGO_TARGET_DIR: ${{ runner.workspace }}/../octox-ml-target
-      CARGO_INCREMENTAL: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Run release test suite
+        env:
+          # runner.workspace is available in step context; keep artifacts outside the checkout.
+          CARGO_TARGET_DIR: ${{ runner.workspace }}/../octox-ml-target
+          CARGO_INCREMENTAL: "1"
         run: cargo test --locked --release
