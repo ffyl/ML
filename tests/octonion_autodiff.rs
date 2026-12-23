@@ -69,7 +69,7 @@ fn reference_cuda_gradients(
 fn autodiff_supports_default_cuda_autodiff_device_without_checkpointing() {
     let device = Device::cuda(0).autodiff();
     let input = Tensor::<2>::from_data(
-        TensorData::new(vec![0.1f32; 2 * 24], [2, 24]),
+        TensorData::new(vec![0.1f32; 2 * 16], [2, 16]),
         &device,
     )
     .require_grad();
