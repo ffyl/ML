@@ -45,7 +45,7 @@ impl Default for Settings {
 }
 
 struct DataInfo {
-    tokens: u64, validation: u64, windows: u64, docs: u64, vocab: u64, seq: u64,
+    tokens: u64, validation: u64, windows: u64, docs: u64, vocab: u64, seq: u64, train_sha256: String,
 }
 fn field(v: &serde_json::Value, path: &[&str]) -> u64 {
     path.iter().try_fold(v, |x, k| x.get(*k))
@@ -62,6 +62,7 @@ fn data_info(path: &str) -> Result<DataInfo, String> {
         docs: field(&v, &["train", "document_count"]),
         vocab: field(&v, &["vocabulary_size"]),
         seq: field(&v, &["windowing", "sequence_length"]),
+        train_sha256: v.get("train").and_then(|x| x.get("artifact_sha256")).and_then(|x| x.as_str()).unwrap_or_default().to_owned(),
     };
     if d.tokens == 0 || d.windows == 0 {
         return Err("manifest has no training tokens/windows".into());
@@ -94,24 +95,73 @@ fn model_parameter_count(data: &DataInfo, tied_embeddings: bool) -> u64 {
     token_embeddings + position_embeddings + lm_head + layers * block_parameters + final_norm
 }
 
-fn last_speed() -> Option<f64> {
-    let mut found = None;
-    for entry in fs::read_dir("target").ok()?.flatten() {
-        let path = entry.path().join("metrics.jsonl");
-        if let Ok(content) = fs::read_to_string(path) {
-            for line in content.lines().rev().take(30) {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-                    if let Some(rate) = value.get("targets_per_second")
-                        .and_then(|x| x.as_f64()).filter(|x| *x > 0.0) {
-                        found = Some(rate);
-                        break;
-                    }
+fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> {
+    let mut roots = vec![Path::new("target").to_path_buf()];
+    if let Some(parent) = Path::new(&settings.output).parent() {
+        roots.push(if parent.as_os_str().is_empty() { Path::new(".").to_path_buf() } else { parent.to_path_buf() });
+    }
+    roots.sort();
+    roots.dedup();
+
+    let mut candidates = Vec::new();
+    for root in roots {
+        let Ok(entries) = fs::read_dir(root) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() { continue; }
+            let config_path = path.join("run.json");
+            let Ok(config_text) = fs::read_to_string(config_path) else { continue };
+            let Ok(config) = serde_json::from_str::<serde_json::Value>(&config_text) else { continue };
+
+            let matches = config.get("train_artifact_sha256").and_then(|v| v.as_str()) == Some(data.train_sha256.as_str())
+                && config.get("batch_size").and_then(|v| v.as_u64()) == Some(settings.batch as u64)
+                && config.get("sequence_length").and_then(|v| v.as_u64()) == Some(data.seq)
+                && config.get("d_model").and_then(|v| v.as_u64()) == Some(trainer::D_MODEL as u64)
+                && config.get("d_ff").and_then(|v| v.as_u64()) == Some(trainer::D_FF as u64)
+                && config.get("layers").and_then(|v| v.as_u64()) == Some(trainer::LAYERS as u64)
+                && config.get("heads").and_then(|v| v.as_u64()) == Some(trainer::HEADS as u64)
+                && config.get("tie_weights").and_then(|v| v.as_bool()) == Some(settings.tied)
+                && config.get("gradient_checkpointing").and_then(|v| v.as_bool()) == Some(settings.checkpoint)
+                && config.get("octonion_forward_kernel").and_then(|v| v.as_str()) == Some(settings.kernel.as_str());
+            if !matches { continue; }
+
+            let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            candidates.push((modified, path));
+        }
+    }
+    candidates.sort_by_key(|(modified, _)| *modified);
+    for (_, path) in candidates.into_iter().rev() {
+        let metrics_path = path.join("metrics.jsonl");
+        let Ok(content) = fs::read_to_string(metrics_path) else { continue };
+        for line in content.lines().rev() {
+            let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            if let Some(rate) = row.get("targets_per_second").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0) {
+                return Some(rate);
+            }
+        }
+        let summary_path = path.join("summary.json");
+        if let Ok(summary) = fs::read_to_string(summary_path) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&summary) {
+                if let Some(rate) = value.get("average_training_targets_per_second").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0) {
+                    return Some(rate);
                 }
             }
         }
     }
-    found
+    None
 }
+
+fn format_duration(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 { return "unavailable".into(); }
+    let total = seconds.round() as u64;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 { format!("{hours}h {minutes:02}m") }
+    else if minutes > 0 { format!("{minutes}m {secs:02}s") }
+    else { format!("{secs}s") }
+}
+
 fn fmt(n: u64) -> String {
     let raw = n.to_string();
     let mut out = String::new();
@@ -592,15 +642,21 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
 
     let estimate = match data_info(&settings.data) {
         Ok(d) => {
-            let updates = d.windows.div_ceil(settings.batch.max(1) as u64) * settings.epochs as u64;
-            let eta = last_speed().map(|rate| format!("{:.1} min", d.tokens as f64 * settings.epochs as f64 / rate / 60.0))
-                .unwrap_or_else(|| "not calibrated".into());
+            let updates_per_epoch = d.windows.div_ceil(settings.batch.max(1) as u64);
+            let updates = updates_per_epoch.saturating_mul(settings.epochs as u64);
+            // Each document contributes one EOS target in addition to its content tokens.
+            let targets_per_epoch = d.tokens.saturating_add(d.docs);
+            let speed = matching_training_speed(&d, settings);
+            let per_epoch = speed.map(|rate| format_duration(targets_per_epoch as f64 / rate));
+            let total_eta = speed.map(|rate| format_duration(targets_per_epoch as f64 * settings.epochs as f64 / rate));
             vec![
-                Line::from(format!("Epochs             {}", settings.epochs)),
-                Line::from(format!("Batch size         {}", settings.batch)),
-                Line::from(format!("Optimizer updates  ~{}", fmt(updates))),
-                Line::from(format!("Total train tokens {}", fmt(d.tokens.saturating_mul(settings.epochs as u64)))),
-                Line::from(format!("Estimated ETA      {eta}")),
+                Line::from(format!("Epochs                 {}", settings.epochs)),
+                Line::from(format!("Steps per epoch        ~{}", fmt(updates_per_epoch))),
+                Line::from(format!("Total optimizer steps  ~{}", fmt(updates))),
+                Line::from(format!("Train targets / epoch  ~{}", fmt(targets_per_epoch))),
+                Line::from(format!("Time per full epoch    {}", per_epoch.unwrap_or_else(|| "needs matching run".into()))),
+                Line::from(format!("All epochs estimate    {}", total_eta.unwrap_or_else(|| "needs matching run".into()))),
+                Line::from(if speed.is_some() { "Speed source: matching dataset + model + batch + kernel".into() } else { "ETA unavailable: run this exact configuration once to calibrate.".into() }),
             ]
         }
         Err(_) => vec![Line::from("Training estimate unavailable")],
