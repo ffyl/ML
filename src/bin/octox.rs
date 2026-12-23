@@ -656,7 +656,7 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
                 Line::from(format!("Train targets / epoch  ~{}", fmt(targets_per_epoch))),
                 Line::from(format!("Time per full epoch    {}", per_epoch.unwrap_or_else(|| "needs matching run".into()))),
                 Line::from(format!("All epochs estimate    {}", total_eta.unwrap_or_else(|| "needs matching run".into()))),
-                Line::from(if speed.is_some() { "Speed source: matching dataset + model + batch + kernel".into() } else { "ETA unavailable: run this exact configuration once to calibrate.".into() }),
+                Line::from(if speed.is_some() { "Speed source: matching dataset + model + batch + kernel" } else { "ETA unavailable: run this exact configuration once to calibrate." }),
             ]
         }
         Err(_) => vec![Line::from("Training estimate unavailable")],
