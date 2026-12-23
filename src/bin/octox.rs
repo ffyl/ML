@@ -68,6 +68,32 @@ fn data_info(path: &str) -> Result<DataInfo, String> {
     }
     Ok(d)
 }
+fn model_parameter_count(data: &DataInfo, tied_embeddings: bool) -> u64 {
+    let d_model = trainer::D_MODEL as u64;
+    let d_ff = trainer::D_FF as u64;
+    let layers = trainer::LAYERS as u64;
+    let vocab = data.vocab;
+    let sequence = data.seq;
+
+    // OctonionLinear stores [8, out_features / 8, in_features / 8].
+    let octonion_linear = |input: u64, output: u64| {
+        8 * (output / 8) * (input / 8)
+    };
+    let qkv = octonion_linear(d_model, 3 * d_model);
+    let attention_output = octonion_linear(d_model, d_model);
+    let ffn_expand = octonion_linear(d_model, d_ff);
+    let ffn_contract = octonion_linear(d_ff, d_model);
+    let block_norms = 2 * d_model;
+    let block_parameters = qkv + attention_output + ffn_expand + ffn_contract + block_norms;
+
+    let token_embeddings = vocab * d_model;
+    let position_embeddings = sequence * d_model;
+    let lm_head = if tied_embeddings { 0 } else { vocab * d_model };
+    let final_norm = d_model;
+
+    token_embeddings + position_embeddings + lm_head + layers * block_parameters + final_norm
+}
+
 fn last_speed() -> Option<f64> {
     let mut found = None;
     for entry in fs::read_dir("target").ok()?.flatten() {
@@ -520,7 +546,7 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
     let body = Layout::default().direction(Direction::Vertical)
         .constraints([Constraint::Percentage(44), Constraint::Percentage(56)]).split(outer[2]);
     let columns = Layout::default().direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)]).split(body[0]);
+        .constraints([Constraint::Percentage(34), Constraint::Percentage(33), Constraint::Percentage(33)]).split(body[0]);
 
     let dataset = match data_info(&settings.data) {
         Ok(d) => vec![
@@ -542,6 +568,28 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
         columns[0],
     );
 
+    let model = match data_info(&settings.data) {
+        Ok(d) => {
+            let parameters = model_parameter_count(&d, settings.tied);
+            vec![
+                Line::from(format!("Trainable params  {}", fmt(parameters))),
+                Line::from(format!("Weights FP32      {}", human_bytes(parameters.saturating_mul(4)))),
+                Line::from(format!("Weights FP16      {}", human_bytes(parameters.saturating_mul(2)))),
+                Line::from(format!("D model / FFN     {} / {}", trainer::D_MODEL, trainer::D_FF)),
+                Line::from(format!("Layers / Heads    {} / {}", trainer::LAYERS, trainer::HEADS)),
+                Line::from(format!("Vocabulary        {}", fmt(d.vocab))),
+                Line::from(format!("Context           {}", fmt(d.seq))),
+                Line::from(format!("LM embeddings     {}", if settings.tied { "TIED" } else { "UNTIED" })),
+                Line::from("Weights only; excludes optimizer and activations."),
+            ]
+        }
+        Err(_) => vec![Line::from("Model estimate unavailable until dataset manifest is valid.")],
+    };
+    frame.render_widget(
+        Paragraph::new(model).block(Block::default().title(" MODEL CONFIGURATION ").borders(Borders::ALL)).wrap(Wrap { trim: true }),
+        columns[1],
+    );
+
     let estimate = match data_info(&settings.data) {
         Ok(d) => {
             let updates = d.windows.div_ceil(settings.batch.max(1) as u64) * settings.epochs as u64;
@@ -559,7 +607,7 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
     };
     frame.render_widget(
         Paragraph::new(estimate).block(Block::default().title(" TRAINING ESTIMATE ").borders(Borders::ALL)).wrap(Wrap { trim: true }),
-        columns[1],
+        columns[2],
     );
 
     let config_area = body[1];
