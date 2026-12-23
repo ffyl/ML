@@ -66,6 +66,28 @@ fn reference_cuda_gradients(
 }
 
 #[test]
+fn autodiff_supports_default_cuda_autodiff_device_without_checkpointing() {
+    let device = Device::cuda(0).autodiff();
+    let input = Tensor::<2>::from_data(
+        TensorData::new(vec![0.1f32; 2 * 24], [2, 24]),
+        &device,
+    )
+    .require_grad();
+    let weights = Tensor::<3>::from_data(
+        TensorData::new(vec![0.2f32; 8 * 3 * 2], [8, 3, 2]),
+        &device,
+    )
+    .require_grad();
+
+    let output = octonion_forward_cuda_autodiff(input.clone(), weights.clone())
+        .expect("forward on default CUDA autodiff device");
+    let gradients = output.sum().backward();
+
+    assert!(input.grad(&gradients).is_some());
+    assert!(weights.grad(&gradients).is_some());
+}
+
+#[test]
 fn autodiff_tracks_each_operand_with_both_checkpoint_strategies() {
     let device = Device::cuda(0);
     let (batch, in_groups, out_groups) = (2usize, 3usize, 2usize);
