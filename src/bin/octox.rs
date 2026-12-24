@@ -27,6 +27,8 @@ use crossterm::{
 use octox::{
     data::wiki::{BOS_ID, EOS_ID, PAD_ID},
     models::generation::{greedy_generate, load_inference_checkpoint},
+    sft::cli::SFT_EXAMPLE_JSONL,
+    sft::lora::LoraConfig,
 };
 use ratatui::{
     Frame, Terminal,
@@ -157,6 +159,60 @@ impl Default for Settings {
             d_ff: default_d_ff(),
             n_layers: default_n_layers(),
             lowrank_rank: default_lowrank_rank(),
+        }
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SftSettings {
+    base_checkpoint: String,
+    tokenizer: String,
+    data: String,
+    validation_data: String,
+    output: String,
+    resume: String,
+    max_steps: usize,
+    batch_size: usize,
+    max_seq_len: usize,
+    learning_rate: f64,
+    weight_decay: f32,
+    beta_2: f32,
+    grad_clip: f32,
+    seed: u64,
+    save_every: usize,
+    log_every: usize,
+    lora_rank: usize,
+    lora_alpha: f32,
+    lora_dropout: f64,
+    lora_targets: String,
+    lora_layers: String,
+}
+
+impl Default for SftSettings {
+    fn default() -> Self {
+        Self {
+            base_checkpoint: "target/octox_run".into(),
+            tokenizer: "data/processed/wiki_en/tokenizer.json".into(),
+            data: "data/sft_train.jsonl".into(),
+            validation_data: String::new(),
+            output: "target/octox_sft".into(),
+            resume: String::new(),
+            max_steps: 100,
+            batch_size: 4,
+            max_seq_len: 0,
+            learning_rate: 0.0002,
+            weight_decay: 0.0,
+            beta_2: 0.999,
+            grad_clip: 1.0,
+            seed: 42,
+            save_every: 100,
+            log_every: 10,
+            lora_rank: 8,
+            lora_alpha: 16.0,
+            lora_dropout: 0.05,
+            lora_targets: "all".into(),
+            lora_layers: "all".into(),
         }
     }
 }
@@ -1687,6 +1743,643 @@ fn inference_playground(
     Ok(())
 }
 
+fn sft_settings_path() -> PathBuf {
+    Path::new("target").join("octox_tui_sft.json")
+}
+
+fn load_sft_settings(main: &Settings) -> SftSettings {
+    if let Ok(raw) = fs::read_to_string(sft_settings_path()) {
+        if let Ok(settings) = serde_json::from_str::<SftSettings>(&raw) {
+            return settings;
+        }
+    }
+    let mut settings = SftSettings::default();
+    if !main.output.trim().is_empty() {
+        settings.base_checkpoint = main.output.trim().to_owned();
+        settings.output = format!("{}_sft", main.output.trim());
+    }
+    let tokenizer = Path::new(&main.data).join("tokenizer.json");
+    if tokenizer.is_file() {
+        settings.tokenizer = tokenizer.display().to_string();
+    }
+    settings
+}
+
+fn save_sft_settings(settings: &SftSettings) -> Result<(), String> {
+    fs::create_dir_all("target").map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+    fs::write(sft_settings_path(), bytes).map_err(|e| e.to_string())
+}
+
+fn sft_setting_rows(settings: &SftSettings) -> Vec<(&'static str, String)> {
+    vec![
+        ("Base checkpoint", settings.base_checkpoint.clone()),
+        ("Tokenizer", settings.tokenizer.clone()),
+        ("Training JSONL", settings.data.clone()),
+        ("Validation JSONL", settings.validation_data.clone()),
+        ("Output directory", settings.output.clone()),
+        ("Resume adapter", settings.resume.clone()),
+        ("Max steps", settings.max_steps.to_string()),
+        ("Batch size", settings.batch_size.to_string()),
+        ("Max sequence length", settings.max_seq_len.to_string()),
+        ("Learning rate", settings.learning_rate.to_string()),
+        ("Weight decay", settings.weight_decay.to_string()),
+        ("Beta2", settings.beta_2.to_string()),
+        ("Gradient clip", settings.grad_clip.to_string()),
+        ("Random seed", settings.seed.to_string()),
+        ("Save every", settings.save_every.to_string()),
+        ("Log every", settings.log_every.to_string()),
+        ("LoRA rank", settings.lora_rank.to_string()),
+        ("LoRA alpha", settings.lora_alpha.to_string()),
+        ("LoRA dropout", settings.lora_dropout.to_string()),
+        ("LoRA targets", settings.lora_targets.clone()),
+        ("LoRA layers", settings.lora_layers.clone()),
+    ]
+}
+
+fn edit_value_modal(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    label: &str,
+    initial: &str,
+) -> io::Result<Option<String>> {
+    let mut value = initial.to_owned();
+    loop {
+        terminal.draw(|frame| {
+            let area = centered_rect(70, 7, frame.area());
+            frame.render_widget(Clear, area);
+            let block = Block::default()
+                .title(Span::styled(
+                    format!(" Edit {label} "),
+                    Style::default()
+                        .fg(ACCENT_RED_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT_RED))
+                .style(Style::default().bg(BG_PANEL).fg(FG_WHITE));
+            let paragraph = Paragraph::new(vec![
+                Line::from(Span::styled(value.as_str(), Style::default().fg(FG_WHITE))),
+                Line::from(Span::styled(
+                    "Enter: apply   Esc: cancel",
+                    Style::default().fg(FG_MUTED),
+                )),
+            ])
+            .block(block);
+            frame.render_widget(paragraph, area);
+            frame.set_cursor_position((area.x + 1 + value.chars().count() as u16, area.y + 2));
+        })?;
+        if let Event::Key(key) = event::read()? {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match key.code {
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Enter => return Ok(Some(value)),
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    value.push(ch)
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn edit_sft_setting(
+    settings: &mut SftSettings,
+    index: usize,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> io::Result<()> {
+    let rows = sft_setting_rows(settings);
+    let Some((label, current)) = rows.get(index) else {
+        return Ok(());
+    };
+    let Some(value) = edit_value_modal(terminal, &format!("SFT · {label}"), current)? else {
+        return Ok(());
+    };
+    let trimmed = value.trim();
+    match index {
+        0 => settings.base_checkpoint = trimmed.to_owned(),
+        1 => settings.tokenizer = trimmed.to_owned(),
+        2 => settings.data = trimmed.to_owned(),
+        3 => settings.validation_data = trimmed.to_owned(),
+        4 => settings.output = trimmed.to_owned(),
+        5 => settings.resume = trimmed.to_owned(),
+        6 => {
+            if let Ok(v) = trimmed.parse::<usize>() {
+                if v > 0 {
+                    settings.max_steps = v;
+                }
+            }
+        }
+        7 => {
+            if let Ok(v) = trimmed.parse::<usize>() {
+                if v > 0 {
+                    settings.batch_size = v;
+                }
+            }
+        }
+        8 => {
+            if let Ok(v) = trimmed.parse::<usize>() {
+                settings.max_seq_len = v;
+            }
+        }
+        9 => {
+            if let Ok(v) = trimmed.parse::<f64>() {
+                if v.is_finite() && v > 0.0 {
+                    settings.learning_rate = v;
+                }
+            }
+        }
+        10 => {
+            if let Ok(v) = trimmed.parse::<f32>() {
+                if v.is_finite() && v >= 0.0 {
+                    settings.weight_decay = v;
+                }
+            }
+        }
+        11 => {
+            if let Ok(v) = trimmed.parse::<f32>() {
+                if v.is_finite() && (0.0..1.0).contains(&v) {
+                    settings.beta_2 = v;
+                }
+            }
+        }
+        12 => {
+            if let Ok(v) = trimmed.parse::<f32>() {
+                if v.is_finite() && v > 0.0 {
+                    settings.grad_clip = v;
+                }
+            }
+        }
+        13 => {
+            if let Ok(v) = trimmed.parse::<u64>() {
+                settings.seed = v;
+            }
+        }
+        14 => {
+            if let Ok(v) = trimmed.parse::<usize>() {
+                if v > 0 {
+                    settings.save_every = v;
+                }
+            }
+        }
+        15 => {
+            if let Ok(v) = trimmed.parse::<usize>() {
+                if v > 0 {
+                    settings.log_every = v;
+                }
+            }
+        }
+        16 => {
+            if let Ok(v) = trimmed.parse::<usize>() {
+                if v > 0 {
+                    settings.lora_rank = v;
+                }
+            }
+        }
+        17 => {
+            if let Ok(v) = trimmed.parse::<f32>() {
+                if v.is_finite() && v >= 0.0 {
+                    settings.lora_alpha = v;
+                }
+            }
+        }
+        18 => {
+            if let Ok(v) = trimmed.parse::<f64>() {
+                if v.is_finite() && (0.0..1.0).contains(&v) {
+                    settings.lora_dropout = v;
+                }
+            }
+        }
+        19 => settings.lora_targets = trimmed.to_owned(),
+        20 => settings.lora_layers = trimmed.to_owned(),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn sft_cli_args(settings: &SftSettings) -> Result<Vec<String>, String> {
+    let required = |value: &str, name: &str| -> Result<String, String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            Err(format!("set {name} first"))
+        } else {
+            Ok(trimmed.to_owned())
+        }
+    };
+    let base_checkpoint = required(&settings.base_checkpoint, "Base checkpoint")?;
+    let tokenizer = required(&settings.tokenizer, "Tokenizer")?;
+    let data = required(&settings.data, "Training JSONL")?;
+    let output = required(&settings.output, "Output directory")?;
+    if settings.max_steps == 0 {
+        return Err("Max steps must be positive".into());
+    }
+    if settings.batch_size == 0 {
+        return Err("Batch size must be positive".into());
+    }
+    if !settings.learning_rate.is_finite() || settings.learning_rate <= 0.0 {
+        return Err("Learning rate must be finite and positive".into());
+    }
+    if !settings.weight_decay.is_finite() || settings.weight_decay < 0.0 {
+        return Err("Weight decay must be finite and nonnegative".into());
+    }
+    if !settings.beta_2.is_finite() || !(0.0..1.0).contains(&settings.beta_2) {
+        return Err("Beta2 must be in [0, 1)".into());
+    }
+    if !settings.grad_clip.is_finite() || settings.grad_clip <= 0.0 {
+        return Err("Gradient clip must be finite and positive".into());
+    }
+    if settings.save_every == 0 || settings.log_every == 0 {
+        return Err("Save every and Log every must be positive".into());
+    }
+    if settings.lora_rank == 0 {
+        return Err("LoRA rank must be positive".into());
+    }
+    if !settings.lora_alpha.is_finite() || settings.lora_alpha < 0.0 {
+        return Err("LoRA alpha must be finite and nonnegative".into());
+    }
+    if !settings.lora_dropout.is_finite() || !(0.0..1.0).contains(&settings.lora_dropout) {
+        return Err("LoRA dropout must be in [0, 1)".into());
+    }
+    if settings.lora_targets.trim().is_empty() {
+        return Err("LoRA targets cannot be empty".into());
+    }
+    LoraConfig::parse_targets(&[settings.lora_targets.trim().to_owned()])?;
+    let lora_layers = settings.lora_layers.trim();
+    if lora_layers.is_empty() {
+        return Err("LoRA layers cannot be empty; use 'all' for all layers".into());
+    }
+    if !lora_layers.eq_ignore_ascii_case("all") {
+        LoraConfig::parse_layers(lora_layers)?;
+    }
+
+    let mut args = vec![
+        "sft".to_owned(),
+        "--base-checkpoint".to_owned(),
+        base_checkpoint,
+        "--tokenizer".to_owned(),
+        tokenizer,
+        "--data".to_owned(),
+        data,
+        "--output".to_owned(),
+        output,
+        "--max-steps".to_owned(),
+        settings.max_steps.to_string(),
+        "--batch-size".to_owned(),
+        settings.batch_size.to_string(),
+        "--max-seq-len".to_owned(),
+        settings.max_seq_len.to_string(),
+        "--learning-rate".to_owned(),
+        settings.learning_rate.to_string(),
+        "--weight-decay".to_owned(),
+        settings.weight_decay.to_string(),
+        "--beta-2".to_owned(),
+        settings.beta_2.to_string(),
+        "--grad-clip".to_owned(),
+        settings.grad_clip.to_string(),
+        "--seed".to_owned(),
+        settings.seed.to_string(),
+        "--save-every".to_owned(),
+        settings.save_every.to_string(),
+        "--log-every".to_owned(),
+        settings.log_every.to_string(),
+        "--lora-rank".to_owned(),
+        settings.lora_rank.to_string(),
+        "--lora-alpha".to_owned(),
+        settings.lora_alpha.to_string(),
+        "--lora-dropout".to_owned(),
+        settings.lora_dropout.to_string(),
+        "--lora-targets".to_owned(),
+        settings.lora_targets.trim().to_owned(),
+        "--lora-layers".to_owned(),
+        lora_layers.to_owned(),
+    ];
+    let validation_data = settings.validation_data.trim();
+    if !validation_data.is_empty() {
+        args.extend(["--validation-data".to_owned(), validation_data.to_owned()]);
+    }
+    let resume = settings.resume.trim();
+    if !resume.is_empty() {
+        args.extend(["--resume".to_owned(), resume.to_owned()]);
+    }
+    Ok(args)
+}
+
+fn format_command(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.chars().any(char::is_whitespace) {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn suspend_tui() -> Result<(), String> {
+    disable_raw_mode().map_err(|e| e.to_string())?;
+    execute!(io::stdout(), Show, LeaveAlternateScreen).map_err(|e| e.to_string())
+}
+
+fn resume_tui() -> Result<(), String> {
+    enable_raw_mode().map_err(|e| e.to_string())?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        TerminalClear(ClearType::All),
+        MoveTo(0, 0),
+        Hide
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn launch_sft_from_tui(
+    settings: &SftSettings,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> Result<String, String> {
+    let args = sft_cli_args(settings)?;
+    save_sft_settings(settings)?;
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    suspend_tui()?;
+    let outcome = Command::new(&exe).args(&args).status();
+    let restore = resume_tui();
+    let cleared = terminal.clear().map_err(|e| e.to_string());
+    restore?;
+    cleared?;
+    let status = outcome.map_err(|e| format!("failed to launch SFT: {e}"))?;
+    if status.success() {
+        Ok(format!(
+            "SFT finished. Adapters and metrics are in {}.",
+            settings.output.trim()
+        ))
+    } else {
+        Err(format!("SFT exited with {status}"))
+    }
+}
+
+fn render_sft_screen(
+    frame: &mut Frame,
+    settings: &SftSettings,
+    selected: usize,
+    status: &str,
+) {
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(3),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(brand_header("SFT · LORA TRAINING")).block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(ACCENT_RED))
+                .style(Style::default().bg(BG_DARK)),
+        ),
+        outer[0],
+    );
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+        .split(outer[1]);
+
+    let rows = sft_setting_rows(settings);
+    let items: Vec<ListItem> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (name, value))| {
+            let is_sel = i == selected;
+            let row_style = if is_sel {
+                Style::default()
+                    .fg(FG_WHITE)
+                    .bg(BG_SELECTED)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(FG_GRAY).bg(BG_PANEL)
+            };
+            let display_value = if value.is_empty() && matches!(i, 3 | 5) {
+                "(none)".to_owned()
+            } else {
+                value.clone()
+            };
+            let val_style = if is_sel {
+                row_style
+            } else {
+                Style::default().fg(FG_WHITE).bg(BG_PANEL)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {:<26} ", name), row_style),
+                Span::styled(display_value, val_style),
+            ]))
+            .style(row_style)
+        })
+        .collect();
+    let mut list_state = ListState::default();
+    list_state.select(Some(selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(themed_block(Span::styled(
+                " SFT / LORA CONFIGURATION ",
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .highlight_style(
+                Style::default()
+                    .bg(BG_SELECTED)
+                    .fg(FG_WHITE)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("› "),
+        columns[0],
+        &mut list_state,
+    );
+
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
+        .split(columns[1]);
+    let example = vec![
+        Line::from(Span::styled(
+            "EXAMPLE JSONL (one object per line, shared with CLI --help)",
+            Style::default()
+                .fg(ACCENT_RED_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            SFT_EXAMPLE_JSONL,
+            Style::default().fg(FG_WHITE),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Optional fields: \"input\", \"context\".",
+            Style::default().fg(FG_GRAY),
+        )),
+        Line::from(Span::styled(
+            "Prompt: ### Context / ### Instruction / ### Input / ### Response",
+            Style::default().fg(FG_GRAY),
+        )),
+        Line::from(Span::styled(
+            "Only response tokens + EOS are supervised; BOS/prompt/padding labels are -100.",
+            Style::default().fg(FG_GRAY),
+        )),
+        Line::from(Span::styled(
+            "Base checkpoint is never modified; adapters save under <output>/adapters/.",
+            Style::default().fg(FG_MUTED),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(example)
+            .wrap(Wrap { trim: false })
+            .block(themed_block(Span::styled(
+                " EXAMPLE DATA ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            ))),
+        right[0],
+    );
+
+    let command = match sft_cli_args(settings) {
+        Ok(args) => format!("octox {}", format_command(&args)),
+        Err(error) => format!("Incomplete configuration: {error}"),
+    };
+    let checkpoint = if settings.base_checkpoint.trim().is_empty() {
+        "<base>"
+    } else {
+        settings.base_checkpoint.trim()
+    };
+    let output = if settings.output.trim().is_empty() {
+        "<output>"
+    } else {
+        settings.output.trim()
+    };
+    let tokenizer = if settings.tokenizer.trim().is_empty() {
+        "<tokenizer>"
+    } else {
+        settings.tokenizer.trim()
+    };
+    let commands = vec![
+        Line::from(Span::styled(
+            "TRAIN",
+            Style::default()
+                .fg(ACCENT_RED_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(command, Style::default().fg(FG_WHITE))),
+        Line::from(""),
+        Line::from(Span::styled(
+            "BASE + ADAPTER INFERENCE",
+            Style::default()
+                .fg(ACCENT_RED_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "octox generate --checkpoint {checkpoint} --tokenizer {tokenizer} --adapter {output}/adapters/adapter-NNNNNN --prompt \"...\" --max-new-tokens 128"
+            ),
+            Style::default().fg(FG_GRAY),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "MERGE (LowRank base only)",
+            Style::default()
+                .fg(ACCENT_RED_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "octox sft merge --base-checkpoint {checkpoint} --adapter {output}/adapters/adapter-NNNNNN --output {output}_merged"
+            ),
+            Style::default().fg(FG_GRAY),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "CPU-offload paged SFT is not implemented; runs use standard Burn CUDA.",
+            Style::default().fg(FG_MUTED),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(commands)
+            .wrap(Wrap { trim: false })
+            .block(themed_block(Span::styled(
+                " EXAMPLE COMMANDS ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            ))),
+        right[1],
+    );
+
+    let footer = Paragraph::new(vec![
+        Line::from(Span::styled(
+            status,
+            Style::default().fg(ACCENT_RED_BRIGHT),
+        )),
+        Line::from(Span::styled(
+            "↑/↓ Navigate  Enter Edit  S Start SFT  Esc Back",
+            Style::default().fg(FG_MUTED),
+        )),
+    ])
+    .block(
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(BORDER_GRAY))
+            .style(Style::default().bg(BG_DARK)),
+    );
+    frame.render_widget(footer, outer[2]);
+}
+
+fn sft_training_screen(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    main: &Settings,
+) -> Result<(), String> {
+    let mut settings = load_sft_settings(main);
+    let mut selected = 0usize;
+    let mut status = "Configure LoRA SFT, then press S to start. Esc returns.".to_string();
+    loop {
+        terminal
+            .draw(|frame| render_sft_screen(frame, &settings, selected, &status))
+            .map_err(|e| e.to_string())?;
+        if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
+            continue;
+        }
+        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                let _ = save_sft_settings(&settings);
+                return Ok(());
+            }
+            KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Down => {
+                selected = (selected + 1).min(sft_setting_rows(&settings).len().saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                edit_sft_setting(&mut settings, selected, terminal).map_err(|e| e.to_string())?;
+                let _ = save_sft_settings(&settings);
+                status = "Setting saved.".into();
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                status = match launch_sft_from_tui(&settings, terminal) {
+                    Ok(message) => message,
+                    Err(error) => format!("SFT failed: {error}"),
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
 fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str) {
     let area = frame.area();
     frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
@@ -2042,7 +2735,7 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
             Style::default().fg(ACCENT_RED_BRIGHT),
         )),
         Line::from(Span::styled(
-            "↑/↓ Navigate  Enter Edit  Space Toggle  S Start  A Attach  C Checkpoints  I Inference  Q Quit",
+            "↑/↓ Navigate  Enter Edit  Space Toggle  S Start  A Attach  C Checkpoints  I Inference  L SFT LoRA  Q Quit",
             Style::default().fg(FG_MUTED),
         )),
     ])
@@ -3203,6 +3896,12 @@ fn tui() -> Result<(), String> {
                     Err(error) => message = format!("Cannot attach to training: {error}"),
                 }
             }
+            KeyCode::Char('l') | KeyCode::Char('L') => {
+                match sft_training_screen(&mut terminal, &settings) {
+                    Ok(()) => message = "Returned from SFT LoRA Training.".into(),
+                    Err(error) => message = format!("SFT screen unavailable: {error}"),
+                }
+            }
             KeyCode::Char('c') | KeyCode::Char('C') => {
                 let manifest_path = Path::new(&settings.data).join("manifest.json");
                 let manifest_raw = fs::read_to_string(&manifest_path)
@@ -3262,6 +3961,55 @@ fn tui() -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(test)]
+mod sft_tui_tests {
+    use super::{SFT_EXAMPLE_JSONL, SftSettings, format_command, sft_cli_args};
+
+    #[test]
+    fn shares_valid_example_jsonl_with_cli() {
+        let value: serde_json::Value = serde_json::from_str(SFT_EXAMPLE_JSONL).unwrap();
+        assert!(value.get("instruction").and_then(|v| v.as_str()).is_some());
+        assert!(value.get("output").and_then(|v| v.as_str()).is_some());
+    }
+
+    #[test]
+    fn builds_sft_cli_args_for_training_and_resume() {
+        let mut settings = SftSettings::default();
+        settings.validation_data = "data/val.jsonl".into();
+        settings.resume = "target/octox_sft/adapters/adapter-000100".into();
+        settings.lora_targets = "q,k,v,o,ffn_expand,ffn_contract".into();
+        settings.lora_layers = "0,2-3".into();
+        let args = sft_cli_args(&settings).unwrap();
+        assert_eq!(args[0], "sft");
+        assert!(args.windows(2).any(|w| w == ["--validation-data", "data/val.jsonl"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--resume", "target/octox_sft/adapters/adapter-000100"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--lora-layers", "0,2-3"]));
+        assert!(format_command(&args).starts_with("sft --base-checkpoint "));
+    }
+
+    #[test]
+    fn sft_cli_args_rejects_missing_or_invalid_configuration() {
+        let mut settings = SftSettings::default();
+        settings.base_checkpoint.clear();
+        assert!(sft_cli_args(&settings).unwrap_err().contains("Base checkpoint"));
+
+        let mut settings = SftSettings::default();
+        settings.lora_targets = "not_a_target".into();
+        assert!(sft_cli_args(&settings).is_err());
+
+        let mut settings = SftSettings::default();
+        settings.lora_dropout = 1.0;
+        assert!(sft_cli_args(&settings).is_err());
+
+        let mut settings = SftSettings::default();
+        settings.learning_rate = 0.0;
+        assert!(sft_cli_args(&settings).is_err());
+    }
+}
+
 #[cfg(test)]
 mod checkpoint_name_tests {
     use super::checkpoint_step;

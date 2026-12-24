@@ -23,8 +23,12 @@ use super::trainer::{
 
 type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-fn usage_sft() -> &'static str {
-    "Usage:
+/// Example JSONL record shared by CLI help and the TUI SFT training screen.
+pub const SFT_EXAMPLE_JSONL: &str = r#"{"instruction":"Explain what LoRA is in one sentence.","output":"LoRA trains small low-rank adapter matrices while the base model stays frozen."}"#;
+
+fn usage_sft() -> String {
+    format!(
+        "Usage:
   octox_sft --base-checkpoint DIR --tokenizer FILE --data FILE.jsonl --output DIR [options]
   octox_sft merge --base-checkpoint DIR --adapter DIR --output DIR
 
@@ -54,7 +58,11 @@ Notes:
   - LoRA merge supports LowRank base checkpoints; Octonion merge is unsupported
     (base+adapter inference still works).
   - JSONL records contain instruction and output; optional input and context.
-    Prompt format is Alpaca-style (### Context/Instruction/Input/Response)."
+    Prompt format is Alpaca-style (### Context/Instruction/Input/Response).
+
+Example JSONL record:
+  {SFT_EXAMPLE_JSONL}"
+    )
 }
 
 fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
