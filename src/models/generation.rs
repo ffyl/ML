@@ -162,10 +162,20 @@ pub fn load_inference_checkpoint(
     device: &Device,
 ) -> GenerationResult<InferenceCheckpoint> {
     let checkpoint_dir = checkpoint_dir.as_ref().canonicalize()?;
-    let model_path = checkpoint_dir.join("model.bpk");
-    if !model_path.is_file() {
-        return Err(format!("model checkpoint is missing: {}", model_path.display()).into());
-    }
+    let bpk_path = checkpoint_dir.join("model.bpk");
+    let bin_path = checkpoint_dir.join("model.bin");
+    let (model_path, is_offload_bin) = if bpk_path.is_file() {
+        (bpk_path, false)
+    } else if bin_path.is_file() {
+        (bin_path, true)
+    } else {
+        return Err(format!(
+            "model checkpoint is missing: expected {} or {}",
+            bpk_path.display(),
+            bin_path.display()
+        )
+        .into());
+    };
     let run_path = checkpoint_dir
         .parent()
         .ok_or("checkpoint directory has no run directory")?
@@ -201,14 +211,31 @@ pub fn load_inference_checkpoint(
     } else {
         super::transformer::MatrixKernel::Octonion
     };
-    let model = super::transformer::load_transformer_checkpoint_with_matrix_kernel(
-        &model_path,
-        model_config,
-        device,
-        run.model_record_version,
-        matrix_kernel,
-        run.lowrank_rank,
-    )?;
+    let model = if is_offload_bin {
+        if matrix_kernel != super::transformer::MatrixKernel::LowRank {
+            return Err(format!(
+                "offload checkpoint {} requires lowrank matrix kernel, found '{}'",
+                model_path.display(),
+                run.matrix_kernel
+            )
+            .into());
+        }
+        crate::lowrank_offload::load_offload_checkpoint_into_transformer(
+            &model_path,
+            model_config,
+            run.lowrank_rank,
+            device,
+        )?
+    } else {
+        super::transformer::load_transformer_checkpoint_with_matrix_kernel(
+            &model_path,
+            model_config,
+            device,
+            run.model_record_version,
+            matrix_kernel,
+            run.lowrank_rank,
+        )?
+    };
     let model_parameter_tensor_count = validate_finite_parameters(&model)?;
     let model_digest = Sha256::digest(fs::read(&model_path)?);
     let model_sha256 = model_digest

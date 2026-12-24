@@ -29,8 +29,9 @@ use burn::tensor::{
     IndexingUpdateOp, Int, TensorData, activation::softmax, module::embedding as tensor_embedding,
 };
 
+use crate::layers::lowrank_module::LowRankLinearModule;
 use crate::models::transformer::{
-    OctonionTransformerConfig,
+    MatrixKernel, OctonionTransformer, OctonionTransformerConfig,
 };
 
 const OFFLOAD_MODEL_MAGIC: &[u8; 8] = b"OXOM\0\0\0\x01";
@@ -1477,7 +1478,7 @@ impl OffloadedLowRankModel {
         h_mid: Tensor<3>,
         ffn_g: Tensor<1>,
         device: &Device,
-    ) -> Result<(Tensor<3>, SavedMoeRouting, f32), OffloadError> {
+    ) -> Result<(Tensor<3>, SavedMoeRouting, Tensor<1>), OffloadError> {
         let [batch, seq_len, d_model] = h_mid.dims();
         let tokens = batch * seq_len;
         let (rw_cpu, rb_cpu) = match &self.blocks[layer].moe_router {
@@ -1527,7 +1528,8 @@ impl OffloadedLowRankModel {
                 .record_expert_tokens(layer, e, idxs.len());
         }
 
-        // Compute scalar balance loss on GPU from detached probs and exact token counts.
+        // Keep balance loss on GPU and sum across MoE layers to avoid a blocking
+        // `try_into_data()` sync on every MoE layer forward.
         let mut balance_loss = Tensor::<1>::zeros([1], device);
         for (e, idxs) in expert_token_indices.iter().enumerate() {
             let mean_p = probs
@@ -1537,16 +1539,7 @@ impl OffloadedLowRankModel {
             let fraction = idxs.len() as f32 / tokens as f32;
             balance_loss = balance_loss + mean_p.mul_scalar(fraction * n_experts as f32);
         }
-        let aux_loss_val = {
-            let data = balance_loss
-                .detach()
-                .try_into_data()
-                .map_err(|_| OffloadError::Tensor("could not read MoE balance loss".to_owned()))?;
-            let vec = data
-                .try_to_vec::<f32>()
-                .map_err(|_| OffloadError::Tensor("could not decode MoE balance loss".to_owned()))?;
-            vec.first().copied().unwrap_or(0.0)
-        };
+        let aux_loss_tensor = balance_loss.detach();
 
         // Partition active experts into cache hits and misses.
         let mut hits: Vec<usize> = Vec::new();
@@ -1653,7 +1646,7 @@ impl OffloadedLowRankModel {
             expert_token_indices,
             active_experts,
         };
-        Ok((h_out, routing, aux_loss_val))
+        Ok((h_out, routing, aux_loss_tensor))
     }
 
     pub fn next_token_loss(
@@ -1742,7 +1735,7 @@ impl OffloadedLowRankModel {
             pending_checkpoints.reserve(n_layers);
         }
         let mut saved_moe_routings: Vec<Option<SavedMoeRouting>> = vec![None; n_layers];
-        let mut total_aux_loss: f32 = 0.0;
+        let mut total_aux_loss_tensor: Option<Tensor<1>> = None;
         let aux_coeff = self.moe_aux_loss_coefficient;
         for layer in 0..n_layers {
             if gpu_ckpt {
@@ -1782,7 +1775,10 @@ impl OffloadedLowRankModel {
                 let (h_out, routing, aux_loss) =
                     self.run_moe_ffn_forward_hit_first(layer, h_mid, ffn_g, device)?;
                 hidden = h_out.detach();
-                total_aux_loss += aux_loss;
+                total_aux_loss_tensor = Some(match total_aux_loss_tensor {
+                    Some(acc) => acc + aux_loss,
+                    None => aux_loss,
+                });
                 saved_moe_routings[layer] = Some(routing);
             } else {
                 let [qkv_a, qkv_b, out_a, out_b, exp_a, exp_b, con_a, con_b] =
@@ -2585,6 +2581,18 @@ impl OffloadedLowRankModel {
             cuda.profile.steps += 1;
         }
 
+        let total_aux_loss = if let Some(acc) = total_aux_loss_tensor {
+            let data = acc
+                .try_into_data()
+                .map_err(|_| OffloadError::Tensor("could not read MoE balance loss".to_owned()))?;
+            let vec = data
+                .try_to_vec::<f32>()
+                .map_err(|_| OffloadError::Tensor("could not decode MoE balance loss".to_owned()))?;
+            vec.first().copied().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+
         let backward_seconds = backward_started.elapsed().as_secs_f64();
 
         Ok(OffloadStepOutput {
@@ -2939,6 +2947,221 @@ impl OffloadedLowRankModel {
             cuda: None,
         })
     }
+}
+
+/// Loads an offloaded LowRank checkpoint (`model.bin`, V1 dense or V2 MoE) directly
+/// into a standard `OctonionTransformer` for inference.
+pub fn load_offload_checkpoint_into_transformer(
+    path: impl AsRef<Path>,
+    config: OctonionTransformerConfig,
+    lowrank_rank: usize,
+    device: &Device,
+) -> Result<OctonionTransformer, OffloadError> {
+    config
+        .validate()
+        .map_err(|e| OffloadError::InvalidConfig(e.to_string()))?;
+    let file = std::fs::File::open(path)?;
+    let mut r = std::io::BufReader::new(file);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    let is_v2 = if &magic == OFFLOAD_MODEL_MAGIC_V2 {
+        true
+    } else if &magic == OFFLOAD_MODEL_MAGIC {
+        false
+    } else {
+        return Err(OffloadError::Checkpoint(
+            "invalid offloaded LowRank model checkpoint magic header".to_owned(),
+        ));
+    };
+    let saved_rank = read_u64(&mut r)? as usize;
+    if saved_rank != lowrank_rank {
+        return Err(OffloadError::Checkpoint(format!(
+            "checkpoint LowRank rank {saved_rank} does not match configured rank {lowrank_rank}"
+        )));
+    }
+    let n_layers = read_u64(&mut r)? as usize;
+    if n_layers != config.n_layers {
+        return Err(OffloadError::Checkpoint(format!(
+            "checkpoint layer count {n_layers} does not match configured layers {}",
+            config.n_layers
+        )));
+    }
+    let mut has_head_buf = [0u8; 1];
+    r.read_exact(&mut has_head_buf)?;
+    let has_head = has_head_buf[0] != 0;
+    if has_head == config.tie_weights {
+        return Err(OffloadError::Checkpoint(
+            "checkpoint tie_weights setting does not match current configuration".to_owned(),
+        ));
+    }
+    if is_v2 {
+        let saved_experts = read_u64(&mut r)? as usize;
+        let saved_start = read_u64(&mut r)? as usize;
+        if !config.moe_enabled
+            || saved_experts != config.moe_experts
+            || saved_start != config.moe_start_layer
+        {
+            return Err(OffloadError::Checkpoint(format!(
+                "checkpoint MoE config (experts={saved_experts}, start_layer={saved_start}) does not match current config (enabled={}, experts={}, start_layer={})",
+                config.moe_enabled, config.moe_experts, config.moe_start_layer
+            )));
+        }
+    } else if config.moe_enabled {
+        return Err(OffloadError::Checkpoint(
+            "checkpoint is dense V1 but current configuration enables MoE".to_owned(),
+        ));
+    }
+
+    let to_t1 = |t: CpuTensor, name: &str| -> Result<Tensor<1>, OffloadError> {
+        if t.shape.len() != 1 {
+            return Err(OffloadError::Checkpoint(format!(
+                "expected 1D tensor for '{name}', got {:?}",
+                t.shape
+            )));
+        }
+        Ok(Tensor::<1>::from_data(
+            TensorData::new(t.values, [t.shape[0]]),
+            device,
+        ))
+    };
+    let to_t2 = |t: CpuTensor, name: &str| -> Result<Tensor<2>, OffloadError> {
+        if t.shape.len() != 2 {
+            return Err(OffloadError::Checkpoint(format!(
+                "expected 2D tensor for '{name}', got {:?}",
+                t.shape
+            )));
+        }
+        Ok(Tensor::<2>::from_data(
+            TensorData::new(t.values, [t.shape[0], t.shape[1]]),
+            device,
+        ))
+    };
+    let read_lr_module = |r: &mut std::io::BufReader<std::fs::File>,
+                          name: &str,
+                          in_f: usize,
+                          out_f: usize|
+     -> Result<LowRankLinearModule, OffloadError> {
+        let a = read_host_factor(r)?;
+        let b = read_host_factor(r)?;
+        if a.shape() != [lowrank_rank, in_f] || b.shape() != [out_f, lowrank_rank] {
+            return Err(OffloadError::Checkpoint(format!(
+                "shape mismatch for {name}"
+            )));
+        }
+        let a_t = Tensor::<2>::from_data(
+            TensorData::new(a.values().to_vec(), a.shape()),
+            device,
+        );
+        let b_t = Tensor::<2>::from_data(
+            TensorData::new(b.values().to_vec(), b.shape()),
+            device,
+        );
+        Ok(LowRankLinearModule {
+            a: Param::from_tensor(a_t),
+            b: Param::from_tensor(b_t),
+            in_features: in_f,
+            out_features: out_f,
+            rank: lowrank_rank,
+        })
+    };
+
+    let mut model = OctonionTransformer::new_with_matrix_kernel(
+        config.clone(),
+        device,
+        MatrixKernel::LowRank,
+        lowrank_rank,
+    )
+    .map_err(|e| OffloadError::InvalidConfig(e.to_string()))?;
+
+    let tok = read_cpu_tensor(&mut r)?;
+    model.token_embedding.weight = Param::from_tensor(to_t2(tok, "token_embedding.weight")?);
+    let pos = read_cpu_tensor(&mut r)?;
+    model.position_embedding.weight = Param::from_tensor(to_t2(pos, "position_embedding.weight")?);
+    let fnorm = read_cpu_tensor(&mut r)?;
+    model.final_norm.gamma = Param::from_tensor(to_t1(fnorm, "final_norm.gamma")?);
+    if has_head {
+        let head = read_cpu_tensor(&mut r)?;
+        if let Some(lm_head) = model.lm_head.as_mut() {
+            lm_head.weight = Param::from_tensor(to_t2(head, "lm_head.weight")?);
+        }
+    }
+
+    for (layer, block) in model.blocks.iter_mut().enumerate() {
+        let anorm = read_cpu_tensor(&mut r)?;
+        block.attention_norm.gamma =
+            Param::from_tensor(to_t1(anorm, &format!("blocks.{layer}.attention_norm.gamma"))?);
+        let ffn_norm = read_cpu_tensor(&mut r)?;
+        block.ffn_norm.gamma =
+            Param::from_tensor(to_t1(ffn_norm, &format!("blocks.{layer}.ffn_norm.gamma"))?);
+
+        block.qkv_projection.lowrank = Some(read_lr_module(
+            &mut r,
+            &format!("blocks.{layer}.qkv_projection"),
+            config.d_model,
+            config.d_model * 3,
+        )?);
+        block.attention_output.lowrank = Some(read_lr_module(
+            &mut r,
+            &format!("blocks.{layer}.attention_output"),
+            config.d_model,
+            config.d_model,
+        )?);
+        block.ffn_expand.lowrank = Some(read_lr_module(
+            &mut r,
+            &format!("blocks.{layer}.ffn_expand"),
+            config.d_model,
+            config.d_ff,
+        )?);
+        block.ffn_contract.lowrank = Some(read_lr_module(
+            &mut r,
+            &format!("blocks.{layer}.ffn_contract"),
+            config.d_ff,
+            config.d_model,
+        )?);
+
+        if is_v2 {
+            let mut has_moe_buf = [0u8; 1];
+            r.read_exact(&mut has_moe_buf)?;
+            if has_moe_buf[0] != 0 {
+                let rw = read_cpu_tensor(&mut r)?;
+                let rb = read_cpu_tensor(&mut r)?;
+                let router = block.moe_router.as_mut().ok_or_else(|| {
+                    OffloadError::Checkpoint(format!(
+                        "checkpoint has MoE router on layer {layer}, but config does not"
+                    ))
+                })?;
+                router.weight =
+                    Param::from_tensor(to_t2(rw, &format!("blocks.{layer}.moe_router.weight"))?);
+                router.bias = Some(Param::from_tensor(to_t1(
+                    rb,
+                    &format!("blocks.{layer}.moe_router.bias"),
+                )?));
+                let extra_count = read_u64(&mut r)? as usize;
+                if extra_count != block.moe_extra_experts.len() {
+                    return Err(OffloadError::Checkpoint(format!(
+                        "checkpoint extra expert count {extra_count} on layer {layer} does not match config {}",
+                        block.moe_extra_experts.len()
+                    )));
+                }
+                for (extra_idx, expert) in block.moe_extra_experts.iter_mut().enumerate() {
+                    expert.expand.lowrank = Some(read_lr_module(
+                        &mut r,
+                        &format!("blocks.{layer}.moe_extra_experts.{extra_idx}.expand"),
+                        config.d_model,
+                        config.d_ff,
+                    )?);
+                    expert.contract.lowrank = Some(read_lr_module(
+                        &mut r,
+                        &format!("blocks.{layer}.moe_extra_experts.{extra_idx}.contract"),
+                        config.d_ff,
+                        config.d_model,
+                    )?);
+                }
+            }
+        }
+    }
+
+    Ok(model)
 }
 
 fn write_cpu_tensor(w: &mut impl Write, t: &CpuTensor) -> std::io::Result<()> {

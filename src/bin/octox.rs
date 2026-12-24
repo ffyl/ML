@@ -1014,11 +1014,15 @@ fn checkpoint_manager(
             KeyCode::Enter | KeyCode::Char('r') | KeyCode::Char('R') if !entries.is_empty() => {
                 let item = &entries[selected.min(entries.len() - 1)];
                 let path = output_dir.join(&item.name);
-                let missing = ["checkpoint.json", "model.bpk", "optimizer.bpk"]
-                    .iter()
-                    .find(|filename| !path.join(filename).is_file());
-                if let Some(filename) = missing {
-                    message = format!("{} is not resumable: missing {filename}.", item.name);
+                let has_bpk = path.join("model.bpk").is_file() && path.join("optimizer.bpk").is_file();
+                let has_bin = path.join("model.bin").is_file() && path.join("optimizer.bin").is_file();
+                if !path.join("checkpoint.json").is_file() {
+                    message = format!("{} is not resumable: missing checkpoint.json.", item.name);
+                } else if !has_bpk && !has_bin {
+                    message = format!(
+                        "{} is not resumable: missing model/optimizer pair (.bpk or .bin).",
+                        item.name
+                    );
                 } else {
                     return Ok(Some(path));
                 }
