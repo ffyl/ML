@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param, ParamId};
-use burn::optim::{AdamWConfig, GradientsParams, ModuleOptimizer};
+use burn::optim::{AdamWConfig, GradientsAccumulator, GradientsParams, ModuleOptimizer};
 use burn::prelude::*;
-use burn::tensor::{Gradients, Int, TensorData};
+use burn::tensor::{Int, TensorData};
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
@@ -33,6 +33,12 @@ use super::lora::{LoraAdapter, LoraConfig};
 use super::masked_loss::masked_next_token_loss;
 
 pub const SFT_RUN_FORMAT_VERSION: u32 = 1;
+
+/// Micro-batch size used to bound CUDA activation memory. The effective
+/// optimizer-step batch remains `SftOptions::batch_size`: per-micro gradients
+/// are weighted by their supervised target count so the accumulated objective
+/// is the exact token-weighted mean over the whole effective batch.
+pub const SFT_MICRO_BATCH_SIZE: usize = 1;
 
 #[derive(Clone, Debug)]
 pub struct SftOptions {
@@ -245,15 +251,15 @@ fn restore_parameter_ids<M: Module>(model: M, ids: &[u64]) -> Result<M, String> 
     Ok(model)
 }
 
-struct GradientNormVisitor<'a> {
-    gradients: &'a Gradients,
+struct ParamGradientNormVisitor<'a> {
+    grads: &'a GradientsParams,
     squared_norm: Option<Tensor<1>>,
     missing: usize,
 }
 
-impl ModuleVisitor for GradientNormVisitor<'_> {
+impl ModuleVisitor for ParamGradientNormVisitor<'_> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-        let Some(gradient) = param.val().grad(self.gradients) else {
+        let Some(gradient) = self.grads.get::<D>(param.id) else {
             self.missing += 1;
             return;
         };
@@ -265,9 +271,12 @@ impl ModuleVisitor for GradientNormVisitor<'_> {
     }
 }
 
-fn adapter_gradient_norm(adapter: &LoraAdapter, grads: &Gradients) -> Result<f32, String> {
-    let mut visitor = GradientNormVisitor {
-        gradients: grads,
+fn adapter_gradient_norm(
+    adapter: &LoraAdapter,
+    grads: &GradientsParams,
+) -> Result<f32, String> {
+    let mut visitor = ParamGradientNormVisitor {
+        grads,
         squared_norm: None,
         missing: 0,
     };
@@ -292,25 +301,23 @@ fn adapter_gradient_norm(adapter: &LoraAdapter, grads: &Gradients) -> Result<f32
         .ok_or("gradient norm readback returned no value".to_owned())
 }
 
-struct GradientScaleVisitor<'a> {
-    gradients: &'a mut Gradients,
+struct ParamGradientScaleVisitor<'a> {
+    grads: &'a mut GradientsParams,
     scale: f32,
 }
 
-impl ModuleVisitor for GradientScaleVisitor<'_> {
+impl ModuleVisitor for ParamGradientScaleVisitor<'_> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-        if let Some(gradient) = param.val().grad(self.gradients) {
-            let scale = self.scale;
-            param
-                .val()
-                .grad_replace(self.gradients, gradient.mul_scalar(scale));
+        if let Some(gradient) = self.grads.remove::<D>(param.id) {
+            let scaled = gradient.mul_scalar(self.scale);
+            self.grads.register::<D>(param.id, scaled);
         }
     }
 }
 
 fn clip_adapter_gradients(
     adapter: &LoraAdapter,
-    grads: &mut Gradients,
+    grads: &mut GradientsParams,
     max_norm: f32,
 ) -> Result<(f32, f32), String> {
     if !max_norm.is_finite() || max_norm <= 0.0 {
@@ -319,10 +326,7 @@ fn clip_adapter_gradients(
     let before = adapter_gradient_norm(adapter, grads)?;
     if before > max_norm && before > 0.0 {
         let scale = max_norm / before;
-        let mut visitor = GradientScaleVisitor {
-            gradients: grads,
-            scale,
-        };
+        let mut visitor = ParamGradientScaleVisitor { grads, scale };
         adapter.visit(&mut visitor);
         Ok((before, max_norm))
     } else {
@@ -335,23 +339,22 @@ fn load_encoded_batch(
     reader: &mut SftRecordReader,
     tokenizer: &Tokenizer,
     order: &[usize],
-    position: usize,
-    batch_size: usize,
+    start: usize,
+    count: usize,
     max_seq_len: usize,
     vocab_size: usize,
 ) -> AdapterResult<super::dataset::SftBatch> {
-    let start = position
-        .checked_mul(batch_size)
-        .ok_or("batch position overflow")?;
-    let end = start + batch_size;
+    let end = start
+        .checked_add(count)
+        .ok_or("batch range overflow")?;
     if end > order.len() {
         return Err(format!(
-            "batch position {position} exceeds dataset order length {}",
+            "batch range {start}..{end} exceeds dataset order length {}",
             order.len()
         )
         .into());
     }
-    let mut examples = Vec::with_capacity(batch_size);
+    let mut examples = Vec::with_capacity(count);
     for index in &order[start..end] {
         let record = reader.read(*index)?;
         examples.push(encode_record(
@@ -482,7 +485,10 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
     }
     options.lora.validate()?;
 
-    let device = Device::cuda(0).autodiff();
+    // Balanced gradient checkpointing trades recomputation for memory: the
+    // forward pass no longer retains every intermediate activation graph node
+    // across all layers (attention scores dominate at batch/seq 8x512).
+    let device = Device::cuda(0).autodiff().gradient_checkpointing();
     let checkpoint_dir = resolve_checkpoint_dir(&options.base_checkpoint)?;
     let base_checkpoint = load_inference_checkpoint(&checkpoint_dir, &device)?;
     let base_run = base_checkpoint.run.clone();
@@ -505,6 +511,9 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
     let lora_config = options.lora.clone();
     lora_config.validate_for_model(&model_config)?;
     let base_model = base_checkpoint.model.valid();
+    // Keep only the inference-mode copy on the device; dropping the loaded
+    // autodiff-wrapped model avoids keeping a second set of base weights.
+    drop(base_checkpoint);
 
     let (tokenizer, tokenizer_sha256) = load_sft_tokenizer(&options.tokenizer, &base_run)?;
     let dataset = SftDataset::index(&options.data)?;
@@ -679,46 +688,90 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
 
     while completed_steps < options.max_steps {
         let step_started = Instant::now();
-        let batch = load_encoded_batch(
-            &mut reader,
-            &tokenizer,
-            &current_order,
-            position,
-            options.batch_size,
-            max_seq_len,
-            model_config.vocab_size,
-        )?;
-        if batch.valid_targets == 0 {
-            return Err(format!("SFT batch at step {} has no supervised targets", completed_steps + 1).into());
+        let micro_batch_size = SFT_MICRO_BATCH_SIZE.min(options.batch_size).max(1);
+        let micro_batch_count = options.batch_size.div_ceil(micro_batch_size);
+        let step_base = position
+            .checked_mul(options.batch_size)
+            .ok_or("batch position overflow")?;
+        let mut micro_batches = Vec::with_capacity(micro_batch_count);
+        for micro in 0..micro_batch_count {
+            let offset = micro * micro_batch_size;
+            let count = micro_batch_size.min(options.batch_size - offset);
+            micro_batches.push(load_encoded_batch(
+                &mut reader,
+                &tokenizer,
+                &current_order,
+                step_base + offset,
+                count,
+                max_seq_len,
+                model_config.vocab_size,
+            )?);
         }
-        let input = Tensor::<2, Int>::from_data(
-            TensorData::new(batch.input_ids.clone(), batch.shape()),
-            &device,
-        );
-        let labels = Tensor::<2, Int>::from_data(
-            TensorData::new(batch.labels.clone(), batch.shape()),
-            &device,
-        );
-        let (logits, auxiliary_loss) = base_model
-            .forward_with_adapter_and_aux_loss(input, Some(&adapter))?;
-        let loss = masked_next_token_loss(logits, labels)?
-            + auxiliary_loss.mul_scalar(options.moe_aux_loss_coefficient);
-        let loss_value = loss
-            .clone()
-            .into_data()
-            .try_to_vec::<f32>()
-            .map_err(|_| "training loss is not FP32".to_owned())?[0];
-        if !loss_value.is_finite() {
+        let total_valid_targets: usize = micro_batches
+            .iter()
+            .map(|batch| batch.valid_targets)
+            .sum();
+        if total_valid_targets == 0 {
             return Err(format!(
-                "non-finite SFT loss at step {}",
+                "SFT batch at step {} has no supervised targets",
                 completed_steps + 1
             )
             .into());
         }
-        let mut grads = loss.backward();
+        let seq_len = micro_batches
+            .iter()
+            .map(|batch| batch.seq_len)
+            .max()
+            .unwrap_or(0);
+
+        let mut accumulator = GradientsAccumulator::<LoraAdapter>::new();
+        let mut weighted_loss_sum = 0.0f64;
+        for batch in &micro_batches {
+            if batch.valid_targets == 0 {
+                continue;
+            }
+            let weight = batch.valid_targets as f64 / total_valid_targets as f64;
+            // Keep each micro-batch graph scoped so its activations are freed
+            // before the next forward pass.
+            let (loss_value, loss) = {
+                let input = Tensor::<2, Int>::from_data(
+                    TensorData::new(batch.input_ids.clone(), batch.shape()),
+                    &device,
+                );
+                let labels = Tensor::<2, Int>::from_data(
+                    TensorData::new(batch.labels.clone(), batch.shape()),
+                    &device,
+                );
+                let (logits, auxiliary_loss) = base_model
+                    .forward_with_adapter_and_aux_loss(input, Some(&adapter))?;
+                let loss = masked_next_token_loss(logits, labels)?
+                    + auxiliary_loss.mul_scalar(options.moe_aux_loss_coefficient);
+                let loss_value = loss
+                    .clone()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .map_err(|_| "training loss is not FP32".to_owned())?[0];
+                if !loss_value.is_finite() {
+                    return Err(format!(
+                        "non-finite SFT loss at step {}",
+                        completed_steps + 1
+                    )
+                    .into());
+                }
+                (loss_value, loss)
+            };
+            weighted_loss_sum += loss_value as f64 * weight;
+            let weighted_loss = loss.mul_scalar(weight as f32);
+            let grads = weighted_loss.backward();
+            let grad_params = GradientsParams::from_grads(grads, &adapter);
+            accumulator.accumulate(&adapter, grad_params);
+        }
+        drop(micro_batches);
+        let loss_value = weighted_loss_sum as f32;
+
+        let mut grad_params = accumulator.grads();
         let (grad_norm_before, grad_norm_after) =
-            clip_adapter_gradients(&adapter, &mut grads, options.grad_clip)?;
-        let grad_params = GradientsParams::from_grads(grads, &adapter);
+            clip_adapter_gradients(&adapter, &mut grad_params, options.grad_clip)?;
         let next_adapter = optimizer.step(options.learning_rate, adapter, grad_params);
         adapter = next_adapter.train();
 
@@ -727,7 +780,7 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         let duration = step_started.elapsed().as_secs_f64();
         training_seconds += duration;
         trained_target_tokens = trained_target_tokens
-            .checked_add(batch.valid_targets as u64)
+            .checked_add(total_valid_targets as u64)
             .ok_or("cumulative SFT target count overflowed")?;
         let targets_per_second = trained_target_tokens as f64 / training_seconds.max(1e-9);
         let metric = serde_json::json!({
@@ -738,9 +791,9 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
             "grad_norm_before_clip": grad_norm_before,
             "grad_norm_after_clip": grad_norm_after,
             "learning_rate": options.learning_rate,
-            "valid_targets": batch.valid_targets,
+            "valid_targets": total_valid_targets,
             "targets_per_second": targets_per_second,
-            "seq_len": batch.seq_len,
+            "seq_len": seq_len,
             "step_seconds": duration,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
         });
@@ -753,8 +806,8 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
                 options.max_steps,
                 loss_value,
                 grad_norm_before,
-                batch.valid_targets,
-                batch.seq_len,
+                total_valid_targets,
+                seq_len,
                 duration
             );
         }

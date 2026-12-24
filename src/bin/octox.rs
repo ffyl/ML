@@ -27,8 +27,8 @@ use crossterm::{
 use octox::{
     data::wiki::{BOS_ID, EOS_ID, PAD_ID},
     models::generation::{greedy_generate, load_inference_checkpoint},
-    sft::cli::SFT_EXAMPLE_JSONL,
-    sft::lora::LoraConfig,
+    sft::lora::{LoraConfig, TargetModule},
+    sft::trainer::SFT_MICRO_BATCH_SIZE,
 };
 use ratatui::{
     Frame, Terminal,
@@ -2108,6 +2108,20 @@ fn sft_steps_per_epoch(data: &str, batch_size: usize) -> Result<usize, String> {
     Ok((records / batch_size).max(1))
 }
 
+fn log_tail(path: &Path, max_lines: usize) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(max_lines.max(1));
+    Some(lines[start..].join(" | "))
+}
+
 fn launch_sft_from_tui(
     settings: &SftSettings,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -2116,14 +2130,23 @@ fn launch_sft_from_tui(
     ensure_no_active_training()?;
     let steps_per_epoch = sft_steps_per_epoch(settings.data.trim(), settings.batch_size)?;
     save_sft_settings(settings)?;
+    let log_dir = Path::new(settings.output.trim());
+    fs::create_dir_all(log_dir)
+        .map_err(|e| format!("could not create output directory {}: {e}", log_dir.display()))?;
+    let log_path = log_dir.join("sft.log");
+    let log_file = fs::File::create(&log_path)
+        .map_err(|e| format!("could not create {}: {e}", log_path.display()))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("could not open {} for stderr: {e}", log_path.display()))?;
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let start_wall = std::time::SystemTime::now();
     let mut child = Command::new("setsid")
         .arg(exe)
         .args(&args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
         .spawn()
         .map_err(|e| format!("failed to launch detached SFT (setsid): {e}"))?;
     let session = ActiveTraining {
@@ -2161,7 +2184,319 @@ fn launch_sft_from_tui(
             settings.output.trim()
         ))
     } else {
-        Err(format!("SFT exited with {status}"))
+        let tail = log_tail(&log_path, 3)
+            .map(|lines| format!(" — {lines}"))
+            .unwrap_or_default();
+        Err(format!(
+            "SFT exited with {status}. Log: {}{tail}",
+            log_path.display()
+        ))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SftResourceEstimate {
+    base_params: u64,
+    base_weight_bytes: u64,
+    lora_params: u64,
+    lora_weight_bytes: u64,
+    lora_optimizer_bytes: u64,
+    effective_batch: usize,
+    micro_batch: usize,
+    seq_len: usize,
+    model_seq_len: usize,
+    lora_layer_count: usize,
+    lora_target_count: usize,
+    vram_peak_bytes: u64,
+    ram_bytes: u64,
+}
+
+fn estimate_mul(a: u64, b: u64) -> Result<u64, String> {
+    a.checked_mul(b)
+        .ok_or_else(|| "resource estimate overflowed".to_owned())
+}
+
+fn sft_resource_estimate(settings: &SftSettings) -> Result<SftResourceEstimate, String> {
+    let base = settings.base_checkpoint.trim();
+    if base.is_empty() {
+        return Err("set Base checkpoint first".into());
+    }
+    let base_path = Path::new(base);
+    let run_dir = if base_path.join("model.bin").is_file() || base_path.join("model.bpk").is_file() {
+        base_path
+            .parent()
+            .ok_or_else(|| "base checkpoint directory has no parent run directory".to_owned())?
+    } else {
+        base_path
+    };
+    let run_path = run_dir.join("run.json");
+    let raw = fs::read_to_string(&run_path)
+        .map_err(|e| format!("{}: {e}", run_path.display()))?;
+    let run: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", run_path.display()))?;
+    let positive = |key: &str| -> Result<u64, String> {
+        run.get(key)
+            .and_then(|value| value.as_u64())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| format!("run.json is missing positive {key}"))
+    };
+    let vocab = positive("vocab_size")?;
+    let d_model = positive("d_model")?;
+    let heads = positive("heads")?;
+    let d_ff = positive("d_ff")?;
+    let layers = positive("layers")?;
+    let model_seq_len = positive("sequence_length")?;
+    if d_model % heads != 0 {
+        return Err("run.json d_model must be divisible by heads".into());
+    }
+    let tie_weights = run
+        .get("tie_weights")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    let kernel = run
+        .get("matrix_kernel")
+        .and_then(|value| value.as_str())
+        .unwrap_or("octonion")
+        .to_ascii_lowercase();
+    if kernel != "lowrank" && kernel != "octonion" {
+        return Err(format!("run.json has unknown matrix_kernel '{kernel}'"));
+    }
+    let lowrank_rank = run
+        .get("lowrank_rank")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(64);
+    if kernel == "lowrank" && lowrank_rank == 0 {
+        return Err("run.json lowrank_rank must be positive".into());
+    }
+    if settings.batch_size == 0 {
+        return Err("Batch size must be positive".into());
+    }
+    let seq_len = if settings.max_seq_len == 0 {
+        model_seq_len as usize
+    } else {
+        settings.max_seq_len
+    };
+    if seq_len < 3 || seq_len as u64 > model_seq_len {
+        return Err(format!(
+            "Max sequence length {seq_len} must be in 3..={model_seq_len}"
+        ));
+    }
+    if settings.lora_rank == 0 {
+        return Err("LoRA rank must be positive".into());
+    }
+    let max_rank = d_model.min(d_ff);
+    if settings.lora_rank as u64 > max_rank {
+        return Err(format!(
+            "LoRA rank {} exceeds projection limit {max_rank}",
+            settings.lora_rank
+        ));
+    }
+    let targets = LoraConfig::parse_targets(&[settings.lora_targets.clone()])?;
+    let active_layers = if settings.lora_layers.trim().eq_ignore_ascii_case("all") {
+        (0..layers as usize).collect::<Vec<_>>()
+    } else {
+        let parsed = LoraConfig::parse_layers(settings.lora_layers.trim())?;
+        if let Some(invalid) = parsed.iter().find(|layer| **layer as u64 >= layers) {
+            return Err(format!(
+                "LoRA target layer {invalid} is outside model layer count {layers}"
+            ));
+        }
+        parsed
+    };
+
+    let matrix_linear = |input: u64, output: u64| -> Result<u64, String> {
+        if kernel == "lowrank" {
+            estimate_mul(lowrank_rank, input + output)
+        } else {
+            if input % 8 != 0 || output % 8 != 0 {
+                return Err("octonion base requires d_model/d_ff multiples of 8".into());
+            }
+            estimate_mul(8, estimate_mul(output / 8, input / 8)?)
+        }
+    };
+    let token_embedding = estimate_mul(vocab, d_model)?;
+    let position_embedding = estimate_mul(model_seq_len, d_model)?;
+    let qkv = matrix_linear(d_model, 3 * d_model)?;
+    let attn_out = matrix_linear(d_model, d_model)?;
+    let ffn_expand = matrix_linear(d_model, d_ff)?;
+    let ffn_contract = matrix_linear(d_ff, d_model)?;
+    let block_params = qkv
+        .checked_add(attn_out)
+        .and_then(|v| v.checked_add(ffn_expand))
+        .and_then(|v| v.checked_add(ffn_contract))
+        .and_then(|v| v.checked_add(2 * d_model))
+        .ok_or_else(|| "resource estimate overflowed".to_owned())?;
+    let mut base_params = token_embedding
+        .checked_add(position_embedding)
+        .and_then(|v| v.checked_add(estimate_mul(block_params, layers).ok()?))
+        .ok_or_else(|| "resource estimate overflowed".to_owned())?;
+    if !tie_weights {
+        base_params = base_params
+            .checked_add(token_embedding)
+            .ok_or_else(|| "resource estimate overflowed".to_owned())?;
+    }
+    let base_weight_bytes = estimate_mul(base_params, 4)?;
+
+    let lora_rank = settings.lora_rank as u64;
+    let per_layer_params = targets
+        .iter()
+        .map(|target| match target {
+            TargetModule::Q
+            | TargetModule::K
+            | TargetModule::V
+            | TargetModule::O => estimate_mul(lora_rank, 2 * d_model),
+            TargetModule::FfnExpand | TargetModule::FfnContract => {
+                estimate_mul(lora_rank, d_model + d_ff)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .try_fold(0u64, |acc, value| {
+            acc.checked_add(value)
+                .ok_or_else(|| "resource estimate overflowed".to_owned())
+        })?;
+    let lora_params = estimate_mul(per_layer_params, active_layers.len() as u64)?;
+    let lora_weight_bytes = estimate_mul(lora_params, 4)?;
+    // AdamW keeps two FP32 moment tensors per adapter weight; gradients are a
+    // third. Base weights remain frozen and have no optimizer state.
+    let lora_optimizer_bytes = estimate_mul(lora_params, 12)?;
+
+    let micro_batch = SFT_MICRO_BATCH_SIZE
+        .min(settings.batch_size)
+        .max(1);
+    let seq = seq_len as u64;
+    let per_token_working = estimate_mul(8, d_model)? + estimate_mul(2, d_ff)? + estimate_mul(heads, seq)?;
+    let working_bytes = estimate_mul(
+        estimate_mul(micro_batch as u64, seq)?,
+        estimate_mul(per_token_working, 4)?,
+    )?;
+    let working_bytes = estimate_mul(working_bytes, layers)?;
+    // Balanced checkpointing retains roughly one forward working set plus
+    // backward/recompute scratch; calibrated against the 4-layer LowRank base.
+    let activation_bytes = working_bytes
+        .checked_mul(9)
+        .and_then(|v| v.checked_div(4))
+        .ok_or_else(|| "resource estimate overflowed".to_owned())?;
+    let cuda_overhead_bytes = 192 * 1024 * 1024;
+    let vram_peak_bytes = base_weight_bytes
+        .checked_add(lora_weight_bytes)
+        .and_then(|v| v.checked_add(lora_optimizer_bytes))
+        .and_then(|v| v.checked_add(activation_bytes))
+        .and_then(|v| v.checked_add(cuda_overhead_bytes))
+        .ok_or_else(|| "resource estimate overflowed".to_owned())?;
+    // Process RSS observed for the streaming trainer: runtime/tokenizer
+    // baseline, one checkpoint copy, and adapter/optimizer tensors.
+    let ram_bytes = (384u64 * 1024 * 1024)
+        .checked_add(estimate_mul(base_weight_bytes, 3)? / 2)
+        .and_then(|v| v.checked_add(lora_weight_bytes))
+        .and_then(|v| v.checked_add(lora_optimizer_bytes))
+        .ok_or_else(|| "resource estimate overflowed".to_owned())?;
+
+    Ok(SftResourceEstimate {
+        base_params,
+        base_weight_bytes,
+        lora_params,
+        lora_weight_bytes,
+        lora_optimizer_bytes,
+        effective_batch: settings.batch_size,
+        micro_batch,
+        seq_len,
+        model_seq_len: model_seq_len as usize,
+        lora_layer_count: active_layers.len(),
+        lora_target_count: targets.len(),
+        vram_peak_bytes,
+        ram_bytes,
+    })
+}
+
+fn sft_estimate_lines(settings: &SftSettings) -> Vec<Line<'static>> {
+    let white = Style::default().fg(FG_WHITE);
+    let gray = Style::default().fg(FG_GRAY);
+    let muted = Style::default().fg(FG_MUTED);
+    match sft_resource_estimate(settings) {
+        Ok(estimate) => vec![
+            Line::from(Span::styled(
+                format!(
+                    "GPU peak   ~{} VRAM (est.)",
+                    human_bytes(estimate.vram_peak_bytes)
+                ),
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "System RAM ~{} RSS (est.)",
+                    human_bytes(estimate.ram_bytes)
+                ),
+                white,
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "Base       {} params · {}",
+                    fmt(estimate.base_params),
+                    human_bytes(estimate.base_weight_bytes)
+                ),
+                white,
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "LoRA       {} params · {}",
+                    fmt(estimate.lora_params),
+                    human_bytes(estimate.lora_weight_bytes)
+                ),
+                gray,
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "AdamW+grad ~{} · {} targets × {} layers",
+                    human_bytes(estimate.lora_optimizer_bytes),
+                    estimate.lora_target_count,
+                    estimate.lora_layer_count
+                ),
+                gray,
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "Batch      {} (micro {} × {} accum)",
+                    estimate.effective_batch,
+                    estimate.micro_batch,
+                    estimate.effective_batch.div_ceil(estimate.micro_batch)
+                ),
+                gray,
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "Sequence   {} tokens (model max {})",
+                    estimate.seq_len, estimate.model_seq_len
+                ),
+                gray,
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "FP32 + checkpointing; actual varies with batch seq and CUDA allocator.",
+                muted,
+            )),
+        ],
+        Err(error) => vec![
+            Line::from(Span::styled(
+                format!("Estimate unavailable: {error}"),
+                Style::default().fg(ACCENT_RED_BRIGHT),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Requires a valid base checkpoint run.json plus positive batch/LoRA values.",
+                gray,
+            )),
+            Line::from(Span::styled(
+                "Runs always use single-example micro-batches with gradient accumulation.",
+                muted,
+            )),
+            Line::from(Span::styled(
+                "Base checkpoint is never modified; adapters save under <output>/adapters/.",
+                muted,
+            )),
+        ],
     }
 }
 
@@ -2251,40 +2586,11 @@ fn render_sft_screen(
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
         .split(columns[1]);
-    let example = vec![
-        Line::from(Span::styled(
-            "EXAMPLE JSONL (one object per line, shared with CLI --help)",
-            Style::default()
-                .fg(ACCENT_RED_BRIGHT)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            SFT_EXAMPLE_JSONL,
-            Style::default().fg(FG_WHITE),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Optional fields: \"input\", \"context\".",
-            Style::default().fg(FG_GRAY),
-        )),
-        Line::from(Span::styled(
-            "Prompt: ### Context / ### Instruction / ### Input / ### Response",
-            Style::default().fg(FG_GRAY),
-        )),
-        Line::from(Span::styled(
-            "Only response tokens + EOS are supervised; BOS/prompt/padding labels are -100.",
-            Style::default().fg(FG_GRAY),
-        )),
-        Line::from(Span::styled(
-            "Base checkpoint is never modified; adapters save under <output>/adapters/.",
-            Style::default().fg(FG_MUTED),
-        )),
-    ];
     frame.render_widget(
-        Paragraph::new(example)
+        Paragraph::new(sft_estimate_lines(settings))
             .wrap(Wrap { trim: false })
             .block(themed_block(Span::styled(
-                " EXAMPLE DATA ",
+                " EXPECTED RESOURCES ",
                 Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
             ))),
         right[0],
@@ -4046,9 +4352,96 @@ fn tui() -> Result<(), String> {
 #[cfg(test)]
 mod sft_tui_tests {
     use super::{
-        ActiveKind, ActiveTraining, SFT_EXAMPLE_JSONL, SftSettings, format_command, sft_cli_args,
-        sft_steps_per_epoch,
+        ActiveKind, ActiveTraining, SftSettings, format_command, log_tail, sft_cli_args,
+        sft_resource_estimate, sft_steps_per_epoch,
     };
+    use octox::sft::cli::SFT_EXAMPLE_JSONL;
+
+    #[test]
+    fn estimates_sft_resources_from_base_run_config() {
+        let path = std::env::temp_dir().join(format!(
+            "octox_sft_tui_estimate_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("run.json"),
+            r#"{
+                "vocab_size": 8192,
+                "d_model": 2048,
+                "heads": 32,
+                "d_ff": 8192,
+                "sequence_length": 512,
+                "layers": 4,
+                "tie_weights": true,
+                "matrix_kernel": "lowrank",
+                "lowrank_rank": 64
+            }"#,
+        )
+        .unwrap();
+        let mut settings = SftSettings::default();
+        settings.base_checkpoint = path.display().to_string();
+        settings.batch_size = 8;
+        settings.max_seq_len = 0;
+        settings.lora_rank = 8;
+        settings.lora_targets = "all".into();
+        settings.lora_layers = "all".into();
+        let estimate = sft_resource_estimate(&settings).unwrap();
+        assert_eq!(estimate.base_params, 26_230_784);
+        assert_eq!(estimate.base_weight_bytes, 104_923_136);
+        assert_eq!(estimate.lora_params, 1_179_648);
+        assert_eq!(estimate.seq_len, 512);
+        assert_eq!(estimate.micro_batch, 1);
+        assert_eq!(estimate.effective_batch, 8);
+        assert_eq!(estimate.lora_layer_count, 4);
+        assert_eq!(estimate.lora_target_count, 6);
+        let gib = 1024u64 * 1024 * 1024;
+        assert!(
+            estimate.vram_peak_bytes > gib
+                && estimate.vram_peak_bytes < (2 * gib),
+            "unexpected VRAM estimate {}",
+            estimate.vram_peak_bytes
+        );
+        assert!(
+            estimate.ram_bytes > 400 * 1024 * 1024
+                && estimate.ram_bytes < 800 * 1024 * 1024
+        );
+
+        // Restricting layers/targets reduces adapter estimates; invalid model
+        // sequence or missing base metadata returns a readable error.
+        settings.lora_layers = "0,2-3".into();
+        settings.lora_targets = "q,k".into();
+        let smaller = sft_resource_estimate(&settings).unwrap();
+        assert_eq!(smaller.lora_layer_count, 3);
+        assert_eq!(smaller.lora_target_count, 2);
+        assert!(smaller.lora_params < estimate.lora_params);
+
+        settings.max_seq_len = 1024;
+        assert!(sft_resource_estimate(&settings)
+            .unwrap_err()
+            .contains("3..=512"));
+        settings.max_seq_len = 0;
+        settings.base_checkpoint = path.join("missing").display().to_string();
+        assert!(sft_resource_estimate(&settings)
+            .unwrap_err()
+            .contains("run.json"));
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn reports_last_nonempty_log_lines_for_failed_launch() {
+        let path = std::env::temp_dir().join(format!(
+            "octox_sft_tui_log_{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, "first\n\nsecond line  \nthird\n").unwrap();
+        assert_eq!(
+            log_tail(&path, 2).as_deref(),
+            Some("second line | third")
+        );
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(log_tail(&path, 2), None);
+    }
 
     #[test]
     fn counts_sft_steps_per_epoch_from_jsonl() {
