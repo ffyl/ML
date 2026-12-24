@@ -30,7 +30,7 @@ use octox::sft::dataset::{
 use octox::sft::lora::{LoraAdapter, LoraConfig, TargetModule};
 use octox::sft::masked_loss::{IGNORE_INDEX, masked_next_token_loss};
 use octox::sft::merge::merge_adapter_checkpoint;
-use octox::sft::trainer::{SftOptions, train_sft};
+use octox::sft::trainer::{SFT_DEFAULT_VALIDATION_INTERVAL, SftOptions, train_sft};
 
 struct TempDir(PathBuf);
 
@@ -280,6 +280,8 @@ fn base_sft_options(
         tokenizer: tokenizer_path.to_path_buf(),
         data: data_path.to_path_buf(),
         validation_data: None,
+        validation_interval: SFT_DEFAULT_VALIDATION_INTERVAL,
+        validation_batches: 0,
         output: output_dir.to_path_buf(),
         resume: None,
         max_steps,
@@ -1068,4 +1070,81 @@ fn moe_shared_ffn_merge_matches_and_octonion_merge_is_rejected() {
         error.contains("only supported for LowRank"),
         "unexpected Octonion merge error: {error}"
     );
+}
+
+#[test]
+fn validation_runs_on_interval_epoch_end_and_final_step_only() {
+    let dir = TempDir::new("validation_cadence");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let _tokenizer = write_test_tokenizer(&tokenizer_path);
+    let config = test_config(false);
+    let (base_run_dir, _, _) = write_base_checkpoint(
+        dir.path(),
+        "base_validation",
+        &config,
+        MatrixKernel::LowRank,
+        2,
+        &tokenizer_path,
+        3,
+    );
+    let validation_path = dir.path().join("validation.jsonl");
+    write_jsonl(
+        &validation_path,
+        &[
+            serde_json::json!({"instruction": "say hello", "output": "hello"}),
+            serde_json::json!({"instruction": "answer question", "output": "done"}),
+        ],
+    );
+
+    // Interval cadence: 8 records / batch 2 = 4 steps per epoch, interval=2,
+    // max_steps=3 -> validation at step 2 (interval) and step 3 (final), not 1.
+    let data_path = dir.path().join("data_interval.jsonl");
+    let doubled = [standard_records(), standard_records()].concat();
+    write_jsonl(&data_path, &doubled);
+    let output_dir = dir.path().join("out_interval");
+    let mut options = base_sft_options(&base_run_dir, &tokenizer_path, &data_path, &output_dir, 3);
+    options.validation_data = Some(validation_path.clone());
+    options.validation_interval = 2;
+    options.validation_batches = 1;
+    let summary = train_sft(options).unwrap();
+    assert_eq!(summary.completed_steps, 3);
+    assert_eq!(summary.validation_batches, Some(1));
+    assert!(summary.best_validation_loss.unwrap().is_finite());
+    assert!(matches!(summary.best_validation_step, Some(2 | 3)));
+    let rows: Vec<serde_json::Value> = fs::read_to_string(output_dir.join("metrics.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].get("validation_loss").and_then(|v| v.as_f64()).is_none());
+    assert!(rows[1].get("validation_loss").and_then(|v| v.as_f64()).is_some());
+    assert!(rows[2].get("validation_loss").and_then(|v| v.as_f64()).is_some());
+
+    // Epoch-end cadence: 4 records / batch 2 = 2 steps per epoch, interval large,
+    // max_steps=3 -> validation at step 2 (epoch end) and step 3 (final), not 1.
+    let data_epoch = dir.path().join("data_epoch.jsonl");
+    write_jsonl(&data_epoch, &standard_records());
+    let output_epoch = dir.path().join("out_epoch");
+    let mut options = base_sft_options(
+        &base_run_dir,
+        &tokenizer_path,
+        &data_epoch,
+        &output_epoch,
+        3,
+    );
+    options.validation_data = Some(validation_path);
+    options.validation_interval = 1000;
+    options.validation_batches = 0;
+    let summary = train_sft(options).unwrap();
+    assert_eq!(summary.validation_batches, Some(1));
+    let rows: Vec<serde_json::Value> = fs::read_to_string(output_epoch.join("metrics.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].get("validation_loss").and_then(|v| v.as_f64()).is_none());
+    assert!(rows[1].get("validation_loss").and_then(|v| v.as_f64()).is_some());
+    assert!(rows[2].get("validation_loss").and_then(|v| v.as_f64()).is_some());
 }

@@ -18,7 +18,8 @@ use crate::models::release::load_release_package;
 use super::lora::{LoraConfig, TargetModule};
 use super::merge::merge_adapter_checkpoint;
 use super::trainer::{
-    SftOptions, load_sft_tokenizer, resolve_checkpoint_dir, train_sft,
+    SFT_DEFAULT_VALIDATION_INTERVAL, SftOptions, load_sft_tokenizer, resolve_checkpoint_dir,
+    train_sft,
 };
 
 type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -34,6 +35,9 @@ fn usage_sft() -> String {
 
 Training options:
   --validation-data FILE.jsonl   Optional validation JSONL
+  --validation-interval N        Validate every N optimizer steps (default 1000;
+                                 also runs at each epoch end and final step)
+  --validation-batches N         Validation batches per check, 0 = full split (default 0)
   --resume ADAPTER_DIR           Resume from an adapter-NNNNNN checkpoint
   --max-steps N                  Optimizer steps (default 100)
   --batch-size N                 Examples per step (default 4)
@@ -70,6 +74,8 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
     let mut tokenizer = None;
     let mut data = None;
     let mut validation_data = None;
+    let mut validation_interval = SFT_DEFAULT_VALIDATION_INTERVAL;
+    let mut validation_batches = 0usize;
     let mut output = None;
     let mut resume = None;
     let mut max_steps = 100usize;
@@ -111,6 +117,8 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
             "--tokenizer" => tokenizer = Some(PathBuf::from(value)),
             "--data" => data = Some(PathBuf::from(value)),
             "--validation-data" => validation_data = Some(PathBuf::from(value)),
+            "--validation-interval" => validation_interval = parse_usize(&value)?,
+            "--validation-batches" => validation_batches = parse_usize(&value)?,
             "--output" => output = Some(PathBuf::from(value)),
             "--resume" => resume = Some(PathBuf::from(value)),
             "--max-steps" => max_steps = parse_usize(&value)?,
@@ -176,6 +184,9 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
         }
     }
 
+    if validation_interval == 0 {
+        return Err("validation interval must be positive".into());
+    }
     let base_checkpoint = base_checkpoint.ok_or("missing --base-checkpoint")?;
     let tokenizer = tokenizer.ok_or("missing --tokenizer")?;
     let data = data.ok_or("missing --data")?;
@@ -186,6 +197,8 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
         tokenizer,
         data,
         validation_data,
+        validation_interval,
+        validation_batches,
         output,
         resume,
         max_steps,

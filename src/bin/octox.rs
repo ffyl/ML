@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use burn::module::Module;
 use burn::prelude::Device;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -26,7 +27,10 @@ use crossterm::{
 };
 use octox::{
     data::wiki::{BOS_ID, EOS_ID, PAD_ID},
-    models::generation::{greedy_generate, load_inference_checkpoint},
+    models::generation::{
+        greedy_generate_with_adapter, load_adapter_for_checkpoint, load_inference_checkpoint,
+    },
+    sft::adapter::AdapterMetadata,
     sft::lora::{LoraConfig, TargetModule},
     sft::trainer::SFT_MICRO_BATCH_SIZE,
 };
@@ -170,6 +174,8 @@ struct SftSettings {
     tokenizer: String,
     data: String,
     validation_data: String,
+    validation_interval: usize,
+    validation_batches: usize,
     output: String,
     resume: String,
     max_steps: usize,
@@ -196,6 +202,8 @@ impl Default for SftSettings {
             tokenizer: "data/processed/wiki_en/tokenizer.json".into(),
             data: "data/sft_train.jsonl".into(),
             validation_data: String::new(),
+            validation_interval: octox::sft::trainer::SFT_DEFAULT_VALIDATION_INTERVAL,
+            validation_batches: 0,
             output: "target/octox_sft".into(),
             resume: String::new(),
             max_steps: 100,
@@ -1391,6 +1399,121 @@ fn inference_runs(root: &Path, tokenizer_sha256: &str) -> Result<Vec<InferenceRu
     Ok(runs)
 }
 
+struct InferenceAdapterCandidate {
+    path: PathBuf,
+    metadata: AdapterMetadata,
+    step: usize,
+}
+
+fn adapter_step_from_path(path: &Path) -> usize {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("adapter-"))
+        .and_then(|suffix| suffix.parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn inference_adapter_search_dirs(
+    main_output: &Path,
+    sft_output: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(output) = sft_output.filter(|path| !path.as_os_str().is_empty()) {
+        dirs.push(output.to_path_buf());
+    }
+    let parent = main_output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let path = entry.path();
+            if path.join("sft_run.json").is_file() || path.join("adapters").is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    if main_output.join("adapters").is_dir() || main_output.join("adapter.json").is_file() {
+        dirs.push(main_output.to_path_buf());
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+fn discover_compatible_adapters(
+    search_dirs: &[PathBuf],
+    base_model_sha256: &str,
+    tokenizer_sha256: Option<&str>,
+) -> Vec<InferenceAdapterCandidate> {
+    let mut adapter_dirs = Vec::new();
+    for dir in search_dirs {
+        if dir.join("adapter.json").is_file() && dir.join("adapter.bin").is_file() {
+            adapter_dirs.push(dir.clone());
+        }
+        let adapters_dir = dir.join("adapters");
+        let Ok(entries) = fs::read_dir(&adapters_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir()
+                || !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("adapter-"))
+            {
+                continue;
+            }
+            if path.join("adapter.json").is_file() && path.join("adapter.bin").is_file() {
+                adapter_dirs.push(path);
+            }
+        }
+    }
+    adapter_dirs.sort();
+    adapter_dirs.dedup();
+    let mut candidates = Vec::new();
+    for path in adapter_dirs {
+        let Ok(raw) = fs::read(path.join("adapter.json")) else {
+            continue;
+        };
+        let Ok(metadata) = serde_json::from_slice::<AdapterMetadata>(&raw) else {
+            continue;
+        };
+        if metadata
+            .validate_base_identity(base_model_sha256, tokenizer_sha256)
+            .is_err()
+        {
+            continue;
+        }
+        let step = metadata
+            .training
+            .as_ref()
+            .map(|training| training.completed_steps)
+            .filter(|step| *step > 0)
+            .unwrap_or_else(|| adapter_step_from_path(&path));
+        candidates.push(InferenceAdapterCandidate {
+            path,
+            metadata,
+            step,
+        });
+    }
+    candidates.sort_by(|a, b| {
+        b.step
+            .cmp(&a.step)
+            .then_with(|| {
+                b.metadata
+                    .created_unix_seconds
+                    .cmp(&a.metadata.created_unix_seconds)
+            })
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    candidates
+}
+
 fn choose_inference_item(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     title: &str,
@@ -1586,10 +1709,75 @@ fn inference_playground(
     {
         return Err("dataset tokenizer special-token IDs do not match the checkpoint".into());
     }
+    let sft_settings = load_sft_settings(settings);
+    let sft_output = PathBuf::from(sft_settings.output.trim());
+    let search_dirs = inference_adapter_search_dirs(
+        &run.path,
+        (!sft_output.as_os_str().is_empty()).then_some(sft_output.as_path()),
+    );
+    let adapter_candidates = discover_compatible_adapters(
+        &search_dirs,
+        &checkpoint.model_sha256,
+        checkpoint.run.tokenizer_sha256.as_deref(),
+    );
+    let mut loaded_adapter = None;
+    let mut adapter_label = "none (base only)".to_owned();
+    if !adapter_candidates.is_empty() {
+        let mut rows = vec!["Base only (no LoRA adapter)".to_owned()];
+        rows.extend(adapter_candidates.iter().map(|candidate| {
+            format!(
+                "{}    step {}    {} params    rank {}",
+                candidate.path.display(),
+                candidate.step,
+                fmt(candidate.metadata.parameter_count as u64),
+                candidate.metadata.lora.rank
+            )
+        }));
+        let Some(selection) = choose_inference_item(
+            terminal,
+            "INFERENCE PLAYGROUND · SELECT BASE OR ADAPTER",
+            &rows,
+        )?
+        else {
+            return Ok(());
+        };
+        if selection > 0 {
+            let candidate = &adapter_candidates[selection - 1];
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    frame.render_widget(Clear, area);
+                    frame.render_widget(
+                        Paragraph::new(format!(
+                            "Loading LoRA adapter {} onto CUDA device 0...",
+                            candidate.path.display()
+                        ))
+                        .block(
+                            Block::default()
+                                .title(" OCTOX INFERENCE ")
+                                .borders(Borders::ALL),
+                        ),
+                        area,
+                    );
+                })
+                .map_err(|e| e.to_string())?;
+            let (adapter, metadata) =
+                load_adapter_for_checkpoint(&checkpoint, &candidate.path, &device)
+                    .map_err(|e| e.to_string())?;
+            adapter_label = format!(
+                "{} ({} params, step {})",
+                candidate.path.display(),
+                fmt(metadata.parameter_count as u64),
+                candidate.step
+            );
+            loaded_adapter = Some(adapter.valid());
+        }
+    }
     let mut transcript = format!(
-        "Loaded {}\nRun: {}\nModel tensors: {}\nGreedy decoding; max context: {} tokens.\n\n",
+        "Loaded {}\nRun: {}\nAdapter: {}\nModel tensors: {}\nGreedy decoding; max context: {} tokens.\n\n",
         checkpoint.checkpoint_identity,
         run.label,
+        adapter_label,
         checkpoint.model_parameter_tensor_count,
         checkpoint.run.sequence_length
     );
@@ -1598,8 +1786,12 @@ fn inference_playground(
     let mut auto_scroll = true;
     let mut last_max_scroll: usize = 0;
     let mut last_page_size: usize = 10;
-    let mut status =
-        "Inference ready. This is raw causal generation, not instruction-tuned chat.".to_string();
+    let mut status = if loaded_adapter.is_some() {
+        "Inference ready with base + LoRA adapter. Use Alpaca-style prompts for SFT responses."
+            .to_string()
+    } else {
+        "Inference ready with base only (no adapter).".to_string()
+    };
     loop {
         terminal
             .draw(|frame| {
@@ -1709,8 +1901,9 @@ fn inference_playground(
                         )
                     })
                     .map_err(|e| e.to_string())?;
-                match greedy_generate(
+                match greedy_generate_with_adapter(
                     &checkpoint.model,
+                    loaded_adapter.as_ref(),
                     &tokenizer,
                     &prompt,
                     max_new_tokens,
@@ -1777,6 +1970,15 @@ fn sft_setting_rows(settings: &SftSettings) -> Vec<(&'static str, String)> {
         ("Tokenizer", settings.tokenizer.clone()),
         ("Training JSONL", settings.data.clone()),
         ("Validation JSONL", settings.validation_data.clone()),
+        ("Validation every", settings.validation_interval.to_string()),
+        (
+            "Validation batches",
+            if settings.validation_batches == 0 {
+                "Full split".into()
+            } else {
+                settings.validation_batches.to_string()
+            },
+        ),
         ("Output directory", settings.output.clone()),
         ("Resume adapter", settings.resume.clone()),
         ("Max steps", settings.max_steps.to_string()),
@@ -1856,7 +2058,12 @@ fn edit_sft_setting(
     let Some((label, current)) = rows.get(index) else {
         return Ok(());
     };
-    let Some(value) = edit_value_modal(terminal, &format!("SFT · {label}"), current)? else {
+    let current = if matches!(index, 5) && settings.validation_batches == 0 {
+        "0".to_owned()
+    } else {
+        current.clone()
+    };
+    let Some(value) = edit_value_modal(terminal, &format!("SFT · {label}"), &current)? else {
         return Ok(());
     };
     let trimmed = value.trim();
@@ -1865,97 +2072,109 @@ fn edit_sft_setting(
         1 => settings.tokenizer = trimmed.to_owned(),
         2 => settings.data = trimmed.to_owned(),
         3 => settings.validation_data = trimmed.to_owned(),
-        4 => settings.output = trimmed.to_owned(),
-        5 => settings.resume = trimmed.to_owned(),
-        6 => {
+        4 => {
+            if let Ok(v) = trimmed.parse::<usize>() {
+                if v > 0 {
+                    settings.validation_interval = v;
+                }
+            }
+        }
+        5 => {
+            if let Ok(v) = trimmed.parse::<usize>() {
+                settings.validation_batches = v;
+            }
+        }
+        6 => settings.output = trimmed.to_owned(),
+        7 => settings.resume = trimmed.to_owned(),
+        8 => {
             if let Ok(v) = trimmed.parse::<usize>() {
                 if v > 0 {
                     settings.max_steps = v;
                 }
             }
         }
-        7 => {
+        9 => {
             if let Ok(v) = trimmed.parse::<usize>() {
                 if v > 0 {
                     settings.batch_size = v;
                 }
             }
         }
-        8 => {
+        10 => {
             if let Ok(v) = trimmed.parse::<usize>() {
                 settings.max_seq_len = v;
             }
         }
-        9 => {
+        11 => {
             if let Ok(v) = trimmed.parse::<f64>() {
                 if v.is_finite() && v > 0.0 {
                     settings.learning_rate = v;
                 }
             }
         }
-        10 => {
+        12 => {
             if let Ok(v) = trimmed.parse::<f32>() {
                 if v.is_finite() && v >= 0.0 {
                     settings.weight_decay = v;
                 }
             }
         }
-        11 => {
+        13 => {
             if let Ok(v) = trimmed.parse::<f32>() {
                 if v.is_finite() && (0.0..1.0).contains(&v) {
                     settings.beta_2 = v;
                 }
             }
         }
-        12 => {
+        14 => {
             if let Ok(v) = trimmed.parse::<f32>() {
                 if v.is_finite() && v > 0.0 {
                     settings.grad_clip = v;
                 }
             }
         }
-        13 => {
+        15 => {
             if let Ok(v) = trimmed.parse::<u64>() {
                 settings.seed = v;
             }
         }
-        14 => {
+        16 => {
             if let Ok(v) = trimmed.parse::<usize>() {
                 if v > 0 {
                     settings.save_every = v;
                 }
             }
         }
-        15 => {
+        17 => {
             if let Ok(v) = trimmed.parse::<usize>() {
                 if v > 0 {
                     settings.log_every = v;
                 }
             }
         }
-        16 => {
+        18 => {
             if let Ok(v) = trimmed.parse::<usize>() {
                 if v > 0 {
                     settings.lora_rank = v;
                 }
             }
         }
-        17 => {
+        19 => {
             if let Ok(v) = trimmed.parse::<f32>() {
                 if v.is_finite() && v >= 0.0 {
                     settings.lora_alpha = v;
                 }
             }
         }
-        18 => {
+        20 => {
             if let Ok(v) = trimmed.parse::<f64>() {
                 if v.is_finite() && (0.0..1.0).contains(&v) {
                     settings.lora_dropout = v;
                 }
             }
         }
-        19 => settings.lora_targets = trimmed.to_owned(),
-        20 => settings.lora_layers = trimmed.to_owned(),
+        21 => settings.lora_targets = trimmed.to_owned(),
+        22 => settings.lora_layers = trimmed.to_owned(),
         _ => {}
     }
     Ok(())
@@ -1994,6 +2213,9 @@ fn sft_cli_args(settings: &SftSettings) -> Result<Vec<String>, String> {
     }
     if settings.save_every == 0 || settings.log_every == 0 {
         return Err("Save every and Log every must be positive".into());
+    }
+    if settings.validation_interval == 0 {
+        return Err("Validation every must be positive".into());
     }
     if settings.lora_rank == 0 {
         return Err("LoRA rank must be positive".into());
@@ -2046,6 +2268,10 @@ fn sft_cli_args(settings: &SftSettings) -> Result<Vec<String>, String> {
         settings.save_every.to_string(),
         "--log-every".to_owned(),
         settings.log_every.to_string(),
+        "--validation-interval".to_owned(),
+        settings.validation_interval.to_string(),
+        "--validation-batches".to_owned(),
+        settings.validation_batches.to_string(),
         "--lora-rank".to_owned(),
         settings.lora_rank.to_string(),
         "--lora-alpha".to_owned(),
@@ -2569,7 +2795,7 @@ fn render_sft_screen(
             } else {
                 Style::default().fg(FG_GRAY).bg(BG_PANEL)
             };
-            let display_value = if value.is_empty() && matches!(i, 3 | 5) {
+            let display_value = if value.is_empty() && matches!(i, 3 | 7) {
                 "(none)".to_owned()
             } else {
                 value.clone()
@@ -4377,8 +4603,9 @@ fn tui() -> Result<(), String> {
 #[cfg(test)]
 mod sft_tui_tests {
     use super::{
-        ActiveKind, ActiveTraining, SftSettings, format_command, log_tail, sft_cli_args,
-        sft_output_preflight, sft_resource_estimate, sft_steps_per_epoch,
+        ActiveKind, ActiveTraining, SftSettings, discover_compatible_adapters, format_command,
+        inference_adapter_search_dirs, log_tail, sft_cli_args, sft_output_preflight,
+        sft_resource_estimate, sft_steps_per_epoch,
     };
     use octox::sft::cli::SFT_EXAMPLE_JSONL;
 
@@ -4545,7 +4772,19 @@ mod sft_tui_tests {
                 .any(|w| w == ["--resume", "target/octox_sft/adapters/adapter-000100"])
         );
         assert!(args.windows(2).any(|w| w == ["--lora-layers", "0,2-3"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--validation-interval", "1000"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--validation-batches", "0"])
+        );
         assert!(format_command(&args).starts_with("sft --base-checkpoint "));
+
+        let mut invalid = SftSettings::default();
+        invalid.validation_interval = 0;
+        assert!(sft_cli_args(&invalid).unwrap_err().contains("Validation every"));
     }
 
     #[test]
@@ -4565,6 +4804,71 @@ mod sft_tui_tests {
         let mut settings = SftSettings::default();
         settings.learning_rate = 0.0;
         assert!(sft_cli_args(&settings).is_err());
+    }
+    #[test]
+    fn discovers_only_compatible_sft_adapters_nearest_latest_first() {
+        let root = std::env::temp_dir().join(format!(
+            "octox_tui_adapter_discovery_{}",
+            std::process::id()
+        ));
+        let sft_output = root.join("sft_run");
+        let main_output = root.join("base_run");
+        std::fs::create_dir_all(&main_output).unwrap();
+        for (step, base_sha) in [(10usize, "base-sha"), (20usize, "base-sha"), (30, "other-base")]
+        {
+            let adapter_dir = sft_output
+                .join("adapters")
+                .join(format!("adapter-{step:06}"));
+            std::fs::create_dir_all(&adapter_dir).unwrap();
+            std::fs::write(adapter_dir.join("adapter.bin"), b"dummy").unwrap();
+            let metadata = serde_json::json!({
+                "format_version": 1,
+                "base_model_sha256": base_sha,
+                "base_checkpoint_identity": null,
+                "tokenizer_sha256": "token-sha",
+                "model_config": {
+                    "vocab_size": 16, "d_model": 8, "n_heads": 2, "seq_len": 8,
+                    "d_ff": 32, "n_layers": 1, "pad_token_id": 0, "tie_weights": false,
+                    "moe_enabled": false, "moe_experts": 2, "moe_start_layer": 0
+                },
+                "lora": {
+                    "rank": 8, "alpha": 16.0, "dropout": 0.05,
+                    "target_modules": ["q"], "target_layers": null
+                },
+                "created_unix_seconds": step as u64,
+                "tensor_count": 2,
+                "parameter_count": 128,
+                "weights_bytes": 512,
+                "weights_sha256": "weights-sha",
+                "training": {
+                    "completed_steps": step,
+                    "next_epoch": 0,
+                    "next_position": 0,
+                    "parameter_ids": [],
+                    "optimizer_sha256": null
+                }
+            });
+            std::fs::write(
+                adapter_dir.join("adapter.json"),
+                serde_json::to_vec(&metadata).unwrap(),
+            )
+            .unwrap();
+        }
+        let search_dirs =
+            inference_adapter_search_dirs(&main_output, Some(sft_output.as_path()));
+        assert!(search_dirs.contains(&sft_output));
+        let found = discover_compatible_adapters(&search_dirs, "base-sha", Some("token-sha"));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].step, 20);
+        assert_eq!(found[1].step, 10);
+        assert!(found.iter().all(|candidate| candidate
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("adapter-"))));
+        assert!(discover_compatible_adapters(&search_dirs, "base-sha", Some("wrong-token"))
+            .is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -4708,6 +5012,7 @@ MemAvailable:    6144000 kB
         assert!(na_total.contains("Util: N/A"));
         assert_eq!(na_proc, "Training process VRAM: N/A");
     }
+
 }
 
 fn main() {
