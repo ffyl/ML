@@ -658,6 +658,8 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         .map(|path| path.display().to_string())
         .unwrap_or_default();
     let mut last_saved_step = completed_steps;
+    let mut trained_target_tokens = 0u64;
+    let mut training_seconds = 0.0f64;
     let started = Instant::now();
 
     println!(
@@ -723,6 +725,11 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         completed_steps += 1;
         final_train_loss = Some(loss_value as f64);
         let duration = step_started.elapsed().as_secs_f64();
+        training_seconds += duration;
+        trained_target_tokens = trained_target_tokens
+            .checked_add(batch.valid_targets as u64)
+            .ok_or("cumulative SFT target count overflowed")?;
+        let targets_per_second = trained_target_tokens as f64 / training_seconds.max(1e-9);
         let metric = serde_json::json!({
             "step": completed_steps,
             "epoch": epoch,
@@ -732,6 +739,7 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
             "grad_norm_after_clip": grad_norm_after,
             "learning_rate": options.learning_rate,
             "valid_targets": batch.valid_targets,
+            "targets_per_second": targets_per_second,
             "seq_len": batch.seq_len,
             "step_seconds": duration,
             "elapsed_seconds": started.elapsed().as_secs_f64(),

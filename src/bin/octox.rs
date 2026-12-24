@@ -2081,21 +2081,31 @@ fn format_command(args: &[String]) -> String {
         .join(" ")
 }
 
-fn suspend_tui() -> Result<(), String> {
-    disable_raw_mode().map_err(|e| e.to_string())?;
-    execute!(io::stdout(), Show, LeaveAlternateScreen).map_err(|e| e.to_string())
-}
-
-fn resume_tui() -> Result<(), String> {
-    enable_raw_mode().map_err(|e| e.to_string())?;
-    execute!(
-        io::stdout(),
-        EnterAlternateScreen,
-        TerminalClear(ClearType::All),
-        MoveTo(0, 0),
-        Hide
-    )
-    .map_err(|e| e.to_string())
+fn sft_steps_per_epoch(data: &str, batch_size: usize) -> Result<usize, String> {
+    if batch_size == 0 {
+        return Err("Batch size must be positive".into());
+    }
+    let file = fs::File::open(data).map_err(|e| format!("{data}: {e}"))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut records = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes = std::io::BufRead::read_line(&mut reader, &mut line)
+            .map_err(|e| format!("could not read {data}: {e}"))?;
+        if bytes == 0 {
+            break;
+        }
+        if !line.trim().is_empty() {
+            records += 1;
+        }
+    }
+    if records < batch_size {
+        return Err(format!(
+            "dataset has {records} records, fewer than batch_size {batch_size}"
+        ));
+    }
+    Ok((records / batch_size).max(1))
 }
 
 fn launch_sft_from_tui(
@@ -2103,15 +2113,48 @@ fn launch_sft_from_tui(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> Result<String, String> {
     let args = sft_cli_args(settings)?;
+    ensure_no_active_training()?;
+    let steps_per_epoch = sft_steps_per_epoch(settings.data.trim(), settings.batch_size)?;
     save_sft_settings(settings)?;
     let exe = env::current_exe().map_err(|e| e.to_string())?;
-    suspend_tui()?;
-    let outcome = Command::new(&exe).args(&args).status();
-    let restore = resume_tui();
-    let cleared = terminal.clear().map_err(|e| e.to_string());
-    restore?;
-    cleared?;
-    let status = outcome.map_err(|e| format!("failed to launch SFT: {e}"))?;
+    let start_wall = std::time::SystemTime::now();
+    let mut child = Command::new("setsid")
+        .arg(exe)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to launch detached SFT (setsid): {e}"))?;
+    let session = ActiveTraining {
+        pid: child.id(),
+        output: settings.output.trim().to_owned(),
+        total_steps: settings.max_steps,
+        steps_per_epoch,
+        kind: ActiveKind::Sft,
+    };
+    if let Err(error) = save_active_training(&session) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    training_monitor(
+        terminal,
+        &mut child,
+        Path::new(&session.output),
+        start_wall,
+        session.total_steps,
+        session.steps_per_epoch,
+        session.kind,
+    )?;
+    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        return Ok(format!(
+            "SFT continues in the background (pid {}). Press A on the main screen to reattach.",
+            session.pid
+        ));
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(active_training_path());
     if status.success() {
         Ok(format!(
             "SFT finished. Adapters and metrics are in {}.",
@@ -3112,6 +3155,7 @@ fn render_training_monitor(
     done: bool,
     error: Option<&str>,
     gpu_live: Option<GpuLiveSnapshot>,
+    kind: ActiveKind,
 ) {
     let area = frame.area();
     let chunks = Layout::default()
@@ -3146,7 +3190,10 @@ fn render_training_monitor(
             ),
             Span::raw(" "),
             Span::styled(
-                "TRAINING MONITOR",
+                match kind {
+                    ActiveKind::Pretrain => "TRAINING MONITOR",
+                    ActiveKind::Sft => "SFT TRAINING MONITOR",
+                },
                 Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
             ),
             Span::raw("   "),
@@ -3268,7 +3315,11 @@ fn render_training_monitor(
             progress_line,
             Line::from(Span::styled(
                 format!(
-                    "Output: {}",
+                    "{}: {}",
+                    match kind {
+                        ActiveKind::Pretrain => "Output",
+                        ActiveKind::Sft => "Output / adapters",
+                    },
                     run_dir
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "initializing run directory…".into())
@@ -3320,11 +3371,15 @@ fn training_monitor(
     start_wall: std::time::SystemTime,
     total_steps: usize,
     steps_per_epoch: usize,
+    kind: ActiveKind,
 ) -> Result<(), String> {
     let started = Instant::now();
     let gpu_poller = GpuPoller::start(child.id());
     loop {
-        let run_dir = newest_run_dir(root, start_wall);
+        let run_dir = match kind {
+            ActiveKind::Pretrain => newest_run_dir(root, start_wall),
+            ActiveKind::Sft => Some(root.to_path_buf()),
+        };
         let status = child.try_wait().map_err(|e| e.to_string())?;
         let done = status.is_some();
         let gpu_live = gpu_poller.snapshot();
@@ -3340,6 +3395,7 @@ fn training_monitor(
                     done,
                     None,
                     gpu_live,
+                    kind,
                 )
             })
             .map_err(|e| e.to_string())?;
@@ -3360,12 +3416,22 @@ fn training_monitor(
     }
     Ok(())
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ActiveKind {
+    #[default]
+    Pretrain,
+    Sft,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ActiveTraining {
     pid: u32,
     output: String,
     total_steps: usize,
     steps_per_epoch: usize,
+    #[serde(default)]
+    kind: ActiveKind,
 }
 
 fn active_training_path() -> std::path::PathBuf {
@@ -3380,7 +3446,19 @@ fn read_active_training() -> Option<ActiveTraining> {
     let raw = fs::read_to_string(active_training_path()).ok()?;
     serde_json::from_str(&raw).ok()
 }
-fn process_is_running(pid: u32) -> bool {
+fn ensure_no_active_training() -> Result<(), String> {
+    if let Some(active) = read_active_training() {
+        if process_is_running(active.pid, active.kind) {
+            return Err(format!(
+                "training process {} is already running; press A to attach to it",
+                active.pid
+            ));
+        }
+        let _ = fs::remove_file(active_training_path());
+    }
+    Ok(())
+}
+fn process_is_running(pid: u32, kind: ActiveKind) -> bool {
     let stat_path = Path::new("/proc").join(pid.to_string()).join("stat");
     let Ok(stat) = fs::read_to_string(stat_path) else {
         return false;
@@ -3391,7 +3469,11 @@ fn process_is_running(pid: u32) -> bool {
         .is_some_and(|state| state != "Z" && state != "X");
     let command_line = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("cmdline"))
         .unwrap_or_default();
-    active_state && command_line.contains("--cli-internal")
+    let expected = match kind {
+        ActiveKind::Pretrain => command_line.split('\0').any(|arg| arg == "--cli-internal"),
+        ActiveKind::Sft => command_line.split('\0').any(|arg| arg == "sft"),
+    };
+    active_state && expected
 }
 
 fn attach_active_training(
@@ -3400,12 +3482,12 @@ fn attach_active_training(
     let Some(session) = read_active_training() else {
         return Ok(false);
     };
-    if !process_is_running(session.pid) {
+    if !process_is_running(session.pid, session.kind) {
         let _ = fs::remove_file(active_training_path());
         return Ok(false);
     }
     attached_training_monitor(terminal, &session)?;
-    if !process_is_running(session.pid) {
+    if !process_is_running(session.pid, session.kind) {
         let _ = fs::remove_file(active_training_path());
     }
     Ok(true)
@@ -3419,8 +3501,11 @@ fn attached_training_monitor(
     let root = Path::new(&session.output);
     let gpu_poller = GpuPoller::start(session.pid);
     loop {
-        let run_dir = newest_run_dir(root, std::time::UNIX_EPOCH);
-        let done = !process_is_running(session.pid);
+        let run_dir = match session.kind {
+            ActiveKind::Pretrain => newest_run_dir(root, std::time::UNIX_EPOCH),
+            ActiveKind::Sft => Some(root.to_path_buf()),
+        };
+        let done = !process_is_running(session.pid, session.kind);
         let gpu_live = gpu_poller.snapshot();
         terminal
             .draw(|frame| {
@@ -3434,6 +3519,7 @@ fn attached_training_monitor(
                     done,
                     None,
                     gpu_live,
+                    session.kind,
                 )
             })
             .map_err(|e| e.to_string())?;
@@ -3458,15 +3544,7 @@ fn launch(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     resume_from: Option<&Path>,
 ) -> Result<(), String> {
-    if let Some(active) = read_active_training() {
-        if process_is_running(active.pid) {
-            return Err(format!(
-                "training process {} is already running; press A to attach to it",
-                active.pid
-            ));
-        }
-        let _ = fs::remove_file(active_training_path());
-    }
+    ensure_no_active_training()?;
     let d = data_info(&settings.data)?;
     if resume_from.is_none() && !(1..=64).contains(&settings.batch) {
         return Err("batch size must be 1..=64".into());
@@ -3793,6 +3871,7 @@ fn launch(
         output: settings.output.clone(),
         total_steps,
         steps_per_epoch,
+        kind: ActiveKind::Pretrain,
     };
     if let Err(error) = save_active_training(&session) {
         let _ = child.kill();
@@ -3806,6 +3885,7 @@ fn launch(
         start_wall,
         total_steps,
         steps_per_epoch,
+        ActiveKind::Pretrain,
     )?;
     if child.try_wait().map_err(|e| e.to_string())?.is_none() {
         return Err("Detached from training monitor; training continues in the background.".into());
@@ -3854,7 +3934,9 @@ fn tui() -> Result<(), String> {
         .unwrap_or_default();
     let mut selected = 0usize;
     let mut message =
-        if read_active_training().is_some_and(|session| process_is_running(session.pid)) {
+        if read_active_training()
+            .is_some_and(|session| process_is_running(session.pid, session.kind))
+        {
             "Training is active in background. Press A to reattach to its monitor.".to_string()
         } else {
             "Ready. Select a setting to configure your training run.".to_string()
@@ -3963,7 +4045,42 @@ fn tui() -> Result<(), String> {
 }
 #[cfg(test)]
 mod sft_tui_tests {
-    use super::{SFT_EXAMPLE_JSONL, SftSettings, format_command, sft_cli_args};
+    use super::{
+        ActiveKind, ActiveTraining, SFT_EXAMPLE_JSONL, SftSettings, format_command, sft_cli_args,
+        sft_steps_per_epoch,
+    };
+
+    #[test]
+    fn counts_sft_steps_per_epoch_from_jsonl() {
+        let path = std::env::temp_dir().join(format!(
+            "octox_sft_tui_steps_{}.jsonl",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "{\"output\":\"a\"}\n\n{\"output\":\"b\"}\n{\"output\":\"c\"}\n",
+        )
+        .unwrap();
+        let steps = sft_steps_per_epoch(path.to_str().unwrap(), 2).unwrap();
+        assert_eq!(steps, 1);
+        assert!(sft_steps_per_epoch(path.to_str().unwrap(), 4).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn active_training_session_supports_pretrain_and_sft_kinds() {
+        let legacy: ActiveTraining = serde_json::from_str(
+            r#"{"pid":1,"output":"target/run","total_steps":10,"steps_per_epoch":5}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.kind, ActiveKind::Pretrain);
+
+        let sft: ActiveTraining = serde_json::from_str(
+            r#"{"pid":2,"output":"target/sft","total_steps":20,"steps_per_epoch":4,"kind":"sft"}"#,
+        )
+        .unwrap();
+        assert_eq!(sft.kind, ActiveKind::Sft);
+    }
 
     #[test]
     fn shares_valid_example_jsonl_with_cli() {
