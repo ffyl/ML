@@ -656,6 +656,24 @@ impl OffloadCudaContext {
         if events.is_empty() {
             return Ok(());
         }
+        // Fast path: skip locking/flushing CubeCL's server thread for H2D events
+        // that have already completed on the transfer stream.
+        let mut pending: Vec<usize> = Vec::with_capacity(events.len());
+        for &ev in events {
+            let status = unsafe { cuEventQuery(ev as CUevent) };
+            match status {
+                CUresult::CUDA_SUCCESS => {}
+                CUresult::CUDA_ERROR_NOT_READY => pending.push(ev),
+                other => {
+                    return Err(OffloadError::Tensor(format!(
+                        "cuEventQuery failed during prefetch wait: {other:?}"
+                    )));
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
         let cube = match materialize_cuda_tensor(anchor.clone()) {
             Ok(c) => c,
             Err(_) => {
@@ -665,7 +683,7 @@ impl OffloadCudaContext {
         };
         let handle = cube.handle.clone();
         let client = cube.client.clone();
-        let evs: Vec<usize> = events.to_vec();
+        let evs = pending;
         let res = client.execute_on_server::<CudaServer, _, _>(move |server, stream_id| {
             server.with_cublas_buffers(
                 stream_id,

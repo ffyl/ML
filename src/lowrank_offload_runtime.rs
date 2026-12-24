@@ -1095,6 +1095,32 @@ impl OffloadedLowRankModel {
         hidden + attention
     }
 
+    /// Rounds an active expert token count up to a fixed bucket multiple
+    /// (controlled by `OCTOX_OFFLOAD_MOE_BUCKET`, default `512`; `0`/`1` disables)
+    /// so CubeCL reuses a small fixed set of tensor shapes and buffers.
+    fn moe_expert_bucket_size(count: usize, max_tokens: usize) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        let step = std::env::var("OCTOX_OFFLOAD_MOE_BUCKET")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(512);
+        if step <= 1 {
+            return count;
+        }
+        count.div_ceil(step).saturating_mul(step).min(max_tokens.max(count))
+    }
+
+    fn pad_rows_zero(t: Tensor<2>, target_rows: usize, device: &Device) -> Tensor<2> {
+        let [rows, cols] = t.dims();
+        if rows >= target_rows {
+            return t;
+        }
+        let z = Tensor::<2>::zeros([target_rows, cols], device);
+        z.slice_assign([0..rows, 0..cols], t)
+    }
+
     fn run_expert_forward(
         flat: Tensor<2>,
         exp_a: Tensor<2>,
@@ -1572,10 +1598,17 @@ impl OffloadedLowRankModel {
         let run_one_expert = |out_acc: Tensor<2>, e: usize, ts: [Tensor<2>; 4]| -> Tensor<2> {
             let token_ids = expert_token_indices[e].clone();
             let count = token_ids.len();
+            let bucket = Self::moe_expert_bucket_size(count, tokens);
             let indices = Tensor::<1, Int>::from_data(TensorData::new(token_ids, [count]), device);
             let x_e = flat.clone().select(0, indices.clone());
+            let x_run = Self::pad_rows_zero(x_e, bucket, device);
             let [exp_a, exp_b, con_a, con_b] = ts;
-            let y_e = Self::run_expert_forward(x_e, exp_a, exp_b, con_a, con_b).detach();
+            let y_run = Self::run_expert_forward(x_run, exp_a, exp_b, con_a, con_b).detach();
+            let y_e = if bucket > count {
+                y_run.slice([0..count, 0..d_model])
+            } else {
+                y_run
+            };
             let gate = probs
                 .clone()
                 .select(0, indices.clone())
@@ -2104,20 +2137,22 @@ impl OffloadedLowRankModel {
                         let (exp_lr, con_lr) = this.expert_lr_ids(layer, e);
                         let token_ids = routing.expert_token_indices[e].clone();
                         let count = token_ids.len();
+                        let bucket = Self::moe_expert_bucket_size(count, tokens);
                         let indices =
                             Tensor::<1, Int>::from_data(TensorData::new(token_ids, [count]), device);
-                        let x_e = flat_det
-                            .clone()
-                            .select(0, indices.clone())
-                            .detach()
-                            .require_grad();
-                        let gate_e = probs_det
+                        let x_raw = flat_det.clone().select(0, indices.clone()).detach();
+                        let gate_raw = probs_det
                             .clone()
                             .select(0, indices.clone())
                             .slice([0..count, e..e + 1])
-                            .detach()
-                            .require_grad();
-                        let gh_e = grad_h_flat.clone().select(0, indices.clone()).detach();
+                            .detach();
+                        let gh_raw = grad_h_flat.clone().select(0, indices.clone()).detach();
+
+                        // Zero-pad inputs to fixed bucket multiple so CubeCL reuses shapes/buffers.
+                        // Zero-padded `gate_e` and `gh_e` contribute exact 0.0 to all gradients.
+                        let x_e = Self::pad_rows_zero(x_raw, bucket, device).require_grad();
+                        let gate_e = Self::pad_rows_zero(gate_raw, bucket, device).require_grad();
+                        let gh_e = Self::pad_rows_zero(gh_raw, bucket, device);
 
                         let [exp_a_b, exp_b_b, con_a_b, con_b_b] = ts;
                         let exp_a = exp_a_b.require_grad();
@@ -2141,19 +2176,29 @@ impl OffloadedLowRankModel {
                             }
                         }
 
-                        if let Some(gx) = x_e.grad(&g_e) {
+                        if let Some(gx_full) = x_e.grad(&g_e) {
+                            let gx = if bucket > count {
+                                gx_full.detach().slice([0..count, 0..d_model])
+                            } else {
+                                gx_full.detach()
+                            };
                             *grad_flat_acc = grad_flat_acc.clone().select_assign(
                                 0,
                                 indices.clone(),
-                                gx.detach(),
+                                gx,
                                 IndexingUpdateOp::Add,
                             );
                         }
-                        if let Some(gg) = gate_e.grad(&g_e) {
+                        if let Some(gg_full) = gate_e.grad(&g_e) {
+                            let gg = if bucket > count {
+                                gg_full.detach().slice([0..count, 0..1])
+                            } else {
+                                gg_full.detach()
+                            };
                             grad_probs_cols[e] = grad_probs_cols[e].clone().select_assign(
                                 0,
                                 indices,
-                                gg.detach(),
+                                gg,
                                 IndexingUpdateOp::Add,
                             );
                         }

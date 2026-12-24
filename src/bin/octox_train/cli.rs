@@ -236,6 +236,8 @@ mod moe_cli_tests {
         let with_moe = parse_options_from([
             "--updates", "1", "--matrix-kernel", "lowrank", "--lowrank-cpu-offload", "--moe",
         ].into_iter().map(str::to_owned));
-        assert!(with_moe.is_err());
+        let with_moe = with_moe.expect("demand-paged LowRank MoE should be accepted");
+        assert!(with_moe.lowrank_cpu_offload);
+        assert!(with_moe.moe_enabled);
     }
 }

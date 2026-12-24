@@ -56,9 +56,19 @@ struct Settings {
     matrix_kernel: String,
     #[serde(default)]
     lowrank_cpu_offload: bool,
+    #[serde(default = "default_offload_vram_budget_mib")]
+    offload_vram_budget_mib: usize,
+    #[serde(default = "default_true")]
+    offload_gpu_ckpt: bool,
     moe: bool,
     moe_experts: usize,
     moe_start_layer: usize,
+}
+fn default_offload_vram_budget_mib() -> usize {
+    64
+}
+fn default_true() -> bool {
+    true
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -77,6 +87,8 @@ impl Default for Settings {
             kernel: "dense_fp16_cublas".into(),
             matrix_kernel: "octonion".into(),
             lowrank_cpu_offload: false,
+            offload_vram_budget_mib: default_offload_vram_budget_mib(),
+            offload_gpu_ckpt: true,
             moe: false,
             moe_experts: 4,
             moe_start_layer: 2,
@@ -362,6 +374,7 @@ fn toggle(settings: &mut Settings, selected: usize) {
         12 => settings.tied = !settings.tied,
         13 => settings.checkpoint = !settings.checkpoint,
         14 => settings.moe = !settings.moe,
+        18 => settings.offload_gpu_ckpt = !settings.offload_gpu_ckpt,
         _ => {}
     }
 }
@@ -386,8 +399,10 @@ fn setting_rows(s: &Settings) -> Vec<(&'static str, String)> {
         ("Octonion forward kernel / precision", s.kernel.clone()),
         ("Matrix kernel", s.matrix_kernel.clone()),
         (
-            "LowRank CPU offload (exp)",
-            if s.lowrank_cpu_offload {
+            "LowRank CPU offload",
+            if s.lowrank_cpu_offload && s.moe {
+                "ON (Demand-Paged MoE)".into()
+            } else if s.lowrank_cpu_offload {
                 "ON".into()
             } else if s.matrix_kernel == "lowrank" {
                 "OFF".into()
@@ -403,6 +418,18 @@ fn setting_rows(s: &Settings) -> Vec<(&'static str, String)> {
         ("Sparse MoE", if s.moe { "TOP-1 ON" } else { "OFF" }.into()),
         ("MoE experts", s.moe_experts.to_string()),
         ("First MoE layer (0-based)", s.moe_start_layer.to_string()),
+        (
+            "Offload VRAM cache (MiB)",
+            if s.offload_vram_budget_mib == 0 {
+                "Auto".into()
+            } else {
+                s.offload_vram_budget_mib.to_string()
+            },
+        ),
+        (
+            "Offload GPU ckpt",
+            if s.offload_gpu_ckpt { "ON" } else { "OFF" }.into(),
+        ),
     ]
 }
 fn edit_setting(
@@ -414,7 +441,7 @@ fn edit_setting(
     let Some((label, current)) = rows.get(index) else {
         return Ok(());
     };
-    if index >= 9 && index != 15 && index != 16 {
+    if index >= 9 && index != 15 && index != 16 && index != 17 {
         toggle(settings, index);
         return Ok(());
     }
@@ -493,6 +520,14 @@ fn edit_setting(
                         16 => {
                             if let Ok(v) = value.parse::<usize>() {
                                 settings.moe_start_layer = v;
+                            }
+                        }
+                        17 => {
+                            let trimmed = value.trim();
+                            if trimmed.eq_ignore_ascii_case("auto") {
+                                settings.offload_vram_budget_mib = 0;
+                            } else if let Ok(v) = trimmed.parse::<usize>() {
+                                settings.offload_vram_budget_mib = v;
                             }
                         }
                         _ => {}
@@ -2476,11 +2511,24 @@ fn launch(
         }
     }
     let start_wall = std::time::SystemTime::now();
-    let mut child = Command::new("setsid")
-        .arg(exe)
+    let mut cmd = Command::new("setsid");
+    cmd.arg(exe)
         .args(args)
         .env("OCTOX_OCTONION_FORWARD_KERNEL", &forward_kernel)
-        .env("OCTOX_OCTONION_DW_KERNEL", &dw_kernel)
+        .env("OCTOX_OCTONION_DW_KERNEL", &dw_kernel);
+    if settings.lowrank_cpu_offload {
+        if settings.offload_vram_budget_mib > 0 {
+            cmd.env(
+                "OCTOX_OFFLOAD_VRAM_BUDGET_MIB",
+                settings.offload_vram_budget_mib.to_string(),
+            );
+        }
+        cmd.env(
+            "OCTOX_OFFLOAD_GPU_CKPT",
+            if settings.offload_gpu_ckpt { "1" } else { "0" },
+        );
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
