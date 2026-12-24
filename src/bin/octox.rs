@@ -2122,12 +2122,37 @@ fn log_tail(path: &Path, max_lines: usize) -> Option<String> {
     Some(lines[start..].join(" | "))
 }
 
+fn sft_output_preflight(settings: &SftSettings) -> Result<(), String> {
+    let output = Path::new(settings.output.trim());
+    if !settings.resume.trim().is_empty() || !output.join("sft_run.json").is_file() {
+        return Ok(());
+    }
+    let has_adapter = fs::read_dir(output.join("adapters"))
+        .ok()
+        .map(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry.path().is_dir()
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("adapter-"))
+            })
+        })
+        .unwrap_or(false);
+    Err(format!(
+        "{} already has sft_run.json; use a new Output directory or set Resume adapter (saved adapters: {})",
+        output.display(),
+        if has_adapter { "yes" } else { "none yet" }
+    ))
+}
+
 fn launch_sft_from_tui(
     settings: &SftSettings,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> Result<String, String> {
     let args = sft_cli_args(settings)?;
     ensure_no_active_training()?;
+    sft_output_preflight(settings)?;
     let steps_per_epoch = sft_steps_per_epoch(settings.data.trim(), settings.batch_size)?;
     save_sft_settings(settings)?;
     let log_dir = Path::new(settings.output.trim());
@@ -4353,9 +4378,32 @@ fn tui() -> Result<(), String> {
 mod sft_tui_tests {
     use super::{
         ActiveKind, ActiveTraining, SftSettings, format_command, log_tail, sft_cli_args,
-        sft_resource_estimate, sft_steps_per_epoch,
+        sft_output_preflight, sft_resource_estimate, sft_steps_per_epoch,
     };
     use octox::sft::cli::SFT_EXAMPLE_JSONL;
+
+    #[test]
+    fn rejects_reusing_sft_output_without_resume_adapter() {
+        let path = std::env::temp_dir().join(format!(
+            "octox_sft_tui_output_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("sft_run.json"), "{}").unwrap();
+        let mut settings = SftSettings::default();
+        settings.output = path.display().to_string();
+        let error = sft_output_preflight(&settings).unwrap_err();
+        assert!(error.contains("already has sft_run.json"));
+        assert!(error.contains("saved adapters: none yet"));
+        assert!(error.contains("Resume adapter"));
+
+        settings.resume = "target/octox_run_sft/adapters/adapter-000100".into();
+        assert!(sft_output_preflight(&settings).is_ok());
+        settings.resume.clear();
+        std::fs::remove_file(path.join("sft_run.json")).unwrap();
+        assert!(sft_output_preflight(&settings).is_ok());
+        let _ = std::fs::remove_dir_all(path);
+    }
 
     #[test]
     fn estimates_sft_resources_from_base_run_config() {
