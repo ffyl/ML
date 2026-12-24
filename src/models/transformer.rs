@@ -13,8 +13,9 @@ use crate::layers::{
     lowrank_module::{LowRankLinearError, LowRankLinearModule},
     octonion_module::{OctonionLinearModule, OctonionLinearModuleError},
 };
+use crate::sft::lora::{LayerLora, LoraAdapter, LoraLinear, TargetModule};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OctonionTransformerConfig {
     pub vocab_size: usize,
     pub d_model: usize,
@@ -323,6 +324,36 @@ impl OctonionTransformer {
         &self,
         token_ids: Tensor<2, Int>,
     ) -> Result<(Tensor<3>, Tensor<1>, Vec<Vec<bool>>), OctonionTransformerError> {
+        self.forward_with_adapter_aux_loss_and_routing(token_ids, None)
+    }
+
+    pub fn forward_with_adapter(
+        &self,
+        token_ids: Tensor<2, Int>,
+        adapter: Option<&LoraAdapter>,
+    ) -> Result<Tensor<3>, OctonionTransformerError> {
+        let (logits, _) = self.forward_with_adapter_and_aux_loss(token_ids, adapter)?;
+        Ok(logits)
+    }
+
+    pub fn forward_with_adapter_and_aux_loss(
+        &self,
+        token_ids: Tensor<2, Int>,
+        adapter: Option<&LoraAdapter>,
+    ) -> Result<(Tensor<3>, Tensor<1>), OctonionTransformerError> {
+        let (logits, auxiliary_loss, _) =
+            self.forward_with_adapter_aux_loss_and_routing(token_ids, adapter)?;
+        Ok((logits, auxiliary_loss))
+    }
+
+    /// Adapter-aware forward. `None` is identical to the base-only path; when
+    /// an adapter is supplied, each layer adds its LoRA residual only to the
+    /// selected targets. Base parameters are not modified.
+    pub fn forward_with_adapter_aux_loss_and_routing(
+        &self,
+        token_ids: Tensor<2, Int>,
+        adapter: Option<&LoraAdapter>,
+    ) -> Result<(Tensor<3>, Tensor<1>, Vec<Vec<bool>>), OctonionTransformerError> {
         let [batch, seq_len] = token_ids.dims();
         if batch == 0 || seq_len == 0 || seq_len > self.config.seq_len {
             return Err(OctonionTransformerError::InvalidInput(
@@ -338,9 +369,10 @@ impl OctonionTransformer {
         let causal_mask = generate_autoregressive_mask(batch, seq_len, &device);
         let mut auxiliary_loss = Tensor::<1>::zeros([1], &device);
         let mut active_experts_by_layer = Vec::with_capacity(self.blocks.len());
-        for block in &self.blocks {
+        for (layer_index, block) in self.blocks.iter().enumerate() {
+            let layer_adapter = adapter.and_then(|adapter| adapter.layer(layer_index));
             let (next_hidden, block_auxiliary_loss, active_experts) =
-                block.forward_with_aux_loss(hidden, causal_mask.clone())?;
+                block.forward_with_layer_adapter(hidden, causal_mask.clone(), layer_adapter)?;
             hidden = next_hidden;
             auxiliary_loss = auxiliary_loss + block_auxiliary_loss;
             active_experts_by_layer.push(active_experts);
@@ -433,6 +465,18 @@ impl OctonionTransformer {
 
         Ok(loss.forward(predictions, targets))
     }
+}
+
+fn apply_matrix_with_adapter(
+    base: &MatrixLinearModule,
+    adapter: Option<&LoraLinear>,
+    input: Tensor<2>,
+) -> Result<Tensor<2>, OctonionTransformerError> {
+    let output = base.forward(input.clone())?;
+    Ok(match adapter {
+        Some(lora) => output + lora.forward(input),
+        None => output,
+    })
 }
 
 #[derive(Module, Debug)]
@@ -533,17 +577,34 @@ impl OctonionTransformerBlock {
         })
     }
 
-    fn forward_with_aux_loss(
+    fn forward_with_layer_adapter(
         &self,
         hidden: Tensor<3>,
         causal_mask: Tensor<3, burn::tensor::Bool>,
+        layer_lora: Option<&LayerLora>,
     ) -> Result<(Tensor<3>, Tensor<1>, Vec<bool>), OctonionTransformerError> {
         let [batch, seq_len, d_model] = hidden.dims();
+        let device = hidden.device();
         let normalized = self.attention_norm.forward(hidden.clone());
-        let qkv = self
-            .qkv_projection
-            .forward(normalized.reshape([batch * seq_len, d_model]))?
-            .reshape([batch, seq_len, 3 * self.d_model]);
+        let normalized_flat = normalized.reshape([batch * seq_len, d_model]);
+        let mut qkv_flat = self.qkv_projection.forward(normalized_flat.clone())?;
+        if let Some(layer_lora) = layer_lora {
+            let mut any_qkv_adapter = false;
+            let mut qkv_deltas = Vec::with_capacity(3);
+            for target in [TargetModule::Q, TargetModule::K, TargetModule::V] {
+                match layer_lora.get(target) {
+                    Some(lora) => {
+                        any_qkv_adapter = true;
+                        qkv_deltas.push(lora.forward(normalized_flat.clone()));
+                    }
+                    None => qkv_deltas.push(Tensor::<2>::zeros([batch * seq_len, d_model], &device)),
+                }
+            }
+            if any_qkv_adapter {
+                qkv_flat = qkv_flat + Tensor::cat(qkv_deltas, 1);
+            }
+        }
+        let qkv = qkv_flat.reshape([batch, seq_len, 3 * self.d_model]);
 
         let query = qkv
             .clone()
@@ -568,25 +629,31 @@ impl OctonionTransformerBlock {
         let attention = attention
             .swap_dims(1, 2)
             .reshape([batch * seq_len, self.d_model]);
-        let attention =
-            self.attention_output
-                .forward(attention)?
-                .reshape([batch, seq_len, self.d_model]);
+        let attention = apply_matrix_with_adapter(
+            &self.attention_output,
+            layer_lora.and_then(|layer| layer.o.as_ref()),
+            attention,
+        )?
+        .reshape([batch, seq_len, self.d_model]);
         let hidden = hidden + attention;
 
         let normalized = self.ffn_norm.forward(hidden.clone());
         let flat = normalized.reshape([batch * seq_len, self.d_model]);
         let (contracted, auxiliary_loss, active_experts) = if self.moe_router.is_some() {
-            self.forward_sparse_moe(flat)?
+            self.forward_sparse_moe(flat, layer_lora)?
         } else {
-            let expanded = self
-                .ffn_expand
-                .forward(flat)?
-                .reshape([batch * seq_len, 4 * self.d_model]);
+            let expanded = apply_matrix_with_adapter(
+                &self.ffn_expand,
+                layer_lora.and_then(|layer| layer.ffn_expand.as_ref()),
+                flat,
+            )?
+            .reshape([batch * seq_len, 4 * self.d_model]);
             let activated = self.activation.forward(expanded);
-            let contracted = self
-                .ffn_contract
-                .forward(activated.reshape([batch * seq_len, 4 * self.d_model]))?;
+            let contracted = apply_matrix_with_adapter(
+                &self.ffn_contract,
+                layer_lora.and_then(|layer| layer.ffn_contract.as_ref()),
+                activated.reshape([batch * seq_len, 4 * self.d_model]),
+            )?;
             (
                 contracted,
                 Tensor::<1>::zeros([1], &hidden.device()),
@@ -603,6 +670,7 @@ impl OctonionTransformerBlock {
     fn forward_sparse_moe(
         &self,
         flat: Tensor<2>,
+        layer_lora: Option<&LayerLora>,
     ) -> Result<(Tensor<2>, Tensor<1>, Vec<bool>), OctonionTransformerError> {
         let [tokens, width] = flat.dims();
         let router = self
@@ -653,15 +721,32 @@ impl OctonionTransformerBlock {
             let indices = Tensor::<1, Int>::from_data(TensorData::new(token_ids, [count]), &device);
             let expert_input = flat.clone().select(0, indices.clone());
             let expert_output = if expert_index == 0 {
-                let expanded = self
-                    .ffn_expand
-                    .forward(expert_input)?
-                    .reshape([count, 4 * width]);
+                let expanded = apply_matrix_with_adapter(
+                    &self.ffn_expand,
+                    layer_lora.and_then(|layer| layer.ffn_expand.as_ref()),
+                    expert_input,
+                )?
+                .reshape([count, 4 * width]);
                 let activated = self.activation.forward(expanded);
-                self.ffn_contract
-                    .forward(activated.reshape([count, 4 * width]))?
+                apply_matrix_with_adapter(
+                    &self.ffn_contract,
+                    layer_lora.and_then(|layer| layer.ffn_contract.as_ref()),
+                    activated.reshape([count, 4 * width]),
+                )?
             } else {
-                self.moe_extra_experts[expert_index - 1].forward(expert_input)?
+                // Block FFN LoRA is shared across all routed experts of a layer.
+                let expert = &self.moe_extra_experts[expert_index - 1];
+                let expanded = apply_matrix_with_adapter(
+                    &expert.expand,
+                    layer_lora.and_then(|layer| layer.ffn_expand.as_ref()),
+                    expert_input,
+                )?;
+                let activated = self.activation.forward(expanded);
+                apply_matrix_with_adapter(
+                    &expert.contract,
+                    layer_lora.and_then(|layer| layer.ffn_contract.as_ref()),
+                    activated,
+                )?
             };
             let gate = probabilities
                 .clone()
@@ -690,7 +775,7 @@ impl ModuleVisitor for ParameterIdCollector {
 pub struct OctonionExpert {
     pub(crate) expand: MatrixLinearModule,
     pub(crate) contract: MatrixLinearModule,
-    activation: Gelu,
+    pub(crate) activation: Gelu,
 }
 impl OctonionExpert {
     fn new(
@@ -705,11 +790,6 @@ impl OctonionExpert {
             contract: MatrixLinearModule::new(d_ff, d_model, matrix_kernel, lowrank_rank, device)?,
             activation: Gelu::new(),
         })
-    }
-    fn forward(&self, input: Tensor<2>) -> Result<Tensor<2>, OctonionTransformerError> {
-        let expanded = self.expand.forward(input)?;
-        let activated = self.activation.forward(expanded);
-        Ok(self.contract.forward(activated)?)
     }
 }
 

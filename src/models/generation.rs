@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use tokenizers::{Tokenizer, pre_tokenizers::byte_level::ByteLevel};
 
 use crate::data::wiki::DatasetManifest;
+use crate::sft::adapter::{AdapterMetadata, load_lora_adapter};
+use crate::sft::lora::LoraAdapter;
 
 use super::transformer::{OctonionTransformer, OctonionTransformerConfig};
 
@@ -267,8 +269,68 @@ pub fn decode_human_readable(tokenizer: &Tokenizer, token_ids: &[u32]) -> Genera
     Ok(decoding_tokenizer.decode(token_ids, true)?)
 }
 
+pub fn model_config_from_run(run: &InferenceRunConfig) -> OctonionTransformerConfig {
+    OctonionTransformerConfig {
+        vocab_size: run.vocab_size,
+        d_model: run.d_model,
+        n_heads: run.heads,
+        seq_len: run.sequence_length,
+        d_ff: run.d_ff,
+        n_layers: run.layers,
+        pad_token_id: run.pad_token_id as usize,
+        tie_weights: run.tie_weights,
+        moe_enabled: run.moe_enabled,
+        moe_experts: run.moe_experts,
+        moe_start_layer: run.moe_start_layer,
+    }
+}
+
+/// Loads a LoRA adapter and verifies that it was created for this exact base
+/// checkpoint and tokenizer identity.
+pub fn load_adapter_for_checkpoint(
+    checkpoint: &InferenceCheckpoint,
+    adapter_dir: impl AsRef<Path>,
+    device: &Device,
+) -> GenerationResult<(LoraAdapter, AdapterMetadata)> {
+    let config = model_config_from_run(&checkpoint.run);
+    let (adapter, metadata) = load_lora_adapter(adapter_dir.as_ref(), Some(&config), device)?;
+    metadata.validate_base_identity(
+        &checkpoint.model_sha256,
+        checkpoint.run.tokenizer_sha256.as_deref(),
+    )?;
+    Ok((adapter, metadata))
+}
+
 pub fn greedy_generate(
     model: &OctonionTransformer,
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    max_new_tokens: usize,
+    max_sequence_len: usize,
+    pad_token_id: u32,
+    bos_token_id: u32,
+    eos_token_id: u32,
+    device: &Device,
+) -> GenerationResult<GreedyGeneration> {
+    greedy_generate_with_adapter(
+        model,
+        None,
+        tokenizer,
+        prompt,
+        max_new_tokens,
+        max_sequence_len,
+        pad_token_id,
+        bos_token_id,
+        eos_token_id,
+        device,
+    )
+}
+
+/// Greedy decoding with an optional LoRA adapter. Callers should pass a
+/// `.valid()` adapter so LoRA dropout is disabled during inference.
+pub fn greedy_generate_with_adapter(
+    model: &OctonionTransformer,
+    adapter: Option<&LoraAdapter>,
     tokenizer: &Tokenizer,
     prompt: &str,
     max_new_tokens: usize,
@@ -320,7 +382,7 @@ pub fn greedy_generate(
             ),
             device,
         );
-        let logits = inference_model.forward(context_tensor)?;
+        let logits = inference_model.forward_with_adapter(context_tensor, adapter)?;
         let [batch, sequence_length, output_vocabulary] = logits.dims();
         if batch != 1 || sequence_length != context_length || output_vocabulary != vocabulary_size {
             return Err("model logits do not match the inference input/tokenizer".into());

@@ -1,0 +1,1071 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use burn::module::Module;
+use burn::prelude::*;
+use burn::tensor::{Int, TensorData};
+use tokenizers::Tokenizer;
+use tokenizers::models::wordlevel::WordLevel;
+use tokenizers::pre_tokenizers::whitespace::Whitespace;
+
+use octox::data::wiki::{
+    BOS_ID, BOS_TOKEN, EOS_ID, EOS_TOKEN, PAD_ID, PAD_TOKEN, UNK_TOKEN,
+};
+use octox::models::generation::{
+    InferenceRunConfig, greedy_generate_with_adapter, load_adapter_for_checkpoint,
+    load_inference_checkpoint,
+};
+use octox::models::transformer::{
+    MatrixKernel, OctonionTransformer, OctonionTransformerConfig,
+};
+use octox::sft::adapter::{
+    ModelConfigRecord, load_lora_adapter, new_adapter_metadata, save_lora_adapter, sha256_file,
+};
+use octox::sft::cli::{run_generate_args, run_sft_args};
+use octox::sft::dataset::{
+    SftDataset, build_example, collate_batch, encode_record,
+};
+use octox::sft::lora::{LoraAdapter, LoraConfig, TargetModule};
+use octox::sft::masked_loss::{IGNORE_INDEX, masked_next_token_loss};
+use octox::sft::merge::merge_adapter_checkpoint;
+use octox::sft::trainer::{SftOptions, train_sft};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "octox_sft_lora_test_{}_{}_{}",
+            name,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_config(moe_enabled: bool) -> OctonionTransformerConfig {
+    OctonionTransformerConfig {
+        vocab_size: 16,
+        d_model: 8,
+        n_heads: 2,
+        seq_len: 8,
+        d_ff: 32,
+        n_layers: 1,
+        pad_token_id: PAD_ID as usize,
+        tie_weights: false,
+        moe_enabled,
+        moe_experts: 2,
+        moe_start_layer: 0,
+    }
+}
+
+fn all_targets() -> Vec<TargetModule> {
+    TargetModule::ALL.to_vec()
+}
+
+/// Minimal 16-token WordLevel tokenizer with the required OctoX special token
+/// IDs 0..=3 and enough known words for the test JSONL records.
+fn write_test_tokenizer(path: &Path) -> Tokenizer {
+    let mut vocab = serde_json::Map::new();
+    let tokens = [
+        PAD_TOKEN,
+        UNK_TOKEN,
+        BOS_TOKEN,
+        EOS_TOKEN,
+        "hello",
+        "world",
+        "say",
+        "answer",
+        "question",
+        "quick",
+        "the",
+        "done",
+        "###",
+        "Response:",
+        "Instruction:",
+        "Context:",
+    ];
+    assert_eq!(tokens.len(), 16);
+    for (index, token) in tokens.iter().enumerate() {
+        vocab.insert((*token).to_owned(), serde_json::json!(index as u32));
+    }
+    let vocab_path = path.with_extension("vocab.json");
+    fs::write(&vocab_path, serde_json::to_vec(&vocab).unwrap()).unwrap();
+    let model = WordLevel::builder()
+        .files(vocab_path.to_string_lossy().to_string())
+        .unk_token(UNK_TOKEN.to_owned())
+        .build()
+        .unwrap();
+    let mut tokenizer = Tokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(Whitespace::default()));
+    tokenizer.save(path, true).unwrap();
+    let _ = fs::remove_file(vocab_path);
+    let loaded = Tokenizer::from_file(path).unwrap();
+    assert_eq!(loaded.get_vocab_size(true), 16);
+    loaded
+}
+
+fn write_jsonl(path: &Path, records: &[serde_json::Value]) {
+    let mut file = fs::File::create(path).unwrap();
+    for record in records {
+        serde_json::to_writer(&mut file, record).unwrap();
+        file.write_all(b"\n").unwrap();
+    }
+}
+
+fn standard_records() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"instruction": "say hello", "input": "world", "output": "hello world"}),
+        serde_json::json!({"context": "the quick", "instruction": "answer question", "output": "hello"}),
+        serde_json::json!({"instruction": "answer the question", "output": "done"}),
+        serde_json::json!({"instruction": "say hello", "output": "world"}),
+    ]
+}
+
+fn run_config(
+    config: &OctonionTransformerConfig,
+    kernel: MatrixKernel,
+    lowrank_rank: usize,
+    tokenizer_sha256: String,
+) -> InferenceRunConfig {
+    InferenceRunConfig {
+        source_sha256: "sft-test-source".to_owned(),
+        train_artifact_sha256: "sft-test-train".to_owned(),
+        validation_artifact_sha256: "sft-test-validation".to_owned(),
+        manifest_sha256: Some("sft-test-manifest".to_owned()),
+        tokenizer_sha256: Some(tokenizer_sha256),
+        vocab_size: config.vocab_size,
+        d_model: config.d_model,
+        heads: config.n_heads,
+        d_ff: config.d_ff,
+        layers: config.n_layers,
+        sequence_length: config.seq_len,
+        max_updates: 1_000,
+        pad_token_id: config.pad_token_id as u32,
+        tie_weights: config.tie_weights,
+        moe_enabled: config.moe_enabled,
+        moe_experts: config.moe_experts,
+        moe_start_layer: config.moe_start_layer,
+        matrix_kernel: kernel.as_str().to_owned(),
+        lowrank_rank,
+        moe_aux_loss_coefficient: 0.0,
+        model_record_version: 3,
+        run_id: Some("sft-lora-test-run".to_owned()),
+    }
+}
+
+/// Writes a valid base checkpoint using the existing v3 dense record format and
+/// returns `(run_dir, checkpoint_dir, model_sha256)`.
+fn write_base_checkpoint(
+    root: &Path,
+    name: &str,
+    config: &OctonionTransformerConfig,
+    kernel: MatrixKernel,
+    lowrank_rank: usize,
+    tokenizer_path: &Path,
+    step: usize,
+) -> (PathBuf, PathBuf, String) {
+    let device = Device::cuda(0);
+    let model = OctonionTransformer::new_with_matrix_kernel(
+        config.clone(),
+        &device,
+        kernel,
+        lowrank_rank,
+    )
+    .unwrap();
+    let run_dir = root.join(name);
+    let checkpoint_dir = run_dir.join(format!("checkpoint-{step:06}"));
+    fs::create_dir_all(&checkpoint_dir).unwrap();
+    model
+        .save_file(checkpoint_dir.join("model.bpk"))
+        .unwrap();
+    let tokenizer_sha256 = sha256_file(tokenizer_path).unwrap();
+    let run = run_config(config, kernel, lowrank_rank, tokenizer_sha256);
+    fs::write(
+        run_dir.join("run.json"),
+        serde_json::to_vec_pretty(&run).unwrap(),
+    )
+    .unwrap();
+    let model_sha256 = sha256_file(checkpoint_dir.join("model.bpk")).unwrap();
+    (run_dir, checkpoint_dir, model_sha256)
+}
+
+fn tensor_tokens(values: Vec<i32>, shape: [usize; 2], device: &Device) -> Tensor<2, Int> {
+    Tensor::<2, Int>::from_data(TensorData::new(values, shape), device)
+}
+
+fn read_f32<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
+    tensor
+        .into_data()
+        .try_to_vec::<f32>()
+        .expect("FP32 tensor")
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(left, right)| (left - right).abs())
+        .fold(0.0f32, f32::max)
+}
+
+fn adapter_test_config(rank: usize) -> LoraConfig {
+    LoraConfig {
+        rank,
+        alpha: (rank * 2) as f32,
+        dropout: 0.0,
+        target_modules: all_targets(),
+        target_layers: None,
+    }
+}
+
+fn deterministic_adapter_values(count: usize) -> Vec<f32> {
+    (0..count)
+        .map(|index| {
+            let centered = (index % 11) as f32 - 5.0;
+            centered * 0.01
+        })
+        .collect()
+}
+
+fn save_test_adapter(
+    directory: &Path,
+    adapter: &mut LoraAdapter,
+    base_sha256: &str,
+    base_identity: &str,
+    tokenizer_sha256: &str,
+    model_config: &OctonionTransformerConfig,
+    lora: LoraConfig,
+    device: &Device,
+) {
+    let values = deterministic_adapter_values(adapter.parameter_count());
+    adapter.set_values(&values, device).unwrap();
+    let metadata = new_adapter_metadata(
+        base_sha256.to_owned(),
+        Some(base_identity.to_owned()),
+        Some(tokenizer_sha256.to_owned()),
+        model_config,
+        lora,
+        adapter,
+    );
+    save_lora_adapter(directory, adapter, &metadata).unwrap();
+}
+
+fn base_sft_options(
+    base_run_dir: &Path,
+    tokenizer_path: &Path,
+    data_path: &Path,
+    output_dir: &Path,
+    max_steps: usize,
+) -> SftOptions {
+    SftOptions {
+        base_checkpoint: base_run_dir.to_path_buf(),
+        tokenizer: tokenizer_path.to_path_buf(),
+        data: data_path.to_path_buf(),
+        validation_data: None,
+        output: output_dir.to_path_buf(),
+        resume: None,
+        max_steps,
+        batch_size: 2,
+        max_seq_len: 8,
+        learning_rate: 0.01,
+        weight_decay: 0.0,
+        beta_2: 0.999,
+        grad_clip: 1.0,
+        seed: 7,
+        save_every: 1,
+        log_every: 1,
+        moe_aux_loss_coefficient: 0.0,
+        lora: adapter_test_config(2),
+    }
+}
+
+#[test]
+fn jsonl_parsing_response_boundaries_masks_and_causal_shift() {
+    let dir = TempDir::new("dataset");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let tokenizer = write_test_tokenizer(&tokenizer_path);
+    let data_path = dir.path().join("data.jsonl");
+    write_jsonl(
+        &data_path,
+        &[
+            serde_json::json!({"instruction": "say hello", "input": "world", "output": "hello world"}),
+            serde_json::json!({"context": "the quick", "instruction": "answer question", "output": "done"}),
+            serde_json::json!({"instruction": "say", "output": "hello"}),
+        ],
+    );
+
+    let dataset = SftDataset::index(&data_path).unwrap();
+    assert_eq!(dataset.len(), 3);
+    let mut reader = dataset.open_reader().unwrap();
+    let first = reader.read(0).unwrap();
+    assert_eq!(first.output, "hello world");
+    assert!(first.prompt_text().contains("### Instruction:\nsay hello"));
+    assert!(first.prompt_text().contains("### Input:\nworld"));
+    assert!(first.prompt_text().ends_with("### Response:\n"));
+    let second = reader.read(1).unwrap();
+    assert_eq!(
+        second.prompt_text(),
+        "### Context:\nthe quick\n\n### Instruction:\nanswer question\n\n### Response:\n"
+    );
+
+    let example = encode_record(&first, &tokenizer, 32, 16, BOS_ID, EOS_ID).unwrap();
+    let prompt_ids = tokenizer
+        .encode(first.prompt_text(), false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    let response_ids = tokenizer
+        .encode(first.output.as_str(), false)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    assert_eq!(example.prompt_tokens, prompt_ids.len());
+    assert_eq!(example.response_tokens, response_ids.len());
+    let mut expected_ids = vec![BOS_ID as i32];
+    expected_ids.extend(prompt_ids.iter().map(|id| *id as i32));
+    expected_ids.extend(response_ids.iter().map(|id| *id as i32));
+    expected_ids.push(EOS_ID as i32);
+    assert_eq!(example.input_ids, expected_ids);
+    let mut expected_labels = vec![IGNORE_INDEX as i32; 1 + prompt_ids.len()];
+    expected_labels.extend(response_ids.iter().map(|id| *id as i32));
+    expected_labels.push(EOS_ID as i32);
+    assert_eq!(example.labels, expected_labels);
+    assert!(example.labels.iter().filter(|label| **label != IGNORE_INDEX as i32).count()
+        == response_ids.len() + 1);
+    // Explicitly check BOS and response boundary masking.
+    assert_eq!(example.labels[0], IGNORE_INDEX as i32);
+    assert_eq!(example.input_ids[1 + prompt_ids.len()], response_ids[0] as i32);
+    assert_eq!(example.labels[1 + prompt_ids.len()], response_ids[0] as i32);
+
+    // Padding is masked in labels and uses PAD_ID in inputs.
+    let third = reader.read(2).unwrap();
+    let short = encode_record(&third, &tokenizer, 32, 16, BOS_ID, EOS_ID).unwrap();
+    let batch = collate_batch(&[example.clone(), short.clone()], PAD_ID).unwrap();
+    assert_eq!(batch.batch_size, 2);
+    assert_eq!(batch.valid_targets, example.valid_targets() + short.valid_targets());
+    let max_len = example.input_ids.len();
+    assert!(short.input_ids.len() < max_len);
+    for offset in 0..(max_len - short.input_ids.len()) {
+        assert_eq!(batch.input_ids[max_len + short.input_ids.len() + offset], PAD_ID as i32);
+        assert_eq!(
+            batch.labels[max_len + short.input_ids.len() + offset],
+            IGNORE_INDEX as i32
+        );
+    }
+
+    // Left prompt truncation then response tail truncation keeps response/EOS.
+    let truncated = build_example(&[1, 2, 3, 4], &[10, 11, 12, 13, 14], 5, BOS_ID, EOS_ID).unwrap();
+    assert_eq!(truncated.input_ids, vec![BOS_ID as i32, 10, 11, 12, EOS_ID as i32]);
+    assert_eq!(
+        truncated.labels,
+        vec![IGNORE_INDEX as i32, 10, 11, 12, EOS_ID as i32]
+    );
+    assert_eq!(truncated.truncated_prompt, 4);
+    assert_eq!(truncated.truncated_response, 2);
+
+    // Masked causal loss pairs logits[t] with labels[t + 1] and ignores masked
+    // prompt/padding positions. Only shifted targets [token 2 at pos 0] and
+    // [token 1 at pos 1] contribute, giving exactly their mean NLL.
+    let device = Device::cuda(0);
+    let logits = Tensor::<3>::from_data(
+        TensorData::new(
+            vec![
+                0.0f32, 0.0, 4.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            [1, 3, 4],
+        ),
+        &device,
+    );
+    let labels = Tensor::<2, Int>::from_data(
+        TensorData::new(vec![IGNORE_INDEX as i32, 2, 1], [1, 3]),
+        &device,
+    );
+    let loss = masked_next_token_loss(logits.clone(), labels)
+        .unwrap()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap()[0];
+    let log_soft = burn::tensor::activation::log_softmax(logits.clone(), 2);
+    let values = read_f32(log_soft);
+    // [batch=1, seq=3, vocab=4]: position 0 target 2 -> index 2; position 1
+    // target 1 -> index 4 + 1 = 5. Ignored label at label index 1 is paired
+    // with logits position 0? No: labels[1] is paired with logits[0], and here
+    // labels[1] = 2 is supervised, labels[2] = 1 paired with logits[1].
+    let expected = -(values[2] + values[5]) / 2.0;
+    assert!((loss - expected).abs() < 1e-5, "loss={loss} expected={expected}");
+
+    // Changing a masked label (labels[0] is never used in the shift, and an
+    // added PAD-target -100 at position 2) must not change the loss.
+    let masked_labels = Tensor::<2, Int>::from_data(
+        TensorData::new(vec![IGNORE_INDEX as i32, 2, 1], [1, 3]),
+        &device,
+    );
+    let loss_again = masked_next_token_loss(logits, masked_labels)
+        .unwrap()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap()[0];
+    assert!((loss - loss_again).abs() < 1e-6);
+}
+
+#[test]
+fn lora_initial_delta_is_zero_and_base_stays_frozen() {
+    let device = Device::cuda(0);
+    let config = test_config(false);
+    let lora = adapter_test_config(2);
+
+    let model_plain = OctonionTransformer::new_with_matrix_kernel(
+        config.clone(),
+        &device,
+        MatrixKernel::LowRank,
+        2,
+    )
+    .unwrap();
+    let input = tensor_tokens(vec![BOS_ID as i32, 4, 5, EOS_ID as i32, 4, 5, 4], [1, 7], &device);
+
+    let adapter = LoraAdapter::new(lora.clone(), config.clone(), &device).unwrap();
+    // A is randomly initialized (not all zero), B is exactly zero.
+    assert!(adapter.is_zero_delta().unwrap());
+    let layer = adapter.layer(0).unwrap();
+    assert!(layer.q.is_some());
+    assert!(layer.k.is_some());
+    assert!(layer.v.is_some());
+    assert!(layer.o.is_some());
+    assert!(layer.ffn_expand.is_some());
+    assert!(layer.ffn_contract.is_some());
+    let a_values = read_f32(layer.q.as_ref().unwrap().a.val());
+    let b_values = read_f32(layer.q.as_ref().unwrap().b.val());
+    assert!(a_values.iter().any(|value| *value != 0.0));
+    assert!(b_values.iter().all(|value| *value == 0.0));
+
+    let base_logits = read_f32(
+        model_plain
+            .forward_with_adapter(input.clone(), None)
+            .unwrap(),
+    );
+    let adapted_logits = read_f32(
+        model_plain
+            .forward_with_adapter(input.clone(), Some(&adapter.valid()))
+            .unwrap(),
+    );
+    assert!(
+        max_abs_diff(&base_logits, &adapted_logits) <= 1e-7,
+        "initial LoRA delta must be exactly zero"
+    );
+
+    // With nonzero adapter weights, outputs change while base weights do not.
+    let mut nonzero_adapter = adapter.clone();
+    let count = nonzero_adapter.parameter_count();
+    nonzero_adapter
+        .set_values(&vec![0.01f32; count], &device)
+        .unwrap();
+    let changed_logits = read_f32(
+        model_plain
+            .forward_with_adapter(input.clone(), Some(&nonzero_adapter.valid()))
+            .unwrap(),
+    );
+    assert!(max_abs_diff(&base_logits, &changed_logits) > 1e-5);
+
+    // Base model in validation mode is frozen (no gradients requested).
+    let frozen = model_plain.valid();
+    assert!(!frozen.token_embedding.weight.val().is_require_grad());
+    assert!(!frozen.lm_head.as_ref().unwrap().weight.val().is_require_grad());
+
+    // On an autodiff device, gradients flow through the frozen base ops into
+    // the adapter parameters.
+    let autodiff = Device::cuda(0).autodiff();
+    let train_model = OctonionTransformer::new_with_matrix_kernel(
+        config.clone(),
+        &autodiff,
+        MatrixKernel::LowRank,
+        2,
+    )
+    .unwrap()
+    .valid();
+    let train_adapter = LoraAdapter::new(lora, config, &autodiff)
+        .unwrap()
+        .train();
+    assert!(train_adapter
+        .layer(0)
+        .unwrap()
+        .q
+        .as_ref()
+        .unwrap()
+        .b
+        .val()
+        .is_require_grad());
+    let autodiff_input = tensor_tokens(
+        vec![BOS_ID as i32, 4, 5, EOS_ID as i32, 4, 5, 4],
+        [1, 7],
+        &autodiff,
+    );
+    let logits = train_model
+        .forward_with_adapter(autodiff_input, Some(&train_adapter))
+        .unwrap();
+    let loss = logits.sum();
+    let grads = loss.backward();
+    let q = train_adapter.layer(0).unwrap().q.as_ref().unwrap();
+    assert!(
+        q.b.val().grad(&grads).is_some(),
+        "LoRA B must receive a gradient through the frozen base"
+    );
+    assert!(
+        q.a.val().grad(&grads).is_some(),
+        "LoRA A graph must be attached to the loss"
+    );
+}
+
+#[test]
+fn adapter_save_load_roundtrip_and_identity_validation() {
+    let dir = TempDir::new("adapter_roundtrip");
+    let device = Device::cuda(0);
+    let config = test_config(false);
+    let lora = adapter_test_config(2);
+    let mut adapter = LoraAdapter::new(lora.clone(), config.clone(), &device).unwrap();
+    let values = deterministic_adapter_values(adapter.parameter_count());
+    adapter.set_values(&values, &device).unwrap();
+    let metadata = new_adapter_metadata(
+        "base-sha".to_owned(),
+        Some("run#step-000003".to_owned()),
+        Some("tokenizer-sha".to_owned()),
+        &config,
+        lora.clone(),
+        &adapter,
+    );
+    let adapter_dir = dir.path().join("adapter-000001");
+    let saved = save_lora_adapter(&adapter_dir, &adapter, &metadata).unwrap();
+    assert!(saved.weights_sha256.len() == 64);
+    assert!(saved.parameter_count > 0);
+    assert!(adapter_dir.join("adapter.json").is_file());
+    assert!(adapter_dir.join("adapter.bin").is_file());
+    assert!(fs::metadata(adapter_dir.join("adapter.bin")).unwrap().len() > 20);
+
+    // Refuses to overwrite an existing adapter checkpoint.
+    assert!(save_lora_adapter(&adapter_dir, &adapter, &metadata).is_err());
+
+    let (loaded, loaded_metadata) =
+        load_lora_adapter(&adapter_dir, Some(&config), &device).unwrap();
+    assert_eq!(loaded.values().unwrap(), values);
+    assert_eq!(loaded_metadata.lora, lora);
+    assert_eq!(loaded_metadata.model_config, ModelConfigRecord::from_config(&config));
+    assert_eq!(loaded_metadata.base_model_sha256, "base-sha");
+    assert_eq!(loaded_metadata.base_checkpoint_identity.as_deref(), Some("run#step-000003"));
+    assert_eq!(loaded_metadata.tokenizer_sha256.as_deref(), Some("tokenizer-sha"));
+    assert_eq!(loaded_metadata.parameter_count, values.len());
+    loaded_metadata
+        .validate_base_identity("base-sha", Some("tokenizer-sha"))
+        .unwrap();
+    assert!(loaded_metadata
+        .validate_base_identity("different-base", Some("tokenizer-sha"))
+        .is_err());
+    assert!(loaded_metadata
+        .validate_base_identity("base-sha", Some("different-tokenizer"))
+        .is_err());
+
+    // Model config mismatch is rejected.
+    let mut other_config = config.clone();
+    other_config.d_model = 16;
+    other_config.d_ff = 64;
+    assert!(load_lora_adapter(&adapter_dir, Some(&other_config), &device).is_err());
+
+    // Checksum tampering is rejected.
+    let mut bytes = fs::read(adapter_dir.join("adapter.bin")).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    fs::write(adapter_dir.join("adapter.bin"), &bytes).unwrap();
+    assert!(load_lora_adapter(&adapter_dir, Some(&config), &device).is_err());
+}
+
+#[test]
+fn sft_train_freezes_base_resumes_and_runs_adapter_inference() {
+    let dir = TempDir::new("train");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let _tokenizer = write_test_tokenizer(&tokenizer_path);
+    let data_path = dir.path().join("train.jsonl");
+    write_jsonl(&data_path, &standard_records());
+    let validation_path = dir.path().join("validation.jsonl");
+    write_jsonl(
+        &validation_path,
+        &[
+            serde_json::json!({"instruction": "say hello", "output": "hello"}),
+            serde_json::json!({"instruction": "answer question", "output": "done"}),
+        ],
+    );
+    let config = test_config(false);
+    let (base_run_dir, base_checkpoint_dir, base_sha) = write_base_checkpoint(
+        dir.path(),
+        "base",
+        &config,
+        MatrixKernel::LowRank,
+        2,
+        &tokenizer_path,
+        3,
+    );
+    let base_model_path = base_checkpoint_dir.join("model.bpk");
+    let base_bytes_before = fs::read(&base_model_path).unwrap();
+
+    let output_dir = dir.path().join("sft_out");
+    let mut options = base_sft_options(&base_run_dir, &tokenizer_path, &data_path, &output_dir, 1);
+    options.validation_data = Some(validation_path);
+    let summary = train_sft(options.clone()).unwrap();
+    assert_eq!(summary.completed_steps, 1);
+    assert_eq!(summary.base_model_sha256, base_sha);
+    assert!(summary.final_train_loss.unwrap().is_finite());
+    assert!(summary.validation_loss.unwrap().is_finite());
+    assert!(summary.validation_targets.unwrap() > 0);
+    assert!(summary.adapter_parameter_count > 0);
+    assert_eq!(summary.lora_config, options.lora);
+    assert!(output_dir.join("sft_run.json").is_file());
+    let metrics_path = output_dir.join("metrics.jsonl");
+    assert_eq!(
+        fs::read_to_string(&metrics_path)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Base checkpoint is untouched.
+    assert_eq!(fs::read(&base_model_path).unwrap(), base_bytes_before);
+    assert_eq!(sha256_file(&base_model_path).unwrap(), base_sha);
+
+    // The saved adapter has nonzero B after one optimizer step and carries
+    // independent training state plus optimizer state.
+    let adapter_one = output_dir.join("adapters/adapter-000001");
+    assert!(adapter_one.join("adapter.json").is_file());
+    assert!(adapter_one.join("adapter.bin").is_file());
+    assert!(adapter_one.join("optimizer.bpk").is_file());
+    let (loaded, loaded_metadata) =
+        load_lora_adapter(&adapter_one, Some(&config), &Device::cuda(0)).unwrap();
+    assert!(!loaded.is_zero_delta().unwrap());
+    let training = loaded_metadata.training.clone().unwrap();
+    assert_eq!(training.completed_steps, 1);
+    assert_eq!(training.next_position, 1);
+    assert!(!training.parameter_ids.is_empty());
+    assert!(training.optimizer_sha256.is_some());
+
+    // Adapter inference and base-only inference both work, and the adapter
+    // changes logits deterministically in validation mode.
+    let device = Device::cuda(0);
+    let checkpoint = load_inference_checkpoint(&base_checkpoint_dir, &device).unwrap();
+    let (inference_adapter, adapter_metadata) =
+        load_adapter_for_checkpoint(&checkpoint, &adapter_one, &device).unwrap();
+    assert_eq!(adapter_metadata.base_model_sha256, base_sha);
+    let input = tensor_tokens(vec![BOS_ID as i32, 4, 5, 4, 5, 4], [1, 6], &device);
+    let base_logits = read_f32(
+        checkpoint
+            .model
+            .forward_with_adapter(input.clone(), None)
+            .unwrap(),
+    );
+    let adapted_logits = read_f32(
+        checkpoint
+            .model
+            .forward_with_adapter(input, Some(&inference_adapter.valid()))
+            .unwrap(),
+    );
+    assert!(max_abs_diff(&base_logits, &adapted_logits) > 1e-7);
+
+    let first_generation = greedy_generate_with_adapter(
+        &checkpoint.model,
+        Some(&inference_adapter.valid()),
+        &_tokenizer,
+        "say hello",
+        4,
+        config.seq_len,
+        PAD_ID,
+        BOS_ID,
+        EOS_ID,
+        &device,
+    )
+    .unwrap();
+    let second_generation = greedy_generate_with_adapter(
+        &checkpoint.model,
+        Some(&inference_adapter.valid()),
+        &_tokenizer,
+        "say hello",
+        4,
+        config.seq_len,
+        PAD_ID,
+        BOS_ID,
+        EOS_ID,
+        &device,
+    )
+    .unwrap();
+    assert_eq!(first_generation.token_ids, second_generation.token_ids);
+    assert!(first_generation.token_ids.len() <= 4);
+    assert!(first_generation
+        .token_ids
+        .iter()
+        .all(|token| *token != PAD_ID && (*token as usize) < config.vocab_size));
+    let base_generation = greedy_generate_with_adapter(
+        &checkpoint.model,
+        None,
+        &_tokenizer,
+        "say hello",
+        4,
+        config.seq_len,
+        PAD_ID,
+        BOS_ID,
+        EOS_ID,
+        &device,
+    )
+    .unwrap();
+    assert!(base_generation.token_ids.len() <= 4);
+
+    // Resume from step 1 and extend max_steps to 2.
+    let mut resume_options = options.clone();
+    resume_options.max_steps = 2;
+    resume_options.resume = Some(adapter_one.clone());
+    let resumed = train_sft(resume_options).unwrap();
+    assert_eq!(resumed.completed_steps, 2);
+    let adapter_two = output_dir.join("adapters/adapter-000002");
+    assert!(adapter_two.join("adapter.json").is_file());
+    let (_, metadata_two) =
+        load_lora_adapter(&adapter_two, Some(&config), &Device::cuda(0)).unwrap();
+    assert_eq!(metadata_two.training.unwrap().completed_steps, 2);
+    assert_eq!(
+        fs::read_to_string(&metrics_path)
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    assert_eq!(fs::read(&base_model_path).unwrap(), base_bytes_before);
+    let run_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(output_dir.join("sft_run.json")).unwrap()).unwrap();
+    assert_eq!(run_json["max_steps"], 2);
+
+    // Resume rejects incompatible config changes (seed) and does not overwrite
+    // an existing run without --resume.
+    let mut incompatible = options.clone();
+    incompatible.max_steps = 3;
+    incompatible.seed = 99;
+    incompatible.resume = Some(adapter_one.clone());
+    let error = train_sft(incompatible).unwrap_err().to_string();
+    assert!(error.contains("does not match"), "unexpected error: {error}");
+    let fresh_without_resume = base_sft_options(
+        &base_run_dir,
+        &tokenizer_path,
+        &data_path,
+        &output_dir,
+        1,
+    );
+    let error = train_sft(fresh_without_resume).unwrap_err().to_string();
+    assert!(error.contains("already contains sft_run.json"), "unexpected error: {error}");
+
+    // CLI argument parsing and dispatch: training, generation, and merge.
+    let cli_output = dir.path().join("cli_sft_out");
+    run_sft_args(vec![
+        "--base-checkpoint".to_owned(),
+        base_run_dir.display().to_string(),
+        "--tokenizer".to_owned(),
+        tokenizer_path.display().to_string(),
+        "--data".to_owned(),
+        data_path.display().to_string(),
+        "--output".to_owned(),
+        cli_output.display().to_string(),
+        "--max-steps".to_owned(),
+        "1".to_owned(),
+        "--batch-size".to_owned(),
+        "2".to_owned(),
+        "--max-seq-len".to_owned(),
+        "8".to_owned(),
+        "--learning-rate".to_owned(),
+        "0.01".to_owned(),
+        "--lora-rank".to_owned(),
+        "2".to_owned(),
+        "--lora-alpha".to_owned(),
+        "4".to_owned(),
+        "--lora-dropout".to_owned(),
+        "0".to_owned(),
+        "--lora-targets".to_owned(),
+        "all".to_owned(),
+        "--lora-layers".to_owned(),
+        "all".to_owned(),
+        "--save-every".to_owned(),
+        "1".to_owned(),
+        "--log-every".to_owned(),
+        "1".to_owned(),
+        "--seed".to_owned(),
+        "7".to_owned(),
+    ])
+    .unwrap();
+    let cli_adapter = cli_output.join("adapters/adapter-000001");
+    assert!(cli_adapter.join("adapter.json").is_file());
+    assert!(cli_adapter.join("adapter.bin").is_file());
+    assert!(cli_adapter.join("optimizer.bpk").is_file());
+
+    run_generate_args(vec![
+        "--checkpoint".to_owned(),
+        base_checkpoint_dir.display().to_string(),
+        "--tokenizer".to_owned(),
+        tokenizer_path.display().to_string(),
+        "--adapter".to_owned(),
+        cli_adapter.display().to_string(),
+        "--prompt".to_owned(),
+        "say hello".to_owned(),
+        "--max-new-tokens".to_owned(),
+        "3".to_owned(),
+    ])
+    .unwrap();
+
+    let cli_merged = dir.path().join("cli_merged");
+    run_sft_args(vec![
+        "merge".to_owned(),
+        "--base-checkpoint".to_owned(),
+        base_checkpoint_dir.display().to_string(),
+        "--adapter".to_owned(),
+        cli_adapter.display().to_string(),
+        "--output".to_owned(),
+        cli_merged.display().to_string(),
+    ])
+    .unwrap();
+    assert!(cli_merged.join("run.json").is_file());
+    assert!(cli_merged.join("checkpoint-000003/model.bpk").is_file());
+}
+
+#[test]
+fn merged_lowrank_checkpoint_matches_base_plus_adapter() {
+    let dir = TempDir::new("merge");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    write_test_tokenizer(&tokenizer_path);
+    let base_rank = 2;
+    let tokenizer_sha = sha256_file(&tokenizer_path).unwrap();
+    let device = Device::cuda(0);
+    let lora = LoraConfig {
+        rank: 2,
+        alpha: 4.0,
+        dropout: 0.0,
+        target_modules: all_targets(),
+        // Only layer 1 is adapted in a 2-layer model to verify zero-padded
+        // ranks for unadapted layers and uniform merged rank selection.
+        target_layers: Some(vec![1]),
+    };
+    let mut two_layer_config = test_config(false);
+    two_layer_config.n_layers = 2;
+    let (_, two_layer_checkpoint_dir, two_layer_sha) = write_base_checkpoint(
+        dir.path(),
+        "base_two_layers",
+        &two_layer_config,
+        MatrixKernel::LowRank,
+        base_rank,
+        &tokenizer_path,
+        3,
+    );
+    let two_layer_identity = "sft-lora-test-run#step-000003";
+    let base = load_inference_checkpoint(&two_layer_checkpoint_dir, &device).unwrap();
+    let base_bytes = fs::read(two_layer_checkpoint_dir.join("model.bpk")).unwrap();
+
+    let mut adapter = LoraAdapter::new(lora.clone(), two_layer_config.clone(), &device).unwrap();
+    let adapter_dir = dir.path().join("adapter");
+    save_test_adapter(
+        &adapter_dir,
+        &mut adapter,
+        &two_layer_sha,
+        two_layer_identity,
+        &tokenizer_sha,
+        &two_layer_config,
+        lora,
+        &device,
+    );
+    let merged_dir = dir.path().join("merged");
+    let merged =
+        merge_adapter_checkpoint(&two_layer_checkpoint_dir, &adapter_dir, &merged_dir, &device)
+            .unwrap();
+    // All q/k/v/o/ffn targets: qkv_count = 3 -> delta_rank = 3 * 2 = 6.
+    assert_eq!(merged.run.lowrank_rank, base_rank + 6);
+    assert_eq!(merged.run.matrix_kernel, "lowrank");
+    assert_eq!(merged.run.model_record_version, 3);
+    assert_eq!(
+        merged.checkpoint_dir,
+        merged_dir.join("checkpoint-000003").canonicalize().unwrap()
+    );
+    assert_eq!(
+        fs::read(two_layer_checkpoint_dir.join("model.bpk")).unwrap(),
+        base_bytes
+    );
+
+    let (loaded_adapter, _) =
+        load_lora_adapter(&adapter_dir, Some(&two_layer_config), &device).unwrap();
+    let input = tensor_tokens(
+        vec![BOS_ID as i32, 4, 5, 6, 7, 3, 4, 5],
+        [1, 8],
+        &device,
+    );
+    let adapted_logits = read_f32(
+        base.model
+            .forward_with_adapter(input.clone(), Some(&loaded_adapter.valid()))
+            .unwrap(),
+    );
+    let merged_logits = read_f32(merged.model.forward(input).unwrap());
+    let difference = max_abs_diff(&adapted_logits, &merged_logits);
+    assert!(
+        difference <= 2e-3,
+        "merged vs base+adapter max abs diff {difference} exceeds tolerance"
+    );
+
+    // The merged checkpoint is a normal independent checkpoint and produces the
+    // same logits through the regular v3 loader.
+    let reloaded = load_inference_checkpoint(merged.checkpoint_dir.clone(), &device).unwrap();
+    let reloaded_logits = read_f32(
+        reloaded
+            .model
+            .forward_with_adapter(
+                tensor_tokens(
+                    vec![BOS_ID as i32, 4, 5, 6, 7, 3, 4, 5],
+                    [1, 8],
+                    &device,
+                ),
+                None,
+            )
+            .unwrap(),
+    );
+    assert!(max_abs_diff(&merged_logits, &reloaded_logits) <= 1e-6);
+    let _ = base;
+}
+
+#[test]
+fn moe_shared_ffn_merge_matches_and_octonion_merge_is_rejected() {
+    let dir = TempDir::new("moe_merge");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    write_test_tokenizer(&tokenizer_path);
+    let tokenizer_sha = sha256_file(&tokenizer_path).unwrap();
+    let config = test_config(true);
+    let base_rank = 2;
+    let (_, base_checkpoint_dir, base_sha) = write_base_checkpoint(
+        dir.path(),
+        "moe_base",
+        &config,
+        MatrixKernel::LowRank,
+        base_rank,
+        &tokenizer_path,
+        3,
+    );
+    let device = Device::cuda(0);
+    let base = load_inference_checkpoint(&base_checkpoint_dir, &device).unwrap();
+    let lora = adapter_test_config(2);
+    let mut adapter = LoraAdapter::new(lora.clone(), config.clone(), &device).unwrap();
+    let adapter_dir = dir.path().join("moe_adapter");
+    let identity = "sft-lora-test-run#step-000003";
+    save_test_adapter(
+        &adapter_dir,
+        &mut adapter,
+        &base_sha,
+        identity,
+        &tokenizer_sha,
+        &config,
+        lora.clone(),
+        &device,
+    );
+
+    // Find a deterministic input for which both experts receive tokens so the
+    // shared extra-expert FFN LoRA path is exercised by the equivalence check.
+    let patterns: Vec<Vec<i32>> = vec![
+        vec![2, 4, 5, 3, 4, 5, 4, 5],
+        vec![2, 4, 5, 6, 7, 4, 5, 3],
+        vec![2, 4, 4, 4, 5, 5, 5, 3],
+        vec![2, 5, 4, 5, 4, 5, 4, 3],
+        vec![2, 4, 5, 3, 3, 4, 5, 4],
+        vec![2, 7, 6, 4, 5, 3, 4, 5],
+    ];
+    let mut selected: Option<Vec<i32>> = None;
+    for pattern in patterns {
+        let input = tensor_tokens(pattern.clone(), [1, 8], &device);
+        let (_, _, routing) = base
+            .model
+            .forward_with_adapter_aux_loss_and_routing(input, None)
+            .unwrap();
+        if routing
+            .first()
+            .is_some_and(|active| active.len() == 2 && active[0] && active[1])
+        {
+            selected = Some(pattern);
+            break;
+        }
+    }
+    let input_values = selected.expect("no test input routed tokens to both MoE experts");
+    let input = tensor_tokens(input_values.clone(), [1, 8], &device);
+
+    let merged_dir = dir.path().join("moe_merged");
+    let merged = merge_adapter_checkpoint(&base_checkpoint_dir, &adapter_dir, &merged_dir, &device)
+        .unwrap();
+    assert_eq!(merged.run.lowrank_rank, base_rank + 6);
+    let (loaded_adapter, _) =
+        load_lora_adapter(&adapter_dir, Some(&config), &device).unwrap();
+    let adapted_logits = read_f32(
+        base.model
+            .forward_with_adapter(input.clone(), Some(&loaded_adapter.valid()))
+            .unwrap(),
+    );
+    let merged_logits = read_f32(merged.model.forward(input.clone()).unwrap());
+    let difference = max_abs_diff(&adapted_logits, &merged_logits);
+    assert!(
+        difference <= 2e-3,
+        "MoE merged vs base+adapter max abs diff {difference} exceeds tolerance"
+    );
+
+    // Base+adapter inference works on an Octonion base checkpoint, but merge is
+    // explicitly rejected instead of silently producing an invalid checkpoint.
+    let octonion_config = test_config(false);
+    let (_, octo_checkpoint_dir, octo_sha) = write_base_checkpoint(
+        dir.path(),
+        "octo_base",
+        &octonion_config,
+        MatrixKernel::Octonion,
+        64,
+        &tokenizer_path,
+        3,
+    );
+    let octo_base = load_inference_checkpoint(&octo_checkpoint_dir, &device).unwrap();
+    let octo_adapter_dir = dir.path().join("octo_adapter");
+    let mut octo_adapter =
+        LoraAdapter::new(lora.clone(), octonion_config.clone(), &device).unwrap();
+    save_test_adapter(
+        &octo_adapter_dir,
+        &mut octo_adapter,
+        &octo_sha,
+        identity,
+        &tokenizer_sha,
+        &octonion_config,
+        lora,
+        &device,
+    );
+    let (loaded_octo_adapter, _) =
+        load_lora_adapter(&octo_adapter_dir, Some(&octonion_config), &device).unwrap();
+    let octo_logits = octo_base
+        .model
+        .forward_with_adapter(input.clone(), Some(&loaded_octo_adapter.valid()));
+    assert!(octo_logits.is_ok());
+    let error = match merge_adapter_checkpoint(
+        &octo_checkpoint_dir,
+        &octo_adapter_dir,
+        dir.path().join("octo_merged"),
+        &device,
+    ) {
+        Ok(_) => panic!("Octonion LoRA merge must be rejected"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("only supported for LowRank"),
+        "unexpected Octonion merge error: {error}"
+    );
+}

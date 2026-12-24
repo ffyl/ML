@@ -3423,8 +3423,26 @@ fn main() {
     }
     if first.as_deref() == Some("--help") || first.as_deref() == Some("-h") {
         println!(
-            "OctoX Model Studio\nRun octox for the Ratatui interface, or pass trainer flags directly."
+            "OctoX Model Studio
+Run octox for the Ratatui interface, or pass trainer flags directly.
+Commands:
+  octox sft ...        LoRA supervised fine-tuning / `octox sft merge ...`
+  octox generate ...   Greedy generation from --package or --checkpoint [--adapter]"
         );
+        return;
+    }
+    if first.as_deref() == Some("sft") {
+        if let Err(error) = octox::sft::cli::run_sft_args(args.collect()) {
+            eprintln!("octox sft: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if first.as_deref() == Some("generate") {
+        if let Err(error) = octox::sft::cli::run_generate_args(args.collect()) {
+            eprintln!("octox generate: {error}");
+            std::process::exit(1);
+        }
         return;
     }
     let mut forwarded = vec![first.unwrap()];
