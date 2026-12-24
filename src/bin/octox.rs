@@ -38,6 +38,41 @@ use ratatui::{
 };
 use tokenizers::Tokenizer;
 
+const BG_DARK: Color = Color::Rgb(22, 22, 26);
+const BG_PANEL: Color = Color::Rgb(30, 30, 36);
+const BG_SELECTED: Color = Color::Rgb(168, 28, 36);
+const FG_WHITE: Color = Color::Rgb(242, 242, 245);
+const FG_GRAY: Color = Color::Rgb(168, 168, 178);
+const FG_MUTED: Color = Color::Rgb(110, 110, 122);
+const ACCENT_RED: Color = Color::Rgb(224, 52, 60);
+const ACCENT_RED_BRIGHT: Color = Color::Rgb(255, 92, 100);
+const BORDER_GRAY: Color = Color::Rgb(78, 78, 90);
+
+fn themed_block<'a>(title: impl Into<ratatui::text::Line<'a>>) -> Block<'a> {
+    Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER_GRAY))
+        .style(Style::default().bg(BG_PANEL).fg(FG_WHITE))
+}
+
+fn brand_header(subtitle: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            " OCTOX ",
+            Style::default()
+                .bg(ACCENT_RED)
+                .fg(FG_WHITE)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            subtitle.to_owned(),
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Settings {
@@ -63,12 +98,37 @@ struct Settings {
     moe: bool,
     moe_experts: usize,
     moe_start_layer: usize,
+    #[serde(default = "default_d_model")]
+    d_model: usize,
+    #[serde(default = "default_n_heads")]
+    n_heads: usize,
+    #[serde(default = "default_d_ff")]
+    d_ff: usize,
+    #[serde(default = "default_n_layers")]
+    n_layers: usize,
+    #[serde(default = "default_lowrank_rank")]
+    lowrank_rank: usize,
 }
 fn default_offload_vram_budget_mib() -> usize {
     64
 }
 fn default_true() -> bool {
     true
+}
+fn default_d_model() -> usize {
+    trainer::D_MODEL
+}
+fn default_n_heads() -> usize {
+    trainer::HEADS
+}
+fn default_d_ff() -> usize {
+    trainer::D_FF
+}
+fn default_n_layers() -> usize {
+    trainer::LAYERS
+}
+fn default_lowrank_rank() -> usize {
+    64
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -92,6 +152,11 @@ impl Default for Settings {
             moe: false,
             moe_experts: 4,
             moe_start_layer: 2,
+            d_model: default_d_model(),
+            n_heads: default_n_heads(),
+            d_ff: default_d_ff(),
+            n_layers: default_n_layers(),
+            lowrank_rank: default_lowrank_rank(),
         }
     }
 }
@@ -134,21 +199,22 @@ fn data_info(path: &str) -> Result<DataInfo, String> {
     }
     Ok(d)
 }
-fn settings_lowrank_parameter_count(input: u64, output: u64) -> u64 {
-    64 * (input + output)
+fn settings_lowrank_parameter_count(input: u64, output: u64, rank: u64) -> u64 {
+    rank * (input + output)
 }
 
 fn model_parameter_count(data: &DataInfo, tied_embeddings: bool, settings: &Settings) -> u64 {
-    let d_model = trainer::D_MODEL as u64;
-    let d_ff = trainer::D_FF as u64;
-    let layers = trainer::LAYERS as u64;
+    let d_model = settings.d_model as u64;
+    let d_ff = settings.d_ff as u64;
+    let layers = settings.n_layers as u64;
+    let rank = settings.lowrank_rank as u64;
     let vocab = data.vocab;
     let sequence = data.seq;
 
     // Matrix-kernel parameter counts reflect the implementation selected for every projection.
     let matrix_linear = |input: u64, output: u64| {
         if settings.matrix_kernel == "lowrank" {
-            settings_lowrank_parameter_count(input, output)
+            settings_lowrank_parameter_count(input, output, rank)
         } else {
             8 * (output / 8) * (input / 8)
         }
@@ -168,7 +234,7 @@ fn model_parameter_count(data: &DataInfo, tied_embeddings: bool, settings: &Sett
     let dense_total =
         token_embeddings + position_embeddings + lm_head + layers * block_parameters + final_norm;
     if settings.moe {
-        let moe_layers = trainer::LAYERS.saturating_sub(settings.moe_start_layer) as u64;
+        let moe_layers = settings.n_layers.saturating_sub(settings.moe_start_layer) as u64;
         let extra_experts = settings.moe_experts.saturating_sub(1) as u64;
         let router = d_model * settings.moe_experts as u64 + settings.moe_experts as u64;
         dense_total + moe_layers * (extra_experts * (ffn_expand + ffn_contract) + router)
@@ -191,8 +257,8 @@ fn model_active_parameter_count(
         return base;
     }
     let router_per_layer =
-        trainer::D_MODEL as u64 * settings.moe_experts as u64 + settings.moe_experts as u64;
-    base + trainer::LAYERS.saturating_sub(settings.moe_start_layer) as u64 * router_per_layer
+        settings.d_model as u64 * settings.moe_experts as u64 + settings.moe_experts as u64;
+    base + settings.n_layers.saturating_sub(settings.moe_start_layer) as u64 * router_per_layer
 }
 
 fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> {
@@ -229,10 +295,16 @@ fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> 
                 == Some(data.train_sha256.as_str())
                 && config.get("batch_size").and_then(|v| v.as_u64()) == Some(settings.batch as u64)
                 && config.get("sequence_length").and_then(|v| v.as_u64()) == Some(data.seq)
-                && config.get("d_model").and_then(|v| v.as_u64()) == Some(trainer::D_MODEL as u64)
-                && config.get("d_ff").and_then(|v| v.as_u64()) == Some(trainer::D_FF as u64)
-                && config.get("layers").and_then(|v| v.as_u64()) == Some(trainer::LAYERS as u64)
-                && config.get("heads").and_then(|v| v.as_u64()) == Some(trainer::HEADS as u64)
+                && config.get("d_model").and_then(|v| v.as_u64()) == Some(settings.d_model as u64)
+                && config.get("d_ff").and_then(|v| v.as_u64()) == Some(settings.d_ff as u64)
+                && config.get("layers").and_then(|v| v.as_u64()) == Some(settings.n_layers as u64)
+                && config.get("heads").and_then(|v| v.as_u64()) == Some(settings.n_heads as u64)
+                && (settings.matrix_kernel != "lowrank"
+                    || config
+                        .get("lowrank_rank")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(64)
+                        == settings.lowrank_rank as u64)
                 && config.get("tie_weights").and_then(|v| v.as_bool()) == Some(settings.tied)
                 && config
                     .get("gradient_checkpointing")
@@ -430,6 +502,11 @@ fn setting_rows(s: &Settings) -> Vec<(&'static str, String)> {
             "Offload GPU ckpt",
             if s.offload_gpu_ckpt { "ON" } else { "OFF" }.into(),
         ),
+        ("Model d_model", s.d_model.to_string()),
+        ("Attention heads", s.n_heads.to_string()),
+        ("FFN d_ff", s.d_ff.to_string()),
+        ("Transformer layers", s.n_layers.to_string()),
+        ("LowRank rank", s.lowrank_rank.to_string()),
     ]
 }
 fn edit_setting(
@@ -441,7 +518,7 @@ fn edit_setting(
     let Some((label, current)) = rows.get(index) else {
         return Ok(());
     };
-    if index >= 9 && index != 15 && index != 16 && index != 17 {
+    if (9..19).contains(&index) && index != 15 && index != 16 && index != 17 {
         toggle(settings, index);
         return Ok(());
     }
@@ -451,14 +528,20 @@ fn edit_setting(
             let area = centered_rect(70, 7, frame.area());
             frame.render_widget(Clear, area);
             let block = Block::default()
-                .title(format!(" Edit {label} "))
+                .title(Span::styled(
+                    format!(" Edit {label} "),
+                    Style::default()
+                        .fg(ACCENT_RED_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
+                ))
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan));
+                .border_style(Style::default().fg(ACCENT_RED))
+                .style(Style::default().bg(BG_PANEL).fg(FG_WHITE));
             let paragraph = Paragraph::new(vec![
-                Line::from(value.as_str()),
+                Line::from(Span::styled(value.as_str(), Style::default().fg(FG_WHITE))),
                 Line::from(Span::styled(
                     "Enter: apply   Esc: cancel",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(FG_MUTED),
                 )),
             ])
             .block(block);
@@ -528,6 +611,41 @@ fn edit_setting(
                                 settings.offload_vram_budget_mib = 0;
                             } else if let Ok(v) = trimmed.parse::<usize>() {
                                 settings.offload_vram_budget_mib = v;
+                            }
+                        }
+                        19 => {
+                            if let Ok(v) = value.trim().parse::<usize>() {
+                                if v > 0 {
+                                    settings.d_model = v;
+                                }
+                            }
+                        }
+                        20 => {
+                            if let Ok(v) = value.trim().parse::<usize>() {
+                                if v > 0 {
+                                    settings.n_heads = v;
+                                }
+                            }
+                        }
+                        21 => {
+                            if let Ok(v) = value.trim().parse::<usize>() {
+                                if v > 0 {
+                                    settings.d_ff = v;
+                                }
+                            }
+                        }
+                        22 => {
+                            if let Ok(v) = value.trim().parse::<usize>() {
+                                if v > 0 {
+                                    settings.n_layers = v;
+                                }
+                            }
+                        }
+                        23 => {
+                            if let Ok(v) = value.trim().parse::<usize>() {
+                                if v > 0 {
+                                    settings.lowrank_rank = v;
+                                }
                             }
                         }
                         _ => {}
@@ -708,17 +826,14 @@ fn render_checkpoint_manager(
             Constraint::Length(3),
         ])
         .split(area);
+    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                " OCTOX ",
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("CHECKPOINT MANAGER"),
-        ]))
-        .block(Block::default().borders(Borders::BOTTOM)),
+        Paragraph::new(brand_header("CHECKPOINT MANAGER")).block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(ACCENT_RED))
+                .style(Style::default().bg(BG_DARK)),
+        ),
         outer[0],
     );
 
@@ -731,24 +846,39 @@ fn render_checkpoint_manager(
         .split(outer[1]);
     let info = vec![
         Line::from(vec![
-            Span::styled("Output: ", Style::default().fg(Color::Cyan)),
-            Span::raw(output_dir.display().to_string()),
+            Span::styled(
+                "Output: ",
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                output_dir.display().to_string(),
+                Style::default().fg(FG_WHITE),
+            ),
         ]),
-        Line::from(format!(
-            "Checkpoints: {}    Total size: {}",
-            entries.len(),
-            human_bytes(total)
+        Line::from(Span::styled(
+            format!(
+                "Checkpoints: {}    Total size: {}",
+                entries.len(),
+                human_bytes(total)
+            ),
+            Style::default().fg(FG_GRAY),
         )),
     ];
     frame.render_widget(
-        Paragraph::new(info).block(Block::default().title(" STORAGE ").borders(Borders::ALL)),
+        Paragraph::new(info).block(themed_block(Span::styled(
+            " STORAGE ",
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ))),
         content[0],
     );
     let list_area = content[1];
     let items = if entries.is_empty() {
-        vec![ListItem::new(
+        vec![ListItem::new(Span::styled(
             "No checkpoints found in this output directory.",
-        )]
+            Style::default().fg(FG_GRAY),
+        ))]
     } else {
         entries
             .iter()
@@ -762,17 +892,21 @@ fn render_checkpoint_manager(
                     spans.push(Span::styled(
                         "    BEST",
                         Style::default()
-                            .fg(Color::Green)
+                            .fg(if index == selected {
+                                FG_WHITE
+                            } else {
+                                ACCENT_RED_BRIGHT
+                            })
                             .add_modifier(Modifier::BOLD),
                     ));
                 }
                 let style = if index == selected {
                     Style::default()
-                        .bg(Color::Cyan)
-                        .fg(Color::Black)
+                        .bg(BG_SELECTED)
+                        .fg(FG_WHITE)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default()
+                    Style::default().fg(FG_WHITE)
                 };
                 ListItem::new(Line::from(spans)).style(style)
             })
@@ -784,24 +918,31 @@ fn render_checkpoint_manager(
     }
     frame.render_stateful_widget(
         List::new(items)
-            .block(
-                Block::default()
-                    .title(" CHECKPOINTS ")
-                    .borders(Borders::ALL),
-            )
+            .block(themed_block(Span::styled(
+                " CHECKPOINTS ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            )))
             .highlight_symbol("› "),
         list_area,
         &mut state,
     );
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(Span::styled(message, Style::default().fg(Color::Yellow))),
+            Line::from(Span::styled(
+                message,
+                Style::default().fg(ACCENT_RED_BRIGHT),
+            )),
             Line::from(Span::styled(
                 "↑/↓ Select  Enter/R Resume  D Delete  F Refresh  Esc Back",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(FG_MUTED),
             )),
         ])
-        .block(Block::default().borders(Borders::TOP)),
+        .block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(BORDER_GRAY))
+                .style(Style::default().bg(BG_DARK)),
+        ),
         outer[2],
     );
 }
@@ -905,9 +1046,15 @@ fn checkpoint_manager(
                             let area = centered_rect(76, 8, frame.area());
                             frame.render_widget(Clear, area);
                             let block = Block::default()
-                                .title(" Confirm checkpoint deletion ")
+                                .title(Span::styled(
+                                    " Confirm checkpoint deletion ",
+                                    Style::default()
+                                        .fg(ACCENT_RED_BRIGHT)
+                                        .add_modifier(Modifier::BOLD),
+                                ))
                                 .borders(Borders::ALL)
-                                .border_style(Style::default().fg(Color::Red));
+                                .border_style(Style::default().fg(ACCENT_RED))
+                                .style(Style::default().bg(BG_PANEL).fg(FG_WHITE));
                             frame.render_widget(
                                 Paragraph::new(vec![
                                     Line::from(format!("Delete {} ({})?", checkpoint_name, size)),
@@ -966,14 +1113,21 @@ fn checkpoint_manager(
     }
 }
 
-fn render_inference_playground(
-    frame: &mut Frame,
-    checkpoint: &str,
-    transcript: &str,
-    input: &str,
-    status: &str,
-) {
-    let area = frame.area();
+fn wrapped_line_count(text: &str, width: usize) -> usize {
+    let w = width.max(1);
+    let mut total = 0usize;
+    for line in text.split('\n') {
+        let len = line.chars().count();
+        if len == 0 {
+            total += 1;
+        } else {
+            total += len.div_ceil(w);
+        }
+    }
+    total.max(1)
+}
+
+fn transcript_scroll_bounds(area: Rect, transcript: &str) -> (usize, usize) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -983,44 +1137,124 @@ fn render_inference_playground(
             Constraint::Length(3),
         ])
         .split(area);
+    let inner_width = chunks[1].width.saturating_sub(2) as usize;
+    let inner_height = chunks[1].height.saturating_sub(2) as usize;
+    let total_lines = wrapped_line_count(transcript, inner_width);
+    let max_scroll = total_lines.saturating_sub(inner_height);
+    (max_scroll, inner_height.max(1))
+}
+
+fn styled_transcript<'a>(transcript: &'a str) -> Vec<Line<'a>> {
+    transcript
+        .split('\n')
+        .map(|line| {
+            if line == "PROMPT" {
+                Line::from(Span::styled(
+                    line,
+                    Style::default()
+                        .fg(ACCENT_RED_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else if line == "GENERATION" {
+                Line::from(Span::styled(
+                    line,
+                    Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+                ))
+            } else if line == "[EOS]" {
+                Line::from(Span::styled(line, Style::default().fg(FG_MUTED)))
+            } else {
+                Line::from(Span::styled(line, Style::default().fg(FG_GRAY)))
+            }
+        })
+        .collect()
+}
+
+fn render_inference_playground(
+    frame: &mut Frame,
+    checkpoint: &str,
+    transcript: &str,
+    input: &str,
+    status: &str,
+    scroll_offset: u16,
+    auto_scroll: bool,
+) {
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(5),
+            Constraint::Length(3),
+        ])
+        .split(area);
+    let (max_scroll, _) = transcript_scroll_bounds(area, transcript);
+    let effective_scroll = if auto_scroll {
+        max_scroll
+    } else {
+        (scroll_offset as usize).min(max_scroll)
+    } as u16;
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                " OCTOX ",
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("INFERENCE PLAYGROUND"),
-        ]))
-        .block(Block::default().borders(Borders::BOTTOM)),
+        Paragraph::new(brand_header("INFERENCE PLAYGROUND")).block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(ACCENT_RED))
+                .style(Style::default().bg(BG_DARK)),
+        ),
         chunks[0],
     );
+    let title_text = if max_scroll == 0 {
+        format!(" MODEL: {checkpoint} ")
+    } else if auto_scroll {
+        format!(" MODEL: {checkpoint} · LIVE [{effective_scroll}/{max_scroll}] ")
+    } else {
+        format!(" MODEL: {checkpoint} · SCROLL [{effective_scroll}/{max_scroll}] ")
+    };
     frame.render_widget(
-        Paragraph::new(transcript).wrap(Wrap { trim: false }).block(
-            Block::default()
-                .title(format!(" MODEL: {checkpoint} "))
-                .borders(Borders::ALL),
-        ),
+        Paragraph::new(styled_transcript(transcript))
+            .wrap(Wrap { trim: false })
+            .scroll((effective_scroll, 0))
+            .block(themed_block(Span::styled(
+                title_text,
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            ))),
         chunks[1],
     );
     frame.render_widget(
-        Paragraph::new(input).wrap(Wrap { trim: false }).block(
-            Block::default()
-                .title(" PROMPT (Enter to generate) ")
-                .borders(Borders::ALL),
-        ),
+        Paragraph::new(Span::styled(input, Style::default().fg(FG_WHITE)))
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .title(Span::styled(
+                        " PROMPT (Enter to generate) ",
+                        Style::default()
+                            .fg(ACCENT_RED_BRIGHT)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(ACCENT_RED))
+                    .style(Style::default().bg(BG_PANEL).fg(FG_WHITE)),
+            ),
         chunks[2],
     );
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(Span::styled(status, Style::default().fg(Color::Yellow))),
             Line::from(Span::styled(
-                "Type prompt  Enter Generate  Esc Back",
-                Style::default().fg(Color::DarkGray),
+                status,
+                Style::default().fg(ACCENT_RED_BRIGHT),
+            )),
+            Line::from(Span::styled(
+                "↑/↓ PgUp/PgDn Home/End Scroll  Enter Generate  Esc Back",
+                Style::default().fg(FG_MUTED),
             )),
         ])
-        .block(Block::default().borders(Borders::TOP)),
+        .block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(BORDER_GRAY))
+                .style(Style::default().bg(BG_DARK)),
+        ),
         chunks[3],
     );
 }
@@ -1118,16 +1352,16 @@ fn choose_inference_item(
                     ])
                     .split(frame.area());
                 frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(
-                            " OCTOX ",
-                            Style::default()
-                                .fg(Color::Magenta)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(title),
-                    ]))
-                    .block(Block::default().borders(Borders::BOTTOM)),
+                    Block::default().style(Style::default().bg(BG_DARK)),
+                    frame.area(),
+                );
+                frame.render_widget(
+                    Paragraph::new(brand_header(title)).block(
+                        Block::default()
+                            .borders(Borders::BOTTOM)
+                            .border_style(Style::default().fg(ACCENT_RED))
+                            .style(Style::default().bg(BG_DARK)),
+                    ),
                     chunks[0],
                 );
                 let items = rows
@@ -1136,11 +1370,11 @@ fn choose_inference_item(
                     .map(|(i, row)| {
                         let style = if i == selected {
                             Style::default()
-                                .fg(Color::Black)
-                                .bg(Color::Cyan)
+                                .fg(FG_WHITE)
+                                .bg(BG_SELECTED)
                                 .add_modifier(Modifier::BOLD)
                         } else {
-                            Style::default()
+                            Style::default().fg(FG_WHITE)
                         };
                         ListItem::new(row.as_str()).style(style)
                     })
@@ -1149,14 +1383,25 @@ fn choose_inference_item(
                 state.select(Some(selected));
                 frame.render_stateful_widget(
                     List::new(items)
-                        .block(Block::default().borders(Borders::ALL).title(" SELECT "))
+                        .block(themed_block(Span::styled(
+                            " SELECT ",
+                            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+                        )))
                         .highlight_symbol("› "),
                     chunks[1],
                     &mut state,
                 );
                 frame.render_widget(
-                    Paragraph::new("↑/↓ Select   Enter Confirm   Esc Back")
-                        .block(Block::default().borders(Borders::TOP)),
+                    Paragraph::new(Span::styled(
+                        "↑/↓ Select   Enter Confirm   Esc Back",
+                        Style::default().fg(FG_MUTED),
+                    ))
+                    .block(
+                        Block::default()
+                            .borders(Borders::TOP)
+                            .border_style(Style::default().fg(BORDER_GRAY))
+                            .style(Style::default().bg(BG_DARK)),
+                    ),
                     chunks[2],
                 );
             })
@@ -1289,12 +1534,32 @@ fn inference_playground(
         checkpoint.run.sequence_length
     );
     let mut input = String::new();
+    let mut scroll_offset: u16 = 0;
+    let mut auto_scroll = true;
+    let mut last_max_scroll: usize = 0;
+    let mut last_page_size: usize = 10;
     let mut status =
         "Inference ready. This is raw causal generation, not instruction-tuned chat.".to_string();
     loop {
         terminal
             .draw(|frame| {
-                render_inference_playground(frame, &checkpoint_label, &transcript, &input, &status)
+                let (max_scroll, page_size) = transcript_scroll_bounds(frame.area(), &transcript);
+                last_max_scroll = max_scroll;
+                last_page_size = page_size;
+                if auto_scroll {
+                    scroll_offset = max_scroll.min(u16::MAX as usize) as u16;
+                } else {
+                    scroll_offset = (scroll_offset as usize).min(max_scroll).min(u16::MAX as usize) as u16;
+                }
+                render_inference_playground(
+                    frame,
+                    &checkpoint_label,
+                    &transcript,
+                    &input,
+                    &status,
+                    scroll_offset,
+                    auto_scroll,
+                )
             })
             .map_err(|e| e.to_string())?;
         if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
@@ -1308,6 +1573,38 @@ fn inference_playground(
         }
         match key.code {
             KeyCode::Esc => break,
+            KeyCode::Up => {
+                auto_scroll = false;
+                scroll_offset = scroll_offset.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let next = (scroll_offset as usize)
+                    .saturating_add(1)
+                    .min(last_max_scroll);
+                scroll_offset = next.min(u16::MAX as usize) as u16;
+                auto_scroll = next >= last_max_scroll;
+            }
+            KeyCode::PageUp => {
+                auto_scroll = false;
+                scroll_offset = (scroll_offset as usize)
+                    .saturating_sub(last_page_size.max(1))
+                    .min(u16::MAX as usize) as u16;
+            }
+            KeyCode::PageDown => {
+                let next = (scroll_offset as usize)
+                    .saturating_add(last_page_size.max(1))
+                    .min(last_max_scroll);
+                scroll_offset = next.min(u16::MAX as usize) as u16;
+                auto_scroll = next >= last_max_scroll;
+            }
+            KeyCode::Home => {
+                auto_scroll = false;
+                scroll_offset = 0;
+            }
+            KeyCode::End => {
+                auto_scroll = true;
+                scroll_offset = last_max_scroll.min(u16::MAX as usize) as u16;
+            }
             KeyCode::Backspace => {
                 input.pop();
             }
@@ -1333,14 +1630,22 @@ fn inference_playground(
                 }
                 let max_new_tokens = available.min(48);
                 status = format!("Generating up to {max_new_tokens} tokens...");
+                auto_scroll = true;
                 terminal
                     .draw(|frame| {
+                        let (max_scroll, page_size) =
+                            transcript_scroll_bounds(frame.area(), &transcript);
+                        last_max_scroll = max_scroll;
+                        last_page_size = page_size;
+                        scroll_offset = max_scroll.min(u16::MAX as usize) as u16;
                         render_inference_playground(
                             frame,
                             &checkpoint_label,
                             &transcript,
                             &input,
                             &status,
+                            scroll_offset,
+                            auto_scroll,
                         )
                     })
                     .map_err(|e| e.to_string())?;
@@ -1365,6 +1670,7 @@ fn inference_playground(
                         } else {
                             "\n\n"
                         });
+                        auto_scroll = true;
                         status = format!("Generated {} tokens.", generation.token_ids.len());
                     }
                     Err(error) => status = format!("Generation failed: {error}"),
@@ -1379,6 +1685,7 @@ fn inference_playground(
 
 fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str) {
     let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1393,32 +1700,55 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
         Span::styled(
             " OCTOX ",
             Style::default()
-                .fg(Color::Magenta)
+                .bg(ACCENT_RED)
+                .fg(FG_WHITE)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("MODEL STUDIO", Style::default().fg(Color::Gray)),
+        Span::raw(" "),
+        Span::styled(
+            "MODEL STUDIO",
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ),
         Span::raw("                                      "),
-        Span::styled("v0.3  RATATUI", Style::default().fg(Color::DarkGray)),
+        Span::styled("v0.4  RED·CARBON", Style::default().fg(FG_MUTED)),
     ]))
-    .block(Block::default().borders(Borders::BOTTOM));
+    .block(
+        Block::default()
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(ACCENT_RED))
+            .style(Style::default().bg(BG_DARK)),
+    );
     frame.render_widget(header, outer[0]);
 
     let project = Paragraph::new(vec![
         Line::from(vec![
-            Span::styled("Dataset  ", Style::default().fg(Color::Cyan)),
-            Span::raw(settings.data.as_str()),
+            Span::styled(
+                "Dataset  ",
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(settings.data.as_str(), Style::default().fg(FG_WHITE)),
         ]),
         Line::from(vec![
-            Span::styled("Output   ", Style::default().fg(Color::Cyan)),
-            Span::raw(settings.output.as_str()),
+            Span::styled(
+                "Output   ",
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(settings.output.as_str(), Style::default().fg(FG_WHITE)),
         ]),
     ])
-    .block(Block::default().title(" PROJECT ").borders(Borders::ALL));
+    .block(themed_block(Span::styled(
+        " PROJECT ",
+        Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+    )));
     frame.render_widget(project, outer[1]);
 
     let body = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
         .split(outer[2]);
     let columns = Layout::default()
         .direction(Direction::Horizontal)
@@ -1431,26 +1761,51 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
 
     let dataset = match data_info(&settings.data) {
         Ok(d) => vec![
-            Line::from(format!("Train tokens       {}", fmt(d.tokens))),
-            Line::from(format!("Validation tokens  {}", fmt(d.validation))),
-            Line::from(format!("Documents          {}", fmt(d.docs))),
-            Line::from(format!("Vocabulary         {}", fmt(d.vocab))),
-            Line::from(format!("Windows            {}", fmt(d.windows))),
-            Line::from(format!("Sequence length    {}", fmt(d.seq))),
+            Line::from(Span::styled(
+                format!("Train tokens       {}", fmt(d.tokens)),
+                Style::default().fg(FG_WHITE),
+            )),
+            Line::from(Span::styled(
+                format!("Validation tokens  {}", fmt(d.validation)),
+                Style::default().fg(FG_GRAY),
+            )),
+            Line::from(Span::styled(
+                format!("Documents          {}", fmt(d.docs)),
+                Style::default().fg(FG_GRAY),
+            )),
+            Line::from(Span::styled(
+                format!("Vocabulary         {}", fmt(d.vocab)),
+                Style::default().fg(FG_GRAY),
+            )),
+            Line::from(Span::styled(
+                format!("Windows            {}", fmt(d.windows)),
+                Style::default().fg(FG_GRAY),
+            )),
+            Line::from(Span::styled(
+                format!("Sequence length    {}", fmt(d.seq)),
+                Style::default().fg(FG_GRAY),
+            )),
         ],
         Err(e) => vec![
-            Line::styled("Dataset not ready", Style::default().fg(Color::Red)),
-            Line::from(e),
-            Line::from("Expected manifest.json in dataset directory"),
+            Line::styled(
+                "Dataset not ready",
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::from(Span::styled(e, Style::default().fg(FG_GRAY))),
+            Line::from(Span::styled(
+                "Expected manifest.json in dataset directory",
+                Style::default().fg(FG_MUTED),
+            )),
         ],
     };
     frame.render_widget(
         Paragraph::new(dataset)
-            .block(
-                Block::default()
-                    .title(" DATASET OVERVIEW ")
-                    .borders(Borders::ALL),
-            )
+            .block(themed_block(Span::styled(
+                " DATASET OVERVIEW ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            )))
             .wrap(Wrap { trim: true }),
         columns[0],
     );
@@ -1460,59 +1815,95 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
             let parameters = model_parameter_count(&d, settings.tied, settings);
             let active_parameters = model_active_parameter_count(&d, settings.tied, settings);
             vec![
-                Line::from(format!("Total params      {}", fmt(parameters))),
-                Line::from(format!("Active params/token {}", fmt(active_parameters))),
-                Line::from(format!(
-                    "MoE               {}",
-                    if settings.moe {
-                        format!(
-                            "Top-1 / {} experts / layers {}..{}",
-                            settings.moe_experts,
-                            settings.moe_start_layer,
-                            trainer::LAYERS - 1
-                        )
-                    } else {
-                        "OFF".into()
-                    }
+                Line::from(Span::styled(
+                    format!("Total params      {}", fmt(parameters)),
+                    Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
                 )),
-                Line::from(format!(
-                    "FP32 model weights {}",
-                    human_bytes(parameters.saturating_mul(4))
+                Line::from(Span::styled(
+                    format!("Active params/tok {}", fmt(active_parameters)),
+                    Style::default().fg(ACCENT_RED_BRIGHT),
                 )),
-                Line::from(format!(
-                    "FP16 equivalent   {}",
-                    human_bytes(parameters.saturating_mul(2))
+                Line::from(Span::styled(
+                    format!(
+                        "MoE               {}",
+                        if settings.moe {
+                            format!(
+                                "Top-1 / {} exp / L{}..{}",
+                                settings.moe_experts,
+                                settings.moe_start_layer,
+                                settings.n_layers.saturating_sub(1)
+                            )
+                        } else {
+                            "OFF".into()
+                        }
+                    ),
+                    Style::default().fg(FG_GRAY),
                 )),
-                Line::from(format!(
-                    "D model / FFN     {} / {}",
-                    trainer::D_MODEL,
-                    trainer::D_FF
+                Line::from(Span::styled(
+                    format!(
+                        "FP32 weights      {}",
+                        human_bytes(parameters.saturating_mul(4))
+                    ),
+                    Style::default().fg(FG_GRAY),
                 )),
-                Line::from(format!(
-                    "Layers / Heads    {} / {}",
-                    trainer::LAYERS,
-                    trainer::HEADS
+                Line::from(Span::styled(
+                    format!(
+                        "FP16 equivalent   {}",
+                        human_bytes(parameters.saturating_mul(2))
+                    ),
+                    Style::default().fg(FG_GRAY),
                 )),
-                Line::from(format!("Vocabulary        {}", fmt(d.vocab))),
-                Line::from(format!("Context           {}", fmt(d.seq))),
-                Line::from(format!(
-                    "LM embeddings     {}",
-                    if settings.tied { "TIED" } else { "UNTIED" }
+                Line::from(Span::styled(
+                    format!("D model / FFN     {} / {}", settings.d_model, settings.d_ff),
+                    Style::default().fg(FG_WHITE),
                 )),
-                Line::from("Training is FP32; excludes optimizer and activations."),
+                Line::from(Span::styled(
+                    format!(
+                        "Layers / Heads    {} / {}",
+                        settings.n_layers, settings.n_heads
+                    ),
+                    Style::default().fg(FG_WHITE),
+                )),
+                Line::from(Span::styled(
+                    format!(
+                        "Kernel / Rank     {}{}",
+                        settings.matrix_kernel,
+                        if settings.matrix_kernel == "lowrank" {
+                            format!(" (r={})", settings.lowrank_rank)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    Style::default().fg(FG_GRAY),
+                )),
+                Line::from(Span::styled(
+                    format!(
+                        "Vocab / Ctx       {} / {}",
+                        fmt(d.vocab),
+                        fmt(d.seq)
+                    ),
+                    Style::default().fg(FG_GRAY),
+                )),
+                Line::from(Span::styled(
+                    format!(
+                        "LM embeddings     {}",
+                        if settings.tied { "TIED" } else { "UNTIED" }
+                    ),
+                    Style::default().fg(FG_MUTED),
+                )),
             ]
         }
-        Err(_) => vec![Line::from(
+        Err(_) => vec![Line::from(Span::styled(
             "Model estimate unavailable until dataset manifest is valid.",
-        )],
+            Style::default().fg(FG_MUTED),
+        ))],
     };
     frame.render_widget(
         Paragraph::new(model)
-            .block(
-                Block::default()
-                    .title(" MODEL CONFIGURATION ")
-                    .borders(Borders::ALL),
-            )
+            .block(themed_block(Span::styled(
+                " MODEL CONFIGURATION ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            )))
             .wrap(Wrap { trim: true }),
         columns[1],
     );
@@ -1529,40 +1920,61 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
                 format_duration(targets_per_epoch as f64 * settings.epochs as f64 / rate)
             });
             vec![
-                Line::from(format!("Epochs                 {}", settings.epochs)),
-                Line::from(format!(
-                    "Steps per epoch        ~{}",
-                    fmt(updates_per_epoch)
+                Line::from(Span::styled(
+                    format!("Epochs                 {}", settings.epochs),
+                    Style::default().fg(FG_WHITE),
                 )),
-                Line::from(format!("Total optimizer steps  ~{}", fmt(updates))),
-                Line::from(format!(
-                    "Train targets / epoch  ~{}",
-                    fmt(targets_per_epoch)
+                Line::from(Span::styled(
+                    format!("Steps per epoch        ~{}", fmt(updates_per_epoch)),
+                    Style::default().fg(FG_GRAY),
                 )),
-                Line::from(format!(
-                    "Time per full epoch    {}",
-                    per_epoch.unwrap_or_else(|| "needs matching run".into())
+                Line::from(Span::styled(
+                    format!("Total optimizer steps  ~{}", fmt(updates)),
+                    Style::default().fg(FG_GRAY),
                 )),
-                Line::from(format!(
-                    "All epochs estimate    {}",
-                    total_eta.unwrap_or_else(|| "needs matching run".into())
+                Line::from(Span::styled(
+                    format!("Train targets / epoch  ~{}", fmt(targets_per_epoch)),
+                    Style::default().fg(FG_GRAY),
                 )),
-                Line::from(if speed.is_some() {
-                    "Speed source: matching dataset + model + batch + kernel"
-                } else {
-                    "ETA unavailable: run this exact configuration once to calibrate."
-                }),
+                Line::from(Span::styled(
+                    format!(
+                        "Time per full epoch    {}",
+                        per_epoch.unwrap_or_else(|| "needs matching run".into())
+                    ),
+                    Style::default().fg(if speed.is_some() {
+                        ACCENT_RED_BRIGHT
+                    } else {
+                        FG_MUTED
+                    }),
+                )),
+                Line::from(Span::styled(
+                    format!(
+                        "All epochs estimate    {}",
+                        total_eta.unwrap_or_else(|| "needs matching run".into())
+                    ),
+                    Style::default().fg(FG_GRAY),
+                )),
+                Line::from(Span::styled(
+                    if speed.is_some() {
+                        "Speed source: matching dataset + model + batch + kernel"
+                    } else {
+                        "ETA unavailable: run this exact configuration once to calibrate."
+                    },
+                    Style::default().fg(FG_MUTED),
+                )),
             ]
         }
-        Err(_) => vec![Line::from("Training estimate unavailable")],
+        Err(_) => vec![Line::from(Span::styled(
+            "Training estimate unavailable",
+            Style::default().fg(FG_MUTED),
+        ))],
     };
     frame.render_widget(
         Paragraph::new(estimate)
-            .block(
-                Block::default()
-                    .title(" TRAINING ESTIMATE ")
-                    .borders(Borders::ALL),
-            )
+            .block(themed_block(Span::styled(
+                " TRAINING ESTIMATE ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            )))
             .wrap(Wrap { trim: true }),
         columns[2],
     );
@@ -1573,41 +1985,69 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
         .iter()
         .enumerate()
         .map(|(i, (name, value))| {
-            let style = if i == selected {
+            let is_sel = i == selected;
+            let row_style = if is_sel {
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .fg(FG_WHITE)
+                    .bg(BG_SELECTED)
+                    .add_modifier(Modifier::BOLD)
+            } else if i >= 19 {
+                Style::default().fg(FG_WHITE).bg(BG_PANEL)
+            } else {
+                Style::default().fg(FG_GRAY).bg(BG_PANEL)
+            };
+            let val_style = if is_sel {
+                row_style
+            } else if value.starts_with("ON") || value == "BALANCED" || value == "TOP-1 ON" {
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .bg(BG_PANEL)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::White)
+                Style::default().fg(FG_WHITE).bg(BG_PANEL)
             };
             ListItem::new(Line::from(vec![
-                Span::styled(format!(" {:<25} ", name), style),
-                Span::styled(value.as_str(), style),
+                Span::styled(format!(" {:<34} ", name), row_style),
+                Span::styled(value.as_str(), val_style),
             ]))
-            .style(style)
+            .style(row_style)
         })
         .collect();
     let mut list_state = ListState::default();
     list_state.select(Some(selected));
     frame.render_stateful_widget(
         List::new(items)
-            .block(
-                Block::default()
-                    .title(" TRAINING CONFIGURATION ")
-                    .borders(Borders::ALL),
+            .block(themed_block(Span::styled(
+                " TRAINING & MODEL CONFIGURATION ",
+                Style::default().fg(ACCENT_RED_BRIGHT).add_modifier(Modifier::BOLD),
+            )))
+            .highlight_style(
+                Style::default()
+                    .bg(BG_SELECTED)
+                    .fg(FG_WHITE)
+                    .add_modifier(Modifier::BOLD),
             )
-            .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black))
             .highlight_symbol("› "),
         config_area,
         &mut list_state,
     );
 
     let footer = Paragraph::new(vec![
-        Line::from(Span::styled(message, Style::default().fg(Color::Green))),
-        Line::from(Span::styled("↑/↓ Navigate  Enter Edit  Space Toggle  S Start  A Attach  C Checkpoints  I Inference  Q Quit",
-            Style::default().fg(Color::DarkGray))),
-    ]).block(Block::default().borders(Borders::TOP));
+        Line::from(Span::styled(
+            message,
+            Style::default().fg(ACCENT_RED_BRIGHT),
+        )),
+        Line::from(Span::styled(
+            "↑/↓ Navigate  Enter Edit  Space Toggle  S Start  A Attach  C Checkpoints  I Inference  Q Quit",
+            Style::default().fg(FG_MUTED),
+        )),
+    ])
+    .block(
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(BORDER_GRAY))
+            .style(Style::default().bg(BG_DARK)),
+    );
     frame.render_widget(footer, outer[3]);
 }
 #[derive(Default)]
@@ -1997,24 +2437,36 @@ fn render_training_monitor(
     let ram_snap = system_memory();
     let rss = process_rss(pid);
     let pct = (metrics.step as f64 / total_steps.max(1) as f64).clamp(0.0, 1.0);
+    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
                 " OCTOX ",
                 Style::default()
-                    .fg(Color::Magenta)
+                    .bg(ACCENT_RED)
+                    .fg(FG_WHITE)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw("TRAINING MONITOR"),
+            Span::raw(" "),
+            Span::styled(
+                "TRAINING MONITOR",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            ),
             Span::raw("   "),
             Span::styled(
-                if done { "FINISHED" } else { "RUNNING" },
+                if done { " FINISHED " } else { " RUNNING " },
                 Style::default()
-                    .fg(if done { Color::Green } else { Color::Yellow })
+                    .bg(if done { BORDER_GRAY } else { ACCENT_RED })
+                    .fg(FG_WHITE)
                     .add_modifier(Modifier::BOLD),
             ),
         ]))
-        .block(Block::default().borders(Borders::BOTTOM)),
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(ACCENT_RED))
+                .style(Style::default().bg(BG_DARK)),
+        ),
         chunks[0],
     );
     let ram = match ram_snap {
@@ -2089,43 +2541,78 @@ fn render_training_monitor(
         Line::from(gpu_process_line),
     ];
     if let Some(e) = error {
-        top.push(Line::styled(e, Style::default().fg(Color::Red)));
+        top.push(Line::styled(
+            e,
+            Style::default()
+                .fg(ACCENT_RED_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
     frame.render_widget(
-        Paragraph::new(top).block(
-            Block::default()
-                .title(" LIVE STATUS ")
-                .borders(Borders::ALL),
-        ),
+        Paragraph::new(top).block(themed_block(Span::styled(
+            " LIVE STATUS ",
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ))),
         chunks[1],
     );
-    let progress = format!(
-        "[{}{}] {:.1}%",
-        "█".repeat((pct * 40.0) as usize),
-        "░".repeat(40 - (pct * 40.0) as usize),
-        pct * 100.0
-    );
+    let filled = (pct * 40.0) as usize;
+    let progress_line = Line::from(vec![
+        Span::styled("[", Style::default().fg(FG_MUTED)),
+        Span::styled("█".repeat(filled), Style::default().fg(ACCENT_RED)),
+        Span::styled("░".repeat(40 - filled), Style::default().fg(BORDER_GRAY)),
+        Span::styled("] ", Style::default().fg(FG_MUTED)),
+        Span::styled(
+            format!("{:.1}%", pct * 100.0),
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ),
+    ]);
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(progress),
-            Line::from(format!(
-                "Output: {}",
-                run_dir
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "initializing run directory…".into())
+            progress_line,
+            Line::from(Span::styled(
+                format!(
+                    "Output: {}",
+                    run_dir
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "initializing run directory…".into())
+                ),
+                Style::default().fg(FG_GRAY),
             )),
         ])
-        .block(Block::default().title(" PROGRESS ").borders(Borders::ALL)),
+        .block(themed_block(Span::styled(
+            " PROGRESS ",
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ))),
         chunks[2],
     );
     let graph = sparkline(&losses, area.width.saturating_sub(4) as usize);
-    frame.render_widget(Paragraph::new(vec![Line::from(graph),Line::from("Loss history · last 100 samples are averaged for AVG100; raw loss remains untouched."),Line::from("AVG100 is display-only and does not affect gradients, optimizer, or BEST selection.")]).block(Block::default().title(" LOSS GRAPH ").borders(Borders::ALL)),chunks[3]);
     frame.render_widget(
-        Paragraph::new(if done {
-            "Training process exited. Press any key to return."
-        } else {
-            "Monitoring live metrics · press Q to detach (training continues)."
-        }),
+        Paragraph::new(vec![
+            Line::from(Span::styled(graph, Style::default().fg(ACCENT_RED_BRIGHT))),
+            Line::from(Span::styled(
+                "Loss history · last 100 samples are averaged for AVG100; raw loss remains untouched.",
+                Style::default().fg(FG_GRAY),
+            )),
+            Line::from(Span::styled(
+                "AVG100 is display-only and does not affect gradients, optimizer, or BEST selection.",
+                Style::default().fg(FG_MUTED),
+            )),
+        ])
+        .block(themed_block(Span::styled(
+            " LOSS GRAPH ",
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ))),
+        chunks[3],
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            if done {
+                "Training process exited. Press any key to return."
+            } else {
+                "Monitoring live metrics · press Q to detach (training continues)."
+            },
+            Style::default().fg(FG_GRAY),
+        )),
         chunks[4],
     );
 }
@@ -2299,10 +2786,34 @@ fn launch(
     {
         return Err("binary lacks cublas-gemm feature".into());
     }
+    if resume_from.is_none() {
+        if settings.d_model == 0
+            || settings.n_heads == 0
+            || settings.d_ff == 0
+            || settings.n_layers == 0
+        {
+            return Err("Model dimensions (d_model, n_heads, d_ff, n_layers) must be > 0".into());
+        }
+        if settings.d_model % settings.n_heads != 0 {
+            return Err(format!(
+                "d_model ({}) must be divisible by n_heads ({})",
+                settings.d_model, settings.n_heads
+            ));
+        }
+        if settings.lowrank_rank == 0
+            || settings.lowrank_rank > settings.d_model.min(settings.d_ff)
+        {
+            return Err(format!(
+                "lowrank_rank ({}) must be in 1..={}",
+                settings.lowrank_rank,
+                settings.d_model.min(settings.d_ff)
+            ));
+        }
+    }
     if resume_from.is_none()
         && settings.moe
         && (!(2..=16).contains(&settings.moe_experts)
-            || settings.moe_start_layer >= trainer::LAYERS)
+            || settings.moe_start_layer >= settings.n_layers)
     {
         return Err("MoE requires 2..=16 experts and a valid first layer".into());
     }
@@ -2373,6 +2884,20 @@ fn launch(
         "--matrix-kernel".into(),
         settings.matrix_kernel.clone(),
     ];
+    if resume_config.is_none() {
+        args.extend([
+            "--d-model".into(),
+            settings.d_model.to_string(),
+            "--n-heads".into(),
+            settings.n_heads.to_string(),
+            "--d-ff".into(),
+            settings.d_ff.to_string(),
+            "--n-layers".into(),
+            settings.n_layers.to_string(),
+            "--lowrank-rank".into(),
+            settings.lowrank_rank.to_string(),
+        ]);
+    }
     if resume_config.is_none() && settings.lowrank_cpu_offload {
         args.push("--lowrank-cpu-offload".into());
     }
@@ -2509,6 +3034,38 @@ fn launch(
         if saved_offload {
             args.push("--lowrank-cpu-offload".into());
         }
+        let saved_d_model = config
+            .get("d_model")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(trainer::D_MODEL as u64);
+        let saved_heads = config
+            .get("heads")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(trainer::HEADS as u64);
+        let saved_d_ff = config
+            .get("d_ff")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(trainer::D_FF as u64);
+        let saved_layers = config
+            .get("layers")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(trainer::LAYERS as u64);
+        let saved_rank = config
+            .get("lowrank_rank")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(64);
+        args.extend([
+            "--d-model".into(),
+            saved_d_model.to_string(),
+            "--n-heads".into(),
+            saved_heads.to_string(),
+            "--d-ff".into(),
+            saved_d_ff.to_string(),
+            "--n-layers".into(),
+            saved_layers.to_string(),
+            "--lowrank-rank".into(),
+            saved_rank.to_string(),
+        ]);
     }
     let start_wall = std::time::SystemTime::now();
     let mut cmd = Command::new("setsid");
