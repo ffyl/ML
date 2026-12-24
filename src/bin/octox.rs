@@ -1405,6 +1405,22 @@ struct InferenceAdapterCandidate {
     step: usize,
 }
 
+struct FineTunedInferenceChoice {
+    adapter: InferenceAdapterCandidate,
+    checkpoint_path: PathBuf,
+    checkpoint_label: String,
+    run_label: String,
+}
+
+fn checkpoint_model_sha256(checkpoint_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(checkpoint_dir.join("checkpoint.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("model_sha256")
+        .and_then(|entry| entry.as_str())
+        .map(str::to_owned)
+}
+
 fn adapter_step_from_path(path: &Path) -> usize {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -1444,11 +1460,7 @@ fn inference_adapter_search_dirs(
     dirs
 }
 
-fn discover_compatible_adapters(
-    search_dirs: &[PathBuf],
-    base_model_sha256: &str,
-    tokenizer_sha256: Option<&str>,
-) -> Vec<InferenceAdapterCandidate> {
+fn collect_adapter_candidates(search_dirs: &[PathBuf]) -> Vec<InferenceAdapterCandidate> {
     let mut adapter_dirs = Vec::new();
     for dir in search_dirs {
         if dir.join("adapter.json").is_file() && dir.join("adapter.bin").is_file() {
@@ -1483,12 +1495,6 @@ fn discover_compatible_adapters(
         let Ok(metadata) = serde_json::from_slice::<AdapterMetadata>(&raw) else {
             continue;
         };
-        if metadata
-            .validate_base_identity(base_model_sha256, tokenizer_sha256)
-            .is_err()
-        {
-            continue;
-        }
         let step = metadata
             .training
             .as_ref()
@@ -1512,6 +1518,22 @@ fn discover_compatible_adapters(
             .then_with(|| a.path.cmp(&b.path))
     });
     candidates
+}
+
+fn discover_compatible_adapters(
+    search_dirs: &[PathBuf],
+    base_model_sha256: &str,
+    tokenizer_sha256: Option<&str>,
+) -> Vec<InferenceAdapterCandidate> {
+    collect_adapter_candidates(search_dirs)
+        .into_iter()
+        .filter(|candidate| {
+            candidate
+                .metadata
+                .validate_base_identity(base_model_sha256, tokenizer_sha256)
+                .is_ok()
+        })
+        .collect()
 }
 
 fn choose_inference_item(
@@ -1629,56 +1651,153 @@ fn inference_playground(
         ));
     }
 
-    let run_rows = runs
-        .iter()
-        .map(|run| {
-            let best = run
-                .checkpoints
-                .iter()
-                .find(|c| c.is_best)
-                .map(|c| format!("BEST step {}", c.step))
-                .unwrap_or_else(|| "BEST unavailable".into());
-            format!(
-                "{}    {} checkpoints    {}    {}",
-                run.label,
-                run.checkpoints.len(),
-                best,
-                run.path.display()
-            )
-        })
-        .collect::<Vec<_>>();
-    let Some(run_index) = choose_inference_item(
-        terminal,
-        "INFERENCE PLAYGROUND · SELECT TRAINING RUN",
-        &run_rows,
-    )?
-    else {
-        return Ok(());
-    };
-    let run = &runs[run_index];
-    let checkpoint_rows = run
-        .checkpoints
-        .iter()
-        .map(|entry| {
-            format!(
-                "{}    {}{}",
-                entry.name,
-                human_bytes(entry.size_bytes),
-                if entry.is_best { "    BEST" } else { "" }
-            )
-        })
-        .collect::<Vec<_>>();
-    let Some(checkpoint_index) = choose_inference_item(
-        terminal,
-        "INFERENCE PLAYGROUND · SELECT CHECKPOINT",
-        &checkpoint_rows,
-    )?
-    else {
-        return Ok(());
-    };
-    let chosen = &run.checkpoints[checkpoint_index];
-    let checkpoint_path = run.path.join(&chosen.name);
-    let checkpoint_label = format!("{} / {}", run.label, chosen.name);
+    let sft_settings = load_sft_settings(settings);
+    let sft_output = PathBuf::from(sft_settings.output.trim());
+    let search_dirs = inference_adapter_search_dirs(
+        Path::new(&settings.output),
+        (!sft_output.as_os_str().is_empty()).then_some(sft_output.as_path()),
+    );
+    let mut fine_tuned: Vec<FineTunedInferenceChoice> = Vec::new();
+    for adapter_candidate in collect_adapter_candidates(&search_dirs) {
+        'find_base: for run in &runs {
+            for entry in &run.checkpoints {
+                let candidate_checkpoint = run.path.join(&entry.name);
+                let Some(base_sha) = checkpoint_model_sha256(&candidate_checkpoint) else {
+                    continue;
+                };
+                if adapter_candidate
+                    .metadata
+                    .validate_base_identity(&base_sha, Some(tokenizer_sha256))
+                    .is_ok()
+                {
+                    fine_tuned.push(FineTunedInferenceChoice {
+                        adapter: adapter_candidate,
+                        checkpoint_path: candidate_checkpoint,
+                        checkpoint_label: format!("{} / {}", run.label, entry.name),
+                        run_label: run.label.clone(),
+                    });
+                    break 'find_base;
+                }
+            }
+        }
+    }
+
+    let mut selected_checkpoint_path: Option<PathBuf> = None;
+    let mut checkpoint_label = String::new();
+    let mut selected_run_label = String::new();
+    let mut pre_selected_adapter: Option<InferenceAdapterCandidate> = None;
+    if !fine_tuned.is_empty() {
+        let mut model_rows = fine_tuned
+            .iter()
+            .map(|choice| {
+                format!(
+                    "Fine-tuned: {}    LoRA step {}    on {}    {} params    rank {}",
+                    choice.adapter.path.display(),
+                    choice.adapter.step,
+                    choice.checkpoint_label,
+                    fmt(choice.adapter.metadata.parameter_count as u64),
+                    choice.adapter.metadata.lora.rank
+                )
+            })
+            .collect::<Vec<_>>();
+        model_rows.push("Base model only (choose run and checkpoint)".into());
+        let Some(selection) = choose_inference_item(
+            terminal,
+            "INFERENCE PLAYGROUND · SELECT MODEL",
+            &model_rows,
+        )?
+        else {
+            return Ok(());
+        };
+        if selection < fine_tuned.len() {
+            let choice = fine_tuned.swap_remove(selection);
+            selected_checkpoint_path = Some(choice.checkpoint_path);
+            checkpoint_label = choice.checkpoint_label;
+            selected_run_label = choice.run_label;
+            pre_selected_adapter = Some(choice.adapter);
+        }
+    }
+    if selected_checkpoint_path.is_none() {
+        let run_rows = runs
+            .iter()
+            .map(|run| {
+                let best = run
+                    .checkpoints
+                    .iter()
+                    .find(|c| c.is_best)
+                    .map(|c| format!("BEST step {}", c.step))
+                    .unwrap_or_else(|| "BEST unavailable".into());
+                let adapter_count = fine_tuned
+                    .iter()
+                    .filter(|choice| choice.run_label == run.label)
+                    .count();
+                let adapter_note = if adapter_count > 0 {
+                    format!("    Fine-tuned models: {}", adapter_count)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}    {} checkpoints    {}    {}{}",
+                    run.label,
+                    run.checkpoints.len(),
+                    best,
+                    run.path.display(),
+                    adapter_note
+                )
+            })
+            .collect::<Vec<_>>();
+        let Some(run_index) = choose_inference_item(
+            terminal,
+            "INFERENCE PLAYGROUND · SELECT TRAINING RUN",
+            &run_rows,
+        )?
+        else {
+            return Ok(());
+        };
+        let run = &runs[run_index];
+        let checkpoint_rows = run
+            .checkpoints
+            .iter()
+            .map(|entry| {
+                let entry_path = run.path.join(&entry.name);
+                let adapter_count = checkpoint_model_sha256(&entry_path)
+                    .map(|base_sha| {
+                        discover_compatible_adapters(
+                            &search_dirs,
+                            &base_sha,
+                            Some(tokenizer_sha256),
+                        )
+                        .len()
+                    })
+                    .unwrap_or(0);
+                let adapter_note = if adapter_count > 0 {
+                    format!("    Fine-tuned: {}", adapter_count)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}    {}{}{}",
+                    entry.name,
+                    human_bytes(entry.size_bytes),
+                    if entry.is_best { "    BEST" } else { "" },
+                    adapter_note
+                )
+            })
+            .collect::<Vec<_>>();
+        let Some(checkpoint_index) = choose_inference_item(
+            terminal,
+            "INFERENCE PLAYGROUND · SELECT CHECKPOINT",
+            &checkpoint_rows,
+        )?
+        else {
+            return Ok(());
+        };
+        let chosen = &run.checkpoints[checkpoint_index];
+        selected_checkpoint_path = Some(run.path.join(&chosen.name));
+        checkpoint_label = format!("{} / {}", run.label, chosen.name);
+        selected_run_label = run.label.clone();
+    }
+    let checkpoint_path = selected_checkpoint_path.expect("checkpoint path was selected");
 
     terminal
         .draw(|frame| {
@@ -1709,74 +1828,42 @@ fn inference_playground(
     {
         return Err("dataset tokenizer special-token IDs do not match the checkpoint".into());
     }
-    let sft_settings = load_sft_settings(settings);
-    let sft_output = PathBuf::from(sft_settings.output.trim());
-    let search_dirs = inference_adapter_search_dirs(
-        &run.path,
-        (!sft_output.as_os_str().is_empty()).then_some(sft_output.as_path()),
-    );
-    let adapter_candidates = discover_compatible_adapters(
-        &search_dirs,
-        &checkpoint.model_sha256,
-        checkpoint.run.tokenizer_sha256.as_deref(),
-    );
     let mut loaded_adapter = None;
     let mut adapter_label = "none (base only)".to_owned();
-    if !adapter_candidates.is_empty() {
-        let mut rows = vec!["Base only (no LoRA adapter)".to_owned()];
-        rows.extend(adapter_candidates.iter().map(|candidate| {
-            format!(
-                "{}    step {}    {} params    rank {}",
-                candidate.path.display(),
-                candidate.step,
-                fmt(candidate.metadata.parameter_count as u64),
-                candidate.metadata.lora.rank
-            )
-        }));
-        let Some(selection) = choose_inference_item(
-            terminal,
-            "INFERENCE PLAYGROUND · SELECT BASE OR ADAPTER",
-            &rows,
-        )?
-        else {
-            return Ok(());
-        };
-        if selection > 0 {
-            let candidate = &adapter_candidates[selection - 1];
-            terminal
-                .draw(|frame| {
-                    let area = frame.area();
-                    frame.render_widget(Clear, area);
-                    frame.render_widget(
-                        Paragraph::new(format!(
-                            "Loading LoRA adapter {} onto CUDA device 0...",
-                            candidate.path.display()
-                        ))
-                        .block(
-                            Block::default()
-                                .title(" OCTOX INFERENCE ")
-                                .borders(Borders::ALL),
-                        ),
-                        area,
-                    );
-                })
+    if let Some(candidate) = pre_selected_adapter {
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                frame.render_widget(Clear, area);
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "Loading LoRA adapter {} onto CUDA device 0...",
+                        candidate.path.display()
+                    ))
+                    .block(
+                        Block::default()
+                            .title(" OCTOX INFERENCE ")
+                            .borders(Borders::ALL),
+                    ),
+                    area,
+                );
+            })
+            .map_err(|e| e.to_string())?;
+        let (adapter, metadata) =
+            load_adapter_for_checkpoint(&checkpoint, &candidate.path, &device)
                 .map_err(|e| e.to_string())?;
-            let (adapter, metadata) =
-                load_adapter_for_checkpoint(&checkpoint, &candidate.path, &device)
-                    .map_err(|e| e.to_string())?;
-            adapter_label = format!(
-                "{} ({} params, step {})",
-                candidate.path.display(),
-                fmt(metadata.parameter_count as u64),
-                candidate.step
-            );
-            loaded_adapter = Some(adapter.valid());
-        }
+        adapter_label = format!(
+            "{} ({} params, step {})",
+            candidate.path.display(),
+            fmt(metadata.parameter_count as u64),
+            candidate.step
+        );
+        loaded_adapter = Some(adapter.valid());
     }
     let mut transcript = format!(
         "Loaded {}\nRun: {}\nAdapter: {}\nModel tensors: {}\nGreedy decoding; max context: {} tokens.\n\n",
         checkpoint.checkpoint_identity,
-        run.label,
+        selected_run_label,
         adapter_label,
         checkpoint.model_parameter_tensor_count,
         checkpoint.run.sequence_length
