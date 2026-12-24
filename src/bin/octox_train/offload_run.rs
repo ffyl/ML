@@ -77,7 +77,7 @@ fn run_offload_training(
     let mut jsonl = BufWriter::new(jsonl_file);
 
     let mut warmup_batches = train.batches_for_epoch(
-        SEQUENCE_LENGTH,
+        config.sequence_length,
         options.batch_size,
         options.seed,
         start_position.next_epoch,
@@ -118,8 +118,13 @@ fn run_offload_training(
         initial_checkpoint_metadata.checkpoint_identity, initial_checkpoint_metadata.model_sha256
     );
 
-    let initial_validation =
-        evaluate_offload(&mut model, validation, device, options.validation_batches)?;
+    let initial_validation = evaluate_offload(
+        &mut model,
+        validation,
+        config.sequence_length,
+        device,
+        options.validation_batches,
+    )?;
     if !initial_validation.loss.is_finite() {
         return Err("initial validation loss is non-finite".into());
     }
@@ -182,7 +187,7 @@ fn run_offload_training(
     let mut final_train_loss = initial_train_loss;
     let mut epoch = start_position.next_epoch;
     let mut batches = train.batches_for_epoch(
-        SEQUENCE_LENGTH,
+        config.sequence_length,
         options.batch_size,
         options.seed,
         epoch,
@@ -193,13 +198,14 @@ fn run_offload_training(
 
     println!(
         "Starting LowRank CPU offload updates {}..={} (batches_per_epoch={batches_per_epoch}, \
-         vram_factor_budget_mib={:.2}, rank={}, batch={}, seq={SEQUENCE_LENGTH}, \
+         vram_factor_budget_mib={:.2}, rank={}, batch={}, seq={}, \
          lr={}, wd={}, seed={}, run_id={run_id})",
         completed_updates + 1,
         options.updates,
         vram_budget_bytes as f64 / (1024.0 * 1024.0),
         options.lowrank_rank,
         options.batch_size,
+        config.sequence_length,
         options.learning_rate,
         options.weight_decay,
         options.seed,
@@ -209,6 +215,7 @@ fn run_offload_training(
         let batch_started = Instant::now();
         let (tokens, target_count) = next_train_batch(
             train,
+            config.sequence_length,
             device,
             options.batch_size,
             options.seed,
@@ -381,7 +388,13 @@ fn run_offload_training(
         let targets_per_second = trained_target_tokens as f64 / training_seconds;
         let is_validation_step = step % options.validation_interval == 0 || step == options.updates;
         let evaluation = if is_validation_step {
-            match evaluate_offload(&mut model, validation, device, options.validation_batches) {
+            match evaluate_offload(
+                &mut model,
+                validation,
+                config.sequence_length,
+                device,
+                options.validation_batches,
+            ) {
                 Ok(evaluation) => Some(evaluation),
                 Err(error) => {
                     checkpoint_offload_if_missing(

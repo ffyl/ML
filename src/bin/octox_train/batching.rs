@@ -1,5 +1,6 @@
 fn next_train_batch<'a>(
     dataset: &'a octox::data::wiki::TokenizedDataset,
+    sequence_length: usize,
     device: &Device,
     batch_size: usize,
     shuffle_seed: u64,
@@ -13,7 +14,7 @@ fn next_train_batch<'a>(
         .checked_add(1)
         .ok_or("training epoch counter overflowed")?;
     *batches =
-        dataset.batches_for_epoch(SEQUENCE_LENGTH, batch_size, shuffle_seed, *epoch, device)?;
+        dataset.batches_for_epoch(sequence_length, batch_size, shuffle_seed, *epoch, device)?;
     batches
         .next_with_target_count()
         .ok_or_else(|| "training split produced no batches".into())

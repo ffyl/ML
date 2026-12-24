@@ -59,18 +59,17 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         return Err("OCTOX_OCTONION_DW_KERNEL must be baseline, tiled, dense_fp16, or dense_bf16".into());
     }
     let manifest = load_manifest(&options.data_dir)?;
-    if manifest.vocabulary_size != VOCAB_SIZE
-        || manifest.windowing.sequence_length != SEQUENCE_LENGTH
-        || manifest.special_tokens.pad != PAD_ID
-    {
+    let sequence_length = manifest.windowing.sequence_length;
+    let vocab_size = manifest.vocabulary_size;
+    if vocab_size == 0 || sequence_length < 2 || manifest.special_tokens.pad != PAD_ID {
         return Err(
-            "processed dataset does not match the pilot vocabulary/window/PAD config".into(),
+            "processed dataset has an invalid vocabulary/window/PAD config".into(),
         );
     }
     let dataset_identity = dataset_identity(&options.data_dir, &manifest)?;
     let (_, train) = load_dataset(&options.data_dir, DatasetSplit::Train)?;
     let (_, validation) = load_dataset(&options.data_dir, DatasetSplit::Validation)?;
-    let batches_per_epoch = train.batch_count(SEQUENCE_LENGTH, options.batch_size)?;
+    let batches_per_epoch = train.batch_count(sequence_length, options.batch_size)?;
     if let Some(epochs) = options.epochs {
         options.updates = epochs
             .checked_mul(batches_per_epoch)
@@ -90,7 +89,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
 
     let (validation_sample_windows, validation_sample_targets, validation_sample_sha256) =
         validation.sampled_window_fingerprint(
-            SEQUENCE_LENGTH,
+            sequence_length,
             VALIDATION_BATCH_SIZE,
             VALIDATION_SAMPLE_SEED,
             options.validation_batches, // 0 = весь сплит
@@ -109,12 +108,12 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         split_seed: manifest.split_seed,
         epoch_shuffle: "SplitMix64 + Fisher-Yates; run seed mixed with epoch".to_owned(),
         seed: options.seed,
-        vocab_size: VOCAB_SIZE,
+        vocab_size,
         d_model: options.d_model,
         heads: options.n_heads,
         d_ff: options.d_ff,
         layers: options.n_layers,
-        sequence_length: SEQUENCE_LENGTH,
+        sequence_length,
         batch_size: options.batch_size,
         max_updates: options.updates,
         optimizer: if options.lowrank_cpu_offload {
@@ -197,7 +196,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         validation_sample_windows,
         validation_sample_targets,
         validation_sample_sha256,
-        validation_unigram_entropy_nats: unigram_entropy(&validation),
+        validation_unigram_entropy_nats: unigram_entropy(&validation, vocab_size),
         git_commit: versions.git_commit,
         rustc_version: versions.rustc,
         cuda_toolkit_version: versions.cuda_toolkit,
@@ -229,7 +228,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         }
         let expected_position = sampler_position(
             metadata.completed_updates,
-            train.batch_count(SEQUENCE_LENGTH, options.batch_size)?,
+            train.batch_count(sequence_length, options.batch_size)?,
         )?;
         if metadata.sampler_position != expected_position {
             return Err("checkpoint sampler position does not match its training step".into());
@@ -254,10 +253,10 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     device.seed(options.seed);
     let matrix_kernel = if options.matrix_kernel == "lowrank" { MatrixKernel::LowRank } else { MatrixKernel::Octonion };
     let mut model_config = OctonionTransformerConfig::small();
-    model_config.vocab_size = VOCAB_SIZE;
+    model_config.vocab_size = vocab_size;
     model_config.d_model = options.d_model;
     model_config.n_heads = options.n_heads;
-    model_config.seq_len = SEQUENCE_LENGTH;
+    model_config.seq_len = sequence_length;
     model_config.d_ff = options.d_ff;
     model_config.n_layers = options.n_layers;
     model_config.pad_token_id = PAD_ID as usize;
@@ -333,7 +332,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     let mut jsonl = BufWriter::new(jsonl_file);
 
     let mut warmup_batches = train.batches_for_epoch(
-        SEQUENCE_LENGTH,
+        config.sequence_length,
         options.batch_size,
         options.seed,
         start_position.next_epoch,
@@ -376,7 +375,13 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         initial_checkpoint_metadata.checkpoint_identity, initial_checkpoint_metadata.model_sha256
     );
 
-    let initial_validation = evaluate(&model, &validation, &device, options.validation_batches)?;
+    let initial_validation = evaluate(
+        &model,
+        &validation,
+        config.sequence_length,
+        &device,
+        options.validation_batches,
+    )?;
     if !initial_validation.loss.is_finite() {
         return Err("initial validation loss is non-finite".into());
     }
@@ -439,7 +444,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     let mut final_train_loss = initial_train_loss;
     let mut epoch = start_position.next_epoch;
     let mut batches = train.batches_for_epoch(
-        SEQUENCE_LENGTH,
+        config.sequence_length,
         options.batch_size,
         options.seed,
         epoch,
@@ -450,13 +455,15 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
 
     println!(
         "Starting updates {}..={} (batches_per_epoch={batches_per_epoch}, epochs_target={:?}): \
-         vocab={VOCAB_SIZE}, d_model={D_MODEL}, layers={LAYERS}, batch={}, \
-         seq={SEQUENCE_LENGTH}, validation_batches={} (0=full), octonion_forward_kernel={}, \
+         vocab={}, d_model={D_MODEL}, layers={LAYERS}, batch={}, \
+         seq={}, validation_batches={} (0=full), octonion_forward_kernel={}, \
          octonion_dw_kernel={}, MoE={} experts={} start_layer={} AdamW lr={} wd={} seed={} run_id={}",
         completed_updates + 1,
         options.updates,
         options.epochs,
+        config.vocab_size,
         options.batch_size,
+        config.sequence_length,
         options.validation_batches,
         octonion_forward_kernel,
         octonion_dw_kernel,
@@ -472,6 +479,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         let batch_started = Instant::now();
         let (tokens, target_count) = next_train_batch(
             &train,
+            config.sequence_length,
             &device,
             options.batch_size,
             options.seed,
@@ -672,7 +680,13 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         let targets_per_second = trained_target_tokens as f64 / training_seconds;
         let is_validation_step = step % options.validation_interval == 0 || step == options.updates;
         let evaluation = if is_validation_step {
-            match evaluate(&model, &validation, &device, options.validation_batches) {
+            match evaluate(
+                &model,
+                &validation,
+                config.sequence_length,
+                &device,
+                options.validation_batches,
+            ) {
                 Ok(evaluation) => Some(evaluation),
                 Err(error) => {
                     checkpoint_if_missing(

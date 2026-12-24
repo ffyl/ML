@@ -43,6 +43,7 @@ fn evaluate_batches(
 fn evaluate_offload(
     model: &mut OffloadedLowRankModel,
     validation: &octox::data::wiki::TokenizedDataset,
+    sequence_length: usize,
     device: &Device,
     max_batches: usize,
 ) -> AppResult<Evaluation> {
@@ -50,7 +51,7 @@ fn evaluate_offload(
     let (mut batches, full_split) = if max_batches == 0 {
         (
             validation.batches_for_epoch(
-                SEQUENCE_LENGTH,
+                sequence_length,
                 VALIDATION_BATCH_SIZE,
                 VALIDATION_SAMPLE_SEED,
                 0,
@@ -61,7 +62,7 @@ fn evaluate_offload(
     } else {
         (
             validation.sampled_batches(
-                SEQUENCE_LENGTH,
+                sequence_length,
                 VALIDATION_BATCH_SIZE,
                 VALIDATION_SAMPLE_SEED,
                 max_batches,
@@ -94,6 +95,7 @@ fn evaluate_offload(
 fn evaluate(
     model: &OctonionTransformer,
     validation: &octox::data::wiki::TokenizedDataset,
+    sequence_length: usize,
     device: &Device,
     max_batches: usize,
 ) -> AppResult<Evaluation> {
@@ -101,7 +103,7 @@ fn evaluate(
     let (batches, full_split) = if max_batches == 0 {
         (
             validation.batches_for_epoch(
-                SEQUENCE_LENGTH,
+                sequence_length,
                 VALIDATION_BATCH_SIZE,
                 VALIDATION_SAMPLE_SEED,
                 0,
@@ -112,7 +114,7 @@ fn evaluate(
     } else {
         (
             validation.sampled_batches(
-                SEQUENCE_LENGTH,
+                sequence_length,
                 VALIDATION_BATCH_SIZE,
                 VALIDATION_SAMPLE_SEED,
                 max_batches,
@@ -131,8 +133,8 @@ fn evaluate(
     })
 }
 
-fn unigram_entropy(validation: &octox::data::wiki::TokenizedDataset) -> f64 {
-    let mut counts = vec![0_u64; VOCAB_SIZE];
+fn unigram_entropy(validation: &octox::data::wiki::TokenizedDataset, vocab_size: usize) -> f64 {
+    let mut counts = vec![0_u64; vocab_size];
     let mut total = 0_u64;
     for document in 0..validation.document_count() {
         if let Some(tokens) = validation.document_tokens(document) {
