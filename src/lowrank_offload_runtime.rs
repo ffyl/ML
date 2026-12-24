@@ -2004,26 +2004,38 @@ impl OffloadedLowRankModel {
                     }
                 }
 
-                // Compute detached `h_mid`, `flat`, and `probs` once (no router readback!).
-                let h_mid_det = self
-                    .run_block_attention_forward(
-                        h_in_var.clone().detach(),
-                        &causal_mask,
-                        attn_g_var.clone().detach(),
-                        qkv_a_base.clone(),
-                        qkv_b_base.clone(),
-                        out_a_base.clone(),
-                        out_b_base.clone(),
-                    )
-                    .detach();
-                let flat_det = rms_norm_forward(h_mid_det, ffn_g_var.clone().detach(), 1e-6)
-                    .reshape([tokens, d_model])
-                    .detach();
-                let probs_det = softmax(
-                    flat_det.clone().matmul(rw_base.clone()) + rb_base.clone().reshape([1, n_experts]),
+                // Build trunk autograd graph ONCE (attention + norms + router) and take
+                // detached views for the expert loop, eliminating a redundant attention+norm+router pass.
+                let t_recomp = if prof_on { Some(Instant::now()) } else { None };
+                let qkv_a = qkv_a_base.require_grad();
+                let qkv_b = qkv_b_base.require_grad();
+                let out_a = out_a_base.require_grad();
+                let out_b = out_b_base.require_grad();
+                let rw_var = rw_base.require_grad();
+                let rb_var = rb_base.require_grad();
+
+                let h_mid_v = self.run_block_attention_forward(
+                    h_in_var.clone(),
+                    &causal_mask,
+                    attn_g_var.clone(),
+                    qkv_a.clone(),
+                    qkv_b.clone(),
+                    out_a.clone(),
+                    out_b.clone(),
+                );
+                let flat_v = rms_norm_forward(h_mid_v.clone(), ffn_g_var.clone(), 1e-6)
+                    .reshape([tokens, d_model]);
+                let probs_v = softmax(
+                    flat_v.clone().matmul(rw_var.clone()) + rb_var.clone().reshape([1, n_experts]),
                     1,
-                )
-                .detach();
+                );
+                if let Some(t0) = t_recomp {
+                    if let Some(cuda) = self.cuda.as_mut() {
+                        cuda.profile.blk_recomp_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
+                let flat_det = flat_v.clone().detach();
+                let probs_det = probs_v.clone().detach();
 
                 // Exact per-expert chain-rule backward in hit-first async prefetch order.
                 // Inactive experts are completely skipped (no H2D, no compute, no D2H, no AdamW step).
@@ -2077,13 +2089,17 @@ impl OffloadedLowRankModel {
                 }
 
                 // Helper closure for exact backward of one active expert `e`.
+                // Uses Burn's fused `gelu_backward` kernel and pipelines D2H DMA + CPU
+                // `accumulate_grad` with the next expert's GPU compute.
+                let mut prev_pending: Vec<(usize, PendingD2H)> = Vec::with_capacity(4);
                 let mut run_one_expert_bwd =
                     |this: &mut Self,
                      e: usize,
                      ts: [Tensor<2>; 4],
                      missing_grads: &mut usize,
                      grad_flat_acc: &mut Tensor<2>,
-                     grad_probs_cols: &mut [Tensor<2>]|
+                     grad_probs_cols: &mut [Tensor<2>],
+                     prev_pending: &mut Vec<(usize, PendingD2H)>|
                      -> Result<(), OffloadError> {
                         let (exp_lr, con_lr) = this.expert_lr_ids(layer, e);
                         let token_ids = routing.expert_token_indices[e].clone();
@@ -2142,7 +2158,21 @@ impl OffloadedLowRankModel {
                             );
                         }
 
-                        let mut pending_exp: Vec<(usize, PendingD2H)> = Vec::with_capacity(4);
+                        // Drain the PREVIOUS expert's D2H transfers while this expert's GPU
+                        // kernels execute, overlapping GPU compute with D2H DMA and CPU AdamW accum.
+                        if !prev_pending.is_empty() {
+                            let cuda = this.cuda.as_mut().expect("cuda initialized");
+                            let t_wait = if prof_on { Some(Instant::now()) } else { None };
+                            for (opt_idx, pending) in prev_pending.drain(..) {
+                                cuda.finish_d2h_with(pending, |slice| {
+                                    optimizer.accumulate_grad(opt_idx, slice)
+                                })??;
+                            }
+                            if let Some(t0) = t_wait {
+                                cuda.profile.blk_d2h_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                            }
+                        }
+
                         {
                             let cuda = this.cuda.as_mut().expect("cuda initialized");
                             for (var, opt_idx) in [
@@ -2152,22 +2182,10 @@ impl OffloadedLowRankModel {
                                 (&con_b, con_lr.b_opt_idx),
                             ] {
                                 if let Some(g) = var.grad(&g_e) {
-                                    pending_exp.push((opt_idx, enqueue_d2h_t2(cuda, g)?));
+                                    prev_pending.push((opt_idx, enqueue_d2h_t2(cuda, g)?));
                                 } else {
                                     *missing_grads += 1;
                                 }
-                            }
-                        }
-                        {
-                            let cuda = this.cuda.as_mut().expect("cuda initialized");
-                            let t_wait = if prof_on { Some(Instant::now()) } else { None };
-                            for (opt_idx, pending) in pending_exp {
-                                cuda.finish_d2h_with(pending, |slice| {
-                                    optimizer.accumulate_grad(opt_idx, slice)
-                                })??;
-                            }
-                            if let Some(t0) = t_wait {
-                                cuda.profile.blk_d2h_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
                             }
                         }
 
@@ -2191,6 +2209,7 @@ impl OffloadedLowRankModel {
                         &mut missing_grads,
                         &mut grad_flat_acc,
                         &mut grad_probs_cols,
+                        &mut prev_pending,
                     )?;
                 }
 
@@ -2216,6 +2235,7 @@ impl OffloadedLowRankModel {
                             &mut missing_grads,
                             &mut grad_flat_acc,
                             &mut grad_probs_cols,
+                            &mut prev_pending,
                         )?;
                     }
                 }
@@ -2231,45 +2251,32 @@ impl OffloadedLowRankModel {
                         &mut missing_grads,
                         &mut grad_flat_acc,
                         &mut grad_probs_cols,
+                        &mut prev_pending,
                     )?;
                 }
 
-                // 6. Single trunk backward: attention + norms + router + balance_loss * aux_coeff.
-                let t_recomp = if prof_on { Some(Instant::now()) } else { None };
-                let grad_probs_mat = Tensor::cat(grad_probs_cols, 1).detach();
-                let qkv_a = qkv_a_base.require_grad();
-                let qkv_b = qkv_b_base.require_grad();
-                let out_a = out_a_base.require_grad();
-                let out_b = out_b_base.require_grad();
-                let rw_var = rw_base.require_grad();
-                let rb_var = rb_base.require_grad();
+                // Drain final expert's pending D2H before trunk backward uses the D2H pool.
+                if !prev_pending.is_empty() {
+                    let cuda = self.cuda.as_mut().expect("cuda initialized");
+                    let t_wait = if prof_on { Some(Instant::now()) } else { None };
+                    for (opt_idx, pending) in prev_pending.drain(..) {
+                        cuda.finish_d2h_with(pending, |slice| {
+                            optimizer.accumulate_grad(opt_idx, slice)
+                        })??;
+                    }
+                    if let Some(t0) = t_wait {
+                        cuda.profile.blk_d2h_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
 
-                let h_mid_v = self.run_block_attention_forward(
-                    h_in_var.clone(),
-                    &causal_mask,
-                    attn_g_var.clone(),
-                    qkv_a.clone(),
-                    qkv_b.clone(),
-                    out_a.clone(),
-                    out_b.clone(),
-                );
-                let flat_v = rms_norm_forward(h_mid_v.clone(), ffn_g_var.clone(), 1e-6)
-                    .reshape([tokens, d_model]);
-                let probs_v = softmax(
-                    flat_v.clone().matmul(rw_var.clone()) + rb_var.clone().reshape([1, n_experts]),
-                    1,
-                );
+                // 6. Single trunk backward reusing `h_mid_v`, `flat_v`, `probs_v` built above.
+                let grad_probs_mat = Tensor::cat(grad_probs_cols, 1).detach();
                 let mut balance_loss_v = Tensor::<1>::zeros([1], device);
                 for (e, idxs) in routing.expert_token_indices.iter().enumerate() {
                     let mean_p = probs_v.clone().slice([0..tokens, e..e + 1]).mean();
                     let fraction = idxs.len() as f32 / tokens as f32;
                     balance_loss_v =
                         balance_loss_v + mean_p.mul_scalar(fraction * n_experts as f32);
-                }
-                if let Some(t0) = t_recomp {
-                    if let Some(cuda) = self.cuda.as_mut() {
-                        cuda.profile.blk_recomp_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                    }
                 }
                 let t_bwd = if prof_on { Some(Instant::now()) } else { None };
                 let trunk_surr = (h_mid_v * grad_h_tensor).sum()
