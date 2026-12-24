@@ -1611,8 +1611,8 @@ impl OffloadedLowRankModel {
             };
             let gate = probs
                 .clone()
-                .select(0, indices.clone())
-                .slice([0..count, e..e + 1]);
+                .slice([0..tokens, e..e + 1])
+                .select(0, indices.clone());
             out_acc.select_assign(0, indices, y_e * gate, IndexingUpdateOp::Add)
         };
 
@@ -2143,8 +2143,8 @@ impl OffloadedLowRankModel {
                         let x_raw = flat_det.clone().select(0, indices.clone()).detach();
                         let gate_raw = probs_det
                             .clone()
+                            .slice([0..tokens, e..e + 1])
                             .select(0, indices.clone())
-                            .slice([0..count, e..e + 1])
                             .detach();
                         let gh_raw = grad_h_flat.clone().select(0, indices.clone()).detach();
 
@@ -2203,19 +2203,24 @@ impl OffloadedLowRankModel {
                             );
                         }
 
-                        // Drain the PREVIOUS expert's D2H transfers while this expert's GPU
-                        // kernels execute, overlapping GPU compute with D2H DMA and CPU AdamW accum.
+                        // Non-blocking drain: harvest any ALREADY-completed D2H transfers
+                        // from earlier experts without stalling the GPU between experts.
+                        // Only force-drain if we accumulate >= 24 pending gradients.
                         if !prev_pending.is_empty() {
                             let cuda = this.cuda.as_mut().expect("cuda initialized");
-                            let t_wait = if prof_on { Some(Instant::now()) } else { None };
+                            let force_drain = prev_pending.len() >= 24;
+                            let mut still_pending = Vec::with_capacity(prev_pending.len());
                             for (opt_idx, pending) in prev_pending.drain(..) {
-                                cuda.finish_d2h_with(pending, |slice| {
-                                    optimizer.accumulate_grad(opt_idx, slice)
-                                })??;
+                                let ready = force_drain || cuda.is_d2h_complete(&pending)?;
+                                if ready {
+                                    cuda.finish_d2h_with(pending, |slice| {
+                                        optimizer.accumulate_grad(opt_idx, slice)
+                                    })??;
+                                } else {
+                                    still_pending.push((opt_idx, pending));
+                                }
                             }
-                            if let Some(t0) = t_wait {
-                                cuda.profile.blk_d2h_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                            }
+                            *prev_pending = still_pending;
                         }
 
                         {
