@@ -1,7 +1,10 @@
 //! Post-training Direct Preference Optimization (DPO) with LoRA.
 //!
-//! The base checkpoint is loaded read-only and serves as both the frozen
-//! reference model (no adapter) and the backbone of the trainable LoRA policy.
+//! The base checkpoint is loaded read-only and is the backbone of the trainable
+//! LoRA policy. Without `--init-adapter` the frozen reference is the base model
+//! itself; with `--init-adapter` the policy starts from that adapter (for
+//! example an SFT+LoRA checkpoint) and a frozen copy of the same adapter is the
+//! reference model.
 //! Each preference record contains `prompt`, `chosen`, and `rejected`; the
 //! response-token log-probabilities are summed after masking prompt/BOS/padding
 //! targets. The objective is the exact DPO loss:
@@ -48,6 +51,7 @@ pub struct DpoOptions {
     pub data: PathBuf,
     pub output: PathBuf,
     pub resume: Option<PathBuf>,
+    pub init_adapter: Option<PathBuf>,
     pub max_steps: usize,
     pub batch_size: usize,
     pub max_seq_len: usize,
@@ -84,6 +88,12 @@ pub struct DpoRunConfig {
     pub dpo_beta: f32,
     pub lora: LoraConfig,
     pub model_config: ModelConfigRecord,
+    /// Optional initial policy/reference adapter (e.g. SFT+LoRA output).
+    #[serde(default)]
+    pub init_adapter: Option<String>,
+    /// SHA-256 of the initial adapter weights used to freeze the reference.
+    #[serde(default)]
+    pub init_adapter_weights_sha256: Option<String>,
 }
 
 impl DpoRunConfig {
@@ -105,6 +115,8 @@ impl DpoRunConfig {
             && self.dpo_beta == other.dpo_beta
             && self.lora == other.lora
             && self.model_config == other.model_config
+            && self.init_adapter == other.init_adapter
+            && self.init_adapter_weights_sha256 == other.init_adapter_weights_sha256
     }
 }
 
@@ -119,6 +131,7 @@ pub struct DpoSummary {
     pub final_reward_rejected: Option<f64>,
     pub final_reward_margin: Option<f64>,
     pub dpo_checkpoint: String,
+    pub init_adapter: Option<String>,
     pub base_model_sha256: String,
     pub tokenizer_sha256: String,
     pub adapter_parameter_count: usize,
@@ -474,6 +487,71 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
         .into());
     }
 
+    fs::create_dir_all(&options.output)?;
+    let run_config_path = options.output.join("dpo_run.json");
+    let existing_config: Option<DpoRunConfig> = if options.resume.is_some() {
+        Some(serde_json::from_slice(&fs::read(&run_config_path)?)?)
+    } else {
+        None
+    };
+
+    // Resolve the optional initial adapter. On resume the adapter recorded in
+    // dpo_run.json is reused so the frozen reference is reconstructed exactly.
+    let init_adapter_path = if let Some(existing) = existing_config.as_ref() {
+        match (&options.init_adapter, &existing.init_adapter) {
+            (Some(path), Some(saved)) => {
+                let requested = path.display().to_string();
+                if &requested != saved {
+                    return Err(format!(
+                        "resume DPO run used --init-adapter {saved}, got {requested}"
+                    )
+                    .into());
+                }
+                Some(path.clone())
+            }
+            (Some(_), None) => {
+                return Err(
+                    "resume DPO run was started without --init-adapter; remove it to resume"
+                        .into(),
+                )
+            }
+            (None, Some(saved)) => Some(PathBuf::from(saved)),
+            (None, None) => None,
+        }
+    } else {
+        options.init_adapter.clone()
+    };
+
+    let mut reference_adapter: Option<LoraAdapter> = None;
+    let mut initial_policy_adapter: Option<LoraAdapter> = None;
+    let mut init_adapter_weights_sha256: Option<String> = None;
+    if let Some(init_dir) = init_adapter_path.as_deref() {
+        let (loaded, loaded_metadata) =
+            load_lora_adapter(init_dir, Some(&model_config), &device)?;
+        loaded_metadata.validate_base_identity(&base_model_sha256, Some(&tokenizer_sha256))?;
+        if loaded_metadata.lora != lora_config {
+            return Err(format!(
+                "initial adapter {} uses a different LoRA config than --lora-* options",
+                init_dir.display()
+            )
+            .into());
+        }
+        if let Some(existing) = existing_config.as_ref() {
+            if let Some(saved_sha) = existing.init_adapter_weights_sha256.as_deref() {
+                if saved_sha != loaded_metadata.weights_sha256 {
+                    return Err(format!(
+                        "initial adapter weights in {} changed since this DPO run started",
+                        init_dir.display()
+                    )
+                    .into());
+                }
+            }
+        }
+        init_adapter_weights_sha256 = Some(loaded_metadata.weights_sha256);
+        reference_adapter = Some(loaded.clone().valid());
+        initial_policy_adapter = Some(loaded);
+    }
+
     let run_config = DpoRunConfig {
         format_version: DPO_RUN_FORMAT_VERSION,
         base_checkpoint: checkpoint_dir.display().to_string(),
@@ -495,12 +573,14 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
         dpo_beta: options.dpo_beta,
         lora: lora_config.clone(),
         model_config: ModelConfigRecord::from_config(&model_config),
+        init_adapter: init_adapter_path
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        init_adapter_weights_sha256: init_adapter_weights_sha256.clone(),
     };
 
-    fs::create_dir_all(&options.output)?;
-    let run_config_path = options.output.join("dpo_run.json");
     if let Some(resume_dir) = options.resume.as_deref() {
-        let existing: DpoRunConfig = serde_json::from_slice(&fs::read(&run_config_path)?)?;
+        let existing = existing_config.as_ref().expect("resume config loaded");
         if !existing.compatible_for_resume(&run_config) {
             return Err(format!(
                 "resume run config in {} does not match current DPO options",
@@ -562,8 +642,10 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
                 optimizer,
             )
         } else {
-            let adapter =
-                LoraAdapter::new(lora_config.clone(), model_config.clone(), &device)?.train();
+            let adapter = match initial_policy_adapter {
+                Some(initial) => initial.train(),
+                None => LoraAdapter::new(lora_config.clone(), model_config.clone(), &device)?.train(),
+            };
             let metadata = new_adapter_metadata(
                 base_model_sha256.clone(),
                 Some(base_identity.clone()),
@@ -604,8 +686,12 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
     let started = Instant::now();
 
     println!(
-        "DPO LoRA: base={} params={} lora_rank={} alpha={} targets={:?} layers={:?} steps={} batch={} seq_len={} lr={} beta={} seed={}",
+        "DPO LoRA: base={} init_adapter={} params={} lora_rank={} alpha={} targets={:?} layers={:?} steps={} batch={} seq_len={} lr={} beta={} seed={}",
         checkpoint_dir.display(),
+        init_adapter_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "base".to_owned()),
         adapter.parameter_count(),
         lora_config.rank,
         lora_config.alpha,
@@ -659,10 +745,11 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
             let rejected_labels = label_tensor(&rejected, &device);
 
             let (loss_tensor, metrics_this) = {
+                let reference = reference_adapter.as_ref();
                 let ref_chosen_logits =
-                    base_model.forward_with_adapter(chosen_input.clone(), None)?;
+                    base_model.forward_with_adapter(chosen_input.clone(), reference)?;
                 let ref_rejected_logits =
-                    base_model.forward_with_adapter(rejected_input.clone(), None)?;
+                    base_model.forward_with_adapter(rejected_input.clone(), reference)?;
                 let ref_chosen_logp =
                     masked_response_logprob(ref_chosen_logits, chosen_labels.clone())?;
                 let ref_rejected_logp =
@@ -834,6 +921,7 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
         final_reward_rejected: Some(final_metrics.reward_rejected),
         final_reward_margin: Some(final_metrics.reward_chosen - final_metrics.reward_rejected),
         dpo_checkpoint: last_checkpoint,
+        init_adapter: run_config.init_adapter.clone(),
         base_model_sha256,
         tokenizer_sha256,
         adapter_parameter_count: adapter.parameter_count(),

@@ -43,6 +43,9 @@ Training options:
   --resume ADAPTER_DIR           Resume from an adapter-NNNNNN checkpoint
   --max-steps N                  Optimizer steps (default 100)
   --batch-size N                 Examples per step (default 4)
+  --micro-batch-size N           Examples per forward/backward, 0 = auto (default 0)
+  --gradient-checkpointing       Recompute activations to save VRAM (default off)
+  --no-gradient-checkpointing    Disable gradient checkpointing (default)
   --max-seq-len N                Max tokens <= model seq_len (default model seq_len)
   --learning-rate F              AdamW learning rate (default 0.0002)
   --weight-decay F               AdamW weight decay (default 0.0)
@@ -82,6 +85,8 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
     let mut resume = None;
     let mut max_steps = 100usize;
     let mut batch_size = 4usize;
+    let mut micro_batch_size = 0usize;
+    let mut gradient_checkpointing = false;
     let mut max_seq_len = 0usize;
     let mut learning_rate = 0.0002f64;
     let mut weight_decay = 0.0f32;
@@ -107,6 +112,14 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
                     .into(),
             );
         }
+        if option == "--gradient-checkpointing" {
+            gradient_checkpointing = true;
+            continue;
+        }
+        if option == "--no-gradient-checkpointing" {
+            gradient_checkpointing = false;
+            continue;
+        }
         let value = iter
             .next()
             .ok_or_else(|| format!("missing value for {option}"))?;
@@ -125,6 +138,7 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
             "--resume" => resume = Some(PathBuf::from(value)),
             "--max-steps" => max_steps = parse_usize(&value)?,
             "--batch-size" => batch_size = parse_usize(&value)?,
+            "--micro-batch-size" => micro_batch_size = parse_usize(&value)?,
             "--max-seq-len" => max_seq_len = parse_usize(&value)?,
             "--learning-rate" | "--lr" => {
                 learning_rate = value
@@ -189,6 +203,15 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
     if validation_interval == 0 {
         return Err("validation interval must be positive".into());
     }
+    if batch_size == 0 {
+        return Err("batch size must be positive".into());
+    }
+    if micro_batch_size > batch_size {
+        return Err(format!(
+            "micro-batch size must be 0 (auto) or in 1..={batch_size}"
+        )
+        .into());
+    }
     let base_checkpoint = base_checkpoint.ok_or("missing --base-checkpoint")?;
     let tokenizer = tokenizer.ok_or("missing --tokenizer")?;
     let data = data.ok_or("missing --data")?;
@@ -205,6 +228,8 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
         resume,
         max_steps,
         batch_size,
+        micro_batch_size,
+        gradient_checkpointing,
         max_seq_len,
         learning_rate,
         weight_decay,
@@ -224,6 +249,8 @@ fn usage_dpo() -> String {
   octox dpo --base-checkpoint DIR --tokenizer FILE --data PREF.jsonl --output DIR [options]
 
 DPO options:
+  --init-adapter ADAPTER_DIR     Start policy from an existing LoRA adapter (e.g. SFT+LoRA);
+                                 it is also frozen as the DPO reference model
   --resume DPO_DIR               Resume from a dpo-NNNNNN checkpoint
   --max-steps N                  Optimizer steps (default 100)
   --batch-size N                 Preference pairs per step (default 4)
@@ -246,7 +273,10 @@ Preference JSONL record:
   {"prompt":"...","chosen":"...","rejected":"..."}
 
 Notes:
-  - Base checkpoint is frozen as reference (no adapter); LoRA is the policy.
+  - Base checkpoint stays frozen; LoRA is the policy.
+  - Without --init-adapter the reference is the bare base model. With
+    --init-adapter the reference is a frozen copy of that initial adapter, so
+    SFT+LoRA -> DPO starts with policy == reference (loss ln 2).
   - Loss is -log sigmoid(beta * ((policy_chosen - policy_rejected)
     - (ref_chosen - ref_rejected))) over masked response-token log-probs.
   - Latest two dpo-NNNNNN checkpoints under OUTPUT/dpo are kept."#
@@ -259,6 +289,7 @@ fn parse_dpo_options(args: Vec<String>) -> AppResult<Option<DpoOptions>> {
     let mut data = None;
     let mut output = None;
     let mut resume = None;
+    let mut init_adapter = None;
     let mut max_steps = 100usize;
     let mut batch_size = 4usize;
     let mut max_seq_len = 0usize;
@@ -298,6 +329,7 @@ fn parse_dpo_options(args: Vec<String>) -> AppResult<Option<DpoOptions>> {
             "--data" => data = Some(PathBuf::from(value)),
             "--output" => output = Some(PathBuf::from(value)),
             "--resume" => resume = Some(PathBuf::from(value)),
+            "--init-adapter" => init_adapter = Some(PathBuf::from(value)),
             "--max-steps" => max_steps = parse_usize(&value)?,
             "--batch-size" => batch_size = parse_usize(&value)?,
             "--max-seq-len" => max_seq_len = parse_usize(&value)?,
@@ -367,6 +399,7 @@ fn parse_dpo_options(args: Vec<String>) -> AppResult<Option<DpoOptions>> {
         data,
         output,
         resume,
+        init_adapter,
         max_steps,
         batch_size,
         max_seq_len,
@@ -670,6 +703,65 @@ pub fn parse_lora_targets(raw: &[String]) -> Result<Vec<TargetModule>, String> {
 }
 
 #[cfg(test)]
+mod sft_cli_tests {
+    use super::parse_sft_options;
+
+    fn args() -> Vec<String> {
+        vec![
+            "--base-checkpoint".into(),
+            "base".into(),
+            "--tokenizer".into(),
+            "tokenizer.json".into(),
+            "--data".into(),
+            "train.jsonl".into(),
+            "--output".into(),
+            "out".into(),
+        ]
+    }
+
+    #[test]
+    fn parses_micro_batch_and_checkpointing_flags() {
+        let options = parse_sft_options(args()).unwrap().unwrap();
+        assert_eq!(options.micro_batch_size, 0);
+        assert!(!options.gradient_checkpointing);
+
+        let mut overrides = args();
+        overrides.extend([
+            "--batch-size".into(),
+            "8".into(),
+            "--micro-batch-size".into(),
+            "2".into(),
+            "--gradient-checkpointing".into(),
+            "--max-steps".into(),
+            "3".into(),
+        ]);
+        let options = parse_sft_options(overrides).unwrap().unwrap();
+        assert_eq!(options.batch_size, 8);
+        assert_eq!(options.micro_batch_size, 2);
+        assert!(options.gradient_checkpointing);
+        assert_eq!(options.max_steps, 3);
+
+        let mut disabled = args();
+        disabled.extend([
+            "--gradient-checkpointing".into(),
+            "--no-gradient-checkpointing".into(),
+        ]);
+        let options = parse_sft_options(disabled).unwrap().unwrap();
+        assert!(!options.gradient_checkpointing);
+
+        let mut oversized = args();
+        oversized.extend([
+            "--batch-size".into(),
+            "4".into(),
+            "--micro-batch-size".into(),
+            "5".into(),
+        ]);
+        let error = parse_sft_options(oversized).unwrap_err().to_string();
+        assert!(error.contains("micro-batch size"), "{error}");
+    }
+}
+
+#[cfg(test)]
 mod dpo_cli_tests {
     use super::parse_dpo_options;
     use std::path::PathBuf;
@@ -697,6 +789,7 @@ mod dpo_cli_tests {
         assert_eq!(options.save_every, 50);
         assert_eq!(options.dpo_beta, 0.1);
         assert_eq!(options.lora.rank, 8);
+        assert!(options.init_adapter.is_none());
 
         let mut overrides = args();
         overrides.extend([
@@ -716,8 +809,14 @@ mod dpo_cli_tests {
             "q,k".into(),
             "--lora-layers".into(),
             "0".into(),
+            "--init-adapter".into(),
+            "target/sft/adapters/adapter-000010".into(),
         ]);
         let options = parse_dpo_options(overrides).unwrap().unwrap();
+        assert_eq!(
+            options.init_adapter,
+            Some(PathBuf::from("target/sft/adapters/adapter-000010"))
+        );
         assert_eq!(options.max_steps, 7);
         assert_eq!(options.batch_size, 2);
         assert_eq!(options.learning_rate, 0.001);

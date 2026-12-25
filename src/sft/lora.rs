@@ -298,6 +298,45 @@ impl LoraLinear {
             .mul_scalar(self.scale)
     }
 
+    /// Projects `[batch * seq_len, in_features]` into aligned sequence blocks,
+    /// matching the LowRank block projection layout used by the uncached
+    /// training attention path. Only the small rank-sized hidden tensor is
+    /// sliced; the LoRA output blocks are never sliced along the sequence.
+    pub fn forward_blocks(
+        &self,
+        input: Tensor<2>,
+        batch: usize,
+        seq_len: usize,
+        block_size: usize,
+    ) -> Vec<Tensor<2>> {
+        let [tokens, in_features] = input.dims();
+        assert_eq!(tokens, batch * seq_len);
+        assert_eq!(in_features, self.in_features);
+        assert!(batch > 0 && seq_len > 0 && block_size > 0);
+        let dropped = self.dropout.forward(input);
+        let hidden = dropped
+            .matmul(self.a.val().transpose())
+            .reshape([batch, seq_len, self.rank]);
+        let b_transposed = self.b.val().transpose();
+        let mut outputs = Vec::new();
+        let mut block_start = 0usize;
+        while block_start < seq_len {
+            let block_end = (block_start + block_size).min(seq_len);
+            let block_len = block_end - block_start;
+            let hidden_block = hidden
+                .clone()
+                .slice([0..batch, block_start..block_end, 0..self.rank])
+                .reshape([batch * block_len, self.rank]);
+            outputs.push(
+                hidden_block
+                    .matmul(b_transposed.clone())
+                    .mul_scalar(self.scale),
+            );
+            block_start = block_end;
+        }
+        outputs
+    }
+
     pub fn values(&self) -> Result<Vec<f32>, String> {
         let mut values = self
             .a

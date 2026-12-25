@@ -327,20 +327,16 @@ impl LowRankTransformer {
         token_ids: Tensor<2, Int>,
         adapter: Option<&LoraAdapter>,
     ) -> Result<(Tensor<3>, Tensor<1>, Vec<Vec<bool>>), LowRankTransformerError> {
-        if adapter.is_none() {
-            return self.forward_uncached_blocks(token_ids);
-        }
-        let mut cache = KvCache::empty(self.blocks.len());
-        let (logits, _, auxiliary_loss, routing) =
-            self.forward_with_hidden_cached(token_ids, adapter, &mut cache)?;
-        Ok((logits, auxiliary_loss, routing))
+        self.forward_uncached_blocks(token_ids, adapter)
     }
 
-    /// Uncached base-model forward for training: projections emit Q/K/V blocks
-    /// directly and attention consumes those blocks without sequence slices.
+    /// Uncached block forward for training: projections (base and optional
+    /// LoRA) emit Q/K/V blocks directly and attention consumes those blocks
+    /// without sequence slices or a KV cache.
     fn forward_uncached_blocks(
         &self,
         token_ids: Tensor<2, Int>,
+        adapter: Option<&LoraAdapter>,
     ) -> Result<(Tensor<3>, Tensor<1>, Vec<Vec<bool>>), LowRankTransformerError> {
         let [batch, seq_len] = token_ids.dims();
         if batch == 0 || seq_len == 0 || seq_len > self.config.seq_len {
@@ -356,9 +352,10 @@ impl LowRankTransformer {
             self.token_embedding.forward(token_ids) + self.position_embedding.forward(position_ids);
         let mut auxiliary_loss = Tensor::<1>::zeros([1], &device);
         let mut active_experts_by_layer = Vec::with_capacity(self.blocks.len());
-        for block in &self.blocks {
+        for (layer_index, block) in self.blocks.iter().enumerate() {
+            let layer_adapter = adapter.and_then(|adapter| adapter.layer(layer_index));
             let (next_hidden, block_auxiliary_loss, active_experts) =
-                block.forward_uncached_blocks(hidden)?;
+                block.forward_uncached_blocks(hidden, layer_adapter)?;
             hidden = next_hidden;
             auxiliary_loss = auxiliary_loss + block_auxiliary_loss;
             active_experts_by_layer.push(active_experts);
@@ -553,6 +550,30 @@ fn apply_matrix_with_adapter(
     })
 }
 
+/// Adds a LoRA projection's aligned sequence blocks to the base Q/K/V blocks.
+/// Base blocks arrive in BF16 from `forward_three_parts_blocks`; the cached
+/// adapter path adds the FP32 LoRA residual before casting to BF16 for
+/// attention, so cast the base block through FP32 here as well to keep both
+/// paths numerically aligned.
+fn add_lora_projection_blocks(
+    base_blocks: Vec<Tensor<2>>,
+    adapter: Option<&LoraLinear>,
+    input: Tensor<2>,
+    batch: usize,
+    seq_len: usize,
+) -> Vec<Tensor<2>> {
+    let Some(lora) = adapter else {
+        return base_blocks;
+    };
+    let deltas = lora.forward_blocks(input, batch, seq_len, TILED_ATTENTION_BLOCK_SIZE);
+    debug_assert_eq!(base_blocks.len(), deltas.len());
+    base_blocks
+        .into_iter()
+        .zip(deltas)
+        .map(|(base, delta)| (base.cast(DType::F32) + delta).cast(DType::BF16))
+        .collect()
+}
+
 #[derive(Module, Debug)]
 pub struct LowRankTransformerBlock {
     pub attention_norm: RmsNorm,
@@ -632,22 +653,45 @@ impl LowRankTransformerBlock {
         })
     }
 
-    /// Uncached block forward for the base training path: Q/K/V are projected
-    /// as sequence blocks and passed straight to block attention, avoiding
-    /// autodiff sequence slices on full-size Q/K/V tensors.
+    /// Uncached block forward for training: Q/K/V (base and optional LoRA) are
+    /// projected as sequence blocks and passed straight to block attention,
+    /// avoiding autodiff sequence slices on full-size Q/K/V tensors.
     pub(crate) fn forward_uncached_blocks(
         &self,
         hidden: Tensor<3>,
+        layer_lora: Option<&LayerLora>,
     ) -> Result<(Tensor<3>, Tensor<1>, Vec<bool>), LowRankTransformerError> {
         let [batch, seq_len, d_model] = hidden.dims();
         let normalized = self.attention_norm.forward(hidden.clone());
+        let normalized_flat = normalized.reshape([batch * seq_len, d_model]);
         let [query_blocks, key_blocks, value_blocks] =
             self.qkv_projection.forward_three_parts_blocks(
-                normalized.reshape([batch * seq_len, d_model]),
+                normalized_flat.clone(),
                 batch,
                 seq_len,
                 TILED_ATTENTION_BLOCK_SIZE,
             )?;
+        let query_blocks = add_lora_projection_blocks(
+            query_blocks,
+            layer_lora.and_then(|layer| layer.get(TargetModule::Q)),
+            normalized_flat.clone(),
+            batch,
+            seq_len,
+        );
+        let key_blocks = add_lora_projection_blocks(
+            key_blocks,
+            layer_lora.and_then(|layer| layer.get(TargetModule::K)),
+            normalized_flat.clone(),
+            batch,
+            seq_len,
+        );
+        let value_blocks = add_lora_projection_blocks(
+            value_blocks,
+            layer_lora.and_then(|layer| layer.get(TargetModule::V)),
+            normalized_flat,
+            batch,
+            seq_len,
+        );
         let to_heads = |blocks: Vec<Tensor<2>>| -> Vec<Tensor<4>> {
             blocks
                 .into_iter()
@@ -668,25 +712,31 @@ impl LowRankTransformerBlock {
         let attention = attention
             .swap_dims(1, 2)
             .reshape([batch * seq_len, d_model]);
-        let attention = self
-            .attention_output
-            .forward(attention)?
-            .reshape([batch, seq_len, d_model]);
+        let attention = apply_matrix_with_adapter(
+            &self.attention_output,
+            layer_lora.and_then(|layer| layer.o.as_ref()),
+            attention,
+        )?
+        .reshape([batch, seq_len, d_model]);
         let hidden = hidden + attention;
 
         let normalized = self.ffn_norm.forward(hidden.clone());
         let flat = normalized.reshape([batch * seq_len, d_model]);
         let (contracted, auxiliary_loss, active_experts) = if self.moe_router.is_some() {
-            self.forward_sparse_moe(flat, None)?
+            self.forward_sparse_moe(flat, layer_lora)?
         } else {
-            let expanded = self
-                .ffn_expand
-                .forward(flat)?
-                .reshape([batch * seq_len, 4 * d_model]);
+            let expanded = apply_matrix_with_adapter(
+                &self.ffn_expand,
+                layer_lora.and_then(|layer| layer.ffn_expand.as_ref()),
+                flat,
+            )?
+            .reshape([batch * seq_len, 4 * d_model]);
             let activated = self.activation.forward(expanded);
-            let contracted = self
-                .ffn_contract
-                .forward(activated.reshape([batch * seq_len, 4 * d_model]))?;
+            let contracted = apply_matrix_with_adapter(
+                &self.ffn_contract,
+                layer_lora.and_then(|layer| layer.ffn_contract.as_ref()),
+                activated.reshape([batch * seq_len, 4 * d_model]),
+            )?;
             (
                 contracted,
                 Tensor::<1>::zeros([1], &hidden.device()),

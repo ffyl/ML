@@ -15,6 +15,7 @@ use octox::models::generation::{
     InferenceRunConfig, greedy_generate_with_adapter, load_adapter_for_checkpoint,
     load_inference_checkpoint,
 };
+use octox::models::inference::KvCache;
 use octox::models::transformer::{LowRankTransformer, LowRankTransformerConfig};
 use octox::sft::adapter::{
     ModelConfigRecord, load_lora_adapter, new_adapter_metadata, retain_latest_checkpoints,
@@ -270,6 +271,8 @@ fn base_sft_options(
         resume: None,
         max_steps,
         batch_size: 2,
+        micro_batch_size: 0,
+        gradient_checkpointing: false,
         max_seq_len: 8,
         learning_rate: 0.01,
         weight_decay: 0.0,
@@ -540,6 +543,62 @@ fn lora_initial_delta_is_zero_and_base_stays_frozen() {
         q.a.val().grad(&grads).is_some(),
         "LoRA A graph must be attached to the loss"
     );
+    for target in TargetModule::ALL {
+        let linear = train_adapter
+            .layer(0)
+            .unwrap()
+            .get(target)
+            .expect("adapter test config targets every projection");
+        assert!(
+            linear.a.val().grad(&grads).is_some(),
+            "LoRA A for {} must receive a gradient",
+            target.as_str()
+        );
+        assert!(
+            linear.b.val().grad(&grads).is_some(),
+            "LoRA B for {} must receive a gradient",
+            target.as_str()
+        );
+    }
+}
+
+#[test]
+fn uncached_adapter_forward_matches_cached_adapter_forward_across_blocks() {
+    let device = Device::cuda(0);
+    let mut config = test_config(false);
+    config.seq_len = 260;
+    config.d_model = 16;
+    config.n_heads = 4;
+    config.d_ff = 64;
+    config.n_layers = 2;
+    let lora = adapter_test_config(2);
+    let model = LowRankTransformer::new_with_lowrank_rank(config.clone(), &device, 2).unwrap();
+    let mut adapter = LoraAdapter::new(lora, config, &device).unwrap();
+    let values = deterministic_adapter_values(adapter.parameter_count());
+    adapter.set_values(&values, &device).unwrap();
+    let adapter = adapter.valid();
+
+    let batch = 2usize;
+    let seq_len = 260usize;
+    let tokens: Vec<i32> = (0..batch * seq_len)
+        .map(|index| ((index * 7 + 3) % 16) as i32)
+        .collect();
+    let input = tensor_tokens(tokens.clone(), [batch, seq_len], &device);
+    let uncached = read_f32(
+        model
+            .forward_with_adapter(input.clone(), Some(&adapter))
+            .unwrap(),
+    );
+    let mut cache = KvCache::empty(model.config().n_layers);
+    let (cached_logits, _, _) = model
+        .forward_cached_with_adapter(input, Some(&adapter), &mut cache)
+        .unwrap();
+    let cached = read_f32(cached_logits);
+    let difference = max_abs_diff(&uncached, &cached);
+    assert!(
+        difference <= 2e-3,
+        "uncached block adapter forward vs cached forward max abs diff {difference} exceeds tolerance"
+    );
 }
 
 #[test]
@@ -801,6 +860,9 @@ fn sft_train_freezes_base_resumes_and_runs_adapter_inference() {
         "1".to_owned(),
         "--batch-size".to_owned(),
         "2".to_owned(),
+        "--micro-batch-size".to_owned(),
+        "2".to_owned(),
+        "--gradient-checkpointing".to_owned(),
         "--max-seq-len".to_owned(),
         "8".to_owned(),
         "--learning-rate".to_owned(),
@@ -1192,6 +1254,7 @@ fn dpo_train_uses_exact_dpo_loss_and_retains_latest_two_checkpoints() {
         data: data_path,
         output: output_dir.clone(),
         resume: None,
+        init_adapter: None,
         max_steps: 4,
         batch_size: 2,
         max_seq_len: 8,
@@ -1241,4 +1304,137 @@ fn dpo_train_uses_exact_dpo_loss_and_retains_latest_two_checkpoints() {
         (first_loss - std::f64::consts::LN_2).abs() < 1e-4,
         "first DPO loss {first_loss} should equal ln(2)"
     );
+}
+
+#[test]
+fn dpo_init_adapter_chains_sft_policy_and_freezes_same_reference() {
+    let dir = TempDir::new("dpo_init_adapter");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let _tokenizer = write_test_tokenizer(&tokenizer_path);
+    let data_path = dir.path().join("preferences.jsonl");
+    write_jsonl(
+        &data_path,
+        &[
+            serde_json::json!({"prompt":"say hello", "chosen":"hello world", "rejected":"done"}),
+            serde_json::json!({"prompt":"answer question", "chosen":"hello world", "rejected":"hello"}),
+            serde_json::json!({"prompt":"say hello", "chosen":"world hello", "rejected":"done"}),
+            serde_json::json!({"prompt":"answer the question", "chosen":"done hello", "rejected":"world"}),
+        ],
+    );
+    let config = test_config(false);
+    let (base_run_dir, _, base_sha) =
+        write_base_checkpoint(dir.path(), "base_dpo_init", &config, 2, &tokenizer_path, 3);
+    let tokenizer_sha = sha256_file(&tokenizer_path).unwrap();
+    let device = Device::cuda(0);
+    let lora = adapter_test_config(2);
+    let mut sft_adapter = LoraAdapter::new(lora.clone(), config.clone(), &device).unwrap();
+    let init_adapter_dir = dir.path().join("sft_out/adapters/adapter-000005");
+    fs::create_dir_all(init_adapter_dir.parent().unwrap()).unwrap();
+    save_test_adapter(
+        &init_adapter_dir,
+        &mut sft_adapter,
+        &base_sha,
+        "base_dpo_init#step-000003",
+        &tokenizer_sha,
+        &config,
+        lora.clone(),
+        &device,
+    );
+    let init_weights = sha256_file(init_adapter_dir.join("adapter.bin")).unwrap();
+
+    let output_dir = dir.path().join("dpo_out");
+    let options = DpoOptions {
+        base_checkpoint: base_run_dir.clone(),
+        tokenizer: tokenizer_path.clone(),
+        data: data_path.clone(),
+        output: output_dir.clone(),
+        resume: None,
+        init_adapter: Some(init_adapter_dir.clone()),
+        max_steps: 1,
+        batch_size: 1,
+        max_seq_len: 8,
+        learning_rate: 0.01,
+        weight_decay: 0.0,
+        beta_2: 0.999,
+        grad_clip: 1.0,
+        seed: 7,
+        save_every: 1,
+        log_every: 1,
+        dpo_beta: 0.1,
+        lora: lora.clone(),
+    };
+    let summary = train_dpo(options.clone()).unwrap();
+    assert_eq!(summary.completed_steps, 1);
+    assert_eq!(
+        summary.init_adapter,
+        Some(init_adapter_dir.display().to_string())
+    );
+    let rows: Vec<serde_json::Value> = fs::read_to_string(output_dir.join("metrics.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let first_loss = rows[0]["dpo_loss"].as_f64().unwrap();
+    assert!(
+        (first_loss - std::f64::consts::LN_2).abs() < 1e-4,
+        "first DPO loss with init adapter {first_loss} should equal ln(2)"
+    );
+
+    let run_config: serde_json::Value =
+        serde_json::from_slice(&fs::read(output_dir.join("dpo_run.json")).unwrap()).unwrap();
+    assert_eq!(
+        run_config["init_adapter"].as_str(),
+        Some(init_adapter_dir.display().to_string().as_str())
+    );
+    assert_eq!(
+        run_config["init_adapter_weights_sha256"].as_str(),
+        Some(init_weights.as_str())
+    );
+
+    // The DPO adapter starts from the SFT weights and is updated by the step.
+    let dpo_checkpoint = output_dir.join("dpo/dpo-000001");
+    let (dpo_adapter, _) =
+        load_lora_adapter(&dpo_checkpoint, Some(&config), &device).unwrap();
+    let saved = serde_json::from_slice::<serde_json::Value>(
+        &fs::read(dpo_checkpoint.join("adapter.json")).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(
+        saved["weights_sha256"].as_str(),
+        Some(init_weights.as_str())
+    );
+    assert!(!dpo_adapter.is_zero_delta().unwrap());
+
+    // Resume without passing --init-adapter reuses the adapter recorded in
+    // dpo_run.json so the frozen reference is identical.
+    let mut resume_options = options.clone();
+    resume_options.resume = Some(dpo_checkpoint);
+    resume_options.init_adapter = None;
+    resume_options.max_steps = 2;
+    let resumed = train_dpo(resume_options).unwrap();
+    assert_eq!(resumed.completed_steps, 2);
+    assert_eq!(
+        resumed.init_adapter,
+        Some(init_adapter_dir.display().to_string())
+    );
+
+    // A different init adapter on resume is rejected.
+    let other_init = dir.path().join("other_adapter");
+    save_test_adapter(
+        &other_init,
+        &mut sft_adapter,
+        &base_sha,
+        "base_dpo_init#step-000003",
+        &tokenizer_sha,
+        &config,
+        lora,
+        &device,
+    );
+    let mut mismatch = options;
+    mismatch.output = output_dir;
+    mismatch.resume = Some(dir.path().join("dpo_out/dpo/dpo-000002"));
+    mismatch.init_adapter = Some(other_init);
+    mismatch.max_steps = 3;
+    let error = train_dpo(mismatch).unwrap_err().to_string();
+    assert!(error.contains("--init-adapter"), "{error}");
 }

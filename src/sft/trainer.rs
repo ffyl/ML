@@ -33,11 +33,50 @@ use super::masked_loss::masked_next_token_loss;
 
 pub const SFT_RUN_FORMAT_VERSION: u32 = 1;
 
-/// Micro-batch size used to bound CUDA activation memory. The effective
-/// optimizer-step batch remains `SftOptions::batch_size`: per-micro gradients
-/// are weighted by their supervised target count so the accumulated objective
-/// is the exact token-weighted mean over the whole effective batch.
-pub const SFT_MICRO_BATCH_SIZE: usize = 1;
+/// Effective optimizer-step batch remains `SftOptions::batch_size`: per-micro
+/// gradients are weighted by their supervised target count so the accumulated
+/// objective is the exact token-weighted mean over the whole effective batch.
+/// `SftOptions::micro_batch_size` controls how many examples are processed at
+/// once; `0` picks the largest size that fits the activation budget below.
+const SFT_MICRO_BATCH_ACTIVATION_BUDGET_BYTES: f64 = 2.0 * 1024.0 * 1024.0 * 1024.0;
+
+fn sft_activation_bytes_per_layer_sample(
+    d_model: usize,
+    d_ff: usize,
+    n_heads: usize,
+    seq_len: usize,
+) -> f64 {
+    let seq = seq_len as f64;
+    let d_model = d_model as f64;
+    let d_ff = d_ff as f64;
+    let n_heads = n_heads as f64;
+    // FFN/attention hidden temporaries plus retained causal attention tiles.
+    4.0 * seq * (d_ff + d_model) * 4.0 + 1.5 * seq * seq * n_heads * 4.0
+}
+
+/// Resolves `requested` (`0` = auto) to a micro-batch size in `1..=batch_size`.
+pub fn resolve_sft_micro_batch_size(
+    requested: usize,
+    batch_size: usize,
+    n_layers: usize,
+    d_model: usize,
+    d_ff: usize,
+    n_heads: usize,
+    seq_len: usize,
+) -> usize {
+    let batch_size = batch_size.max(1);
+    if requested > 0 {
+        return requested.min(batch_size);
+    }
+    let per_sample = sft_activation_bytes_per_layer_sample(d_model, d_ff, n_heads, seq_len)
+        * n_layers.max(1) as f64;
+    if !(per_sample.is_finite() && per_sample > 0.0) {
+        return 1;
+    }
+    (SFT_MICRO_BATCH_ACTIVATION_BUDGET_BYTES / per_sample)
+        .floor()
+        .clamp(1.0, batch_size as f64) as usize
+}
 
 /// Default validation cadence in optimizer steps. Validation also always runs
 /// at the end of each epoch and on the final requested step, matching the
@@ -63,6 +102,11 @@ pub struct SftOptions {
     pub resume: Option<PathBuf>,
     pub max_steps: usize,
     pub batch_size: usize,
+    /// Examples per forward/backward micro-batch; `0` selects automatically
+    /// from the activation budget, up to `batch_size`.
+    pub micro_batch_size: usize,
+    /// Recompute layer activations during backward instead of retaining them.
+    pub gradient_checkpointing: bool,
     pub max_seq_len: usize,
     pub learning_rate: f64,
     pub weight_decay: f32,
@@ -91,6 +135,10 @@ pub struct SftRunConfig {
     pub validation_batches: usize,
     pub seed: u64,
     pub batch_size: usize,
+    #[serde(default)]
+    pub micro_batch_size: usize,
+    #[serde(default)]
+    pub gradient_checkpointing: bool,
     pub max_seq_len: usize,
     pub max_steps: usize,
     pub learning_rate: f64,
@@ -538,6 +586,13 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
     if options.batch_size == 0 {
         return Err("batch_size must be positive".into());
     }
+    if options.micro_batch_size > options.batch_size {
+        return Err(format!(
+            "micro_batch_size must be 0 (auto) or in 1..={}",
+            options.batch_size
+        )
+        .into());
+    }
     if options.save_every == 0 {
         return Err("save_every must be positive".into());
     }
@@ -558,10 +613,14 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
     }
     options.lora.validate()?;
 
-    // Balanced gradient checkpointing trades recomputation for memory: the
-    // forward pass no longer retains every intermediate activation graph node
-    // across all layers (attention scores dominate at batch/seq 8x512).
-    let device = Device::cuda(0).autodiff().gradient_checkpointing();
+    // Gradient checkpointing trades recomputation for memory. It stays
+    // optional because the uncached block path already bounds attention memory
+    // and recomputation is slow; enable it when activation memory is tight.
+    let device = if options.gradient_checkpointing {
+        Device::cuda(0).autodiff().gradient_checkpointing()
+    } else {
+        Device::cuda(0).autodiff()
+    };
     let checkpoint_dir = resolve_checkpoint_dir(&options.base_checkpoint)?;
     let base_checkpoint = load_inference_checkpoint(&checkpoint_dir, &device)?;
     let base_run = base_checkpoint.run.clone();
@@ -583,6 +642,15 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
     }
     let lora_config = options.lora.clone();
     lora_config.validate_for_model(&model_config)?;
+    let micro_batch_size = resolve_sft_micro_batch_size(
+        options.micro_batch_size,
+        options.batch_size,
+        model_config.n_layers,
+        model_config.d_model,
+        model_config.d_ff,
+        model_config.n_heads,
+        max_seq_len,
+    );
     let base_model = base_checkpoint.model.valid();
     // Keep only the inference-mode copy on the device; dropping the loaded
     // autodiff-wrapped model avoids keeping a second set of base weights.
@@ -619,6 +687,8 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         validation_batches: options.validation_batches,
         seed: options.seed,
         batch_size: options.batch_size,
+        micro_batch_size,
+        gradient_checkpointing: options.gradient_checkpointing,
         max_seq_len,
         max_steps: options.max_steps,
         learning_rate: options.learning_rate,
@@ -744,7 +814,7 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
     let started = Instant::now();
 
     println!(
-        "SFT LoRA: base={} params={} lora_rank={} alpha={} targets={:?} layers={:?} steps={} batch={} seq_len={} lr={} seed={} validation_interval={} validation_batches={} (0=full)",
+        "SFT LoRA: base={} params={} lora_rank={} alpha={} targets={:?} layers={:?} steps={} batch={} micro_batch={} checkpointing={} seq_len={} lr={} seed={} validation_interval={} validation_batches={} (0=full)",
         checkpoint_dir.display(),
         adapter.parameter_count(),
         lora_config.rank,
@@ -753,6 +823,8 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         lora_config.target_layers,
         options.max_steps,
         options.batch_size,
+        micro_batch_size,
+        options.gradient_checkpointing,
         max_seq_len,
         options.learning_rate,
         options.seed,
@@ -762,7 +834,6 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
 
     while completed_steps < options.max_steps {
         let step_started = Instant::now();
-        let micro_batch_size = SFT_MICRO_BATCH_SIZE.min(options.batch_size).max(1);
         let micro_batch_count = options.batch_size.div_ceil(micro_batch_size);
         let step_base = position
             .checked_mul(options.batch_size)
@@ -1058,4 +1129,64 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         adapter_parameter_count: adapter.parameter_count(),
         lora_config,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SftRunConfig;
+
+    #[test]
+    fn legacy_run_config_defaults_micro_batch_and_checkpointing() {
+        let legacy = r#"{
+            "format_version": 1,
+            "base_checkpoint": "base",
+            "base_model_sha256": "base-sha",
+            "base_checkpoint_identity": "identity",
+            "tokenizer_path": "tokenizer.json",
+            "tokenizer_sha256": "tok-sha",
+            "data_path": "train.jsonl",
+            "validation_data_path": "validation.jsonl",
+            "validation_interval": 1000,
+            "validation_batches": 32,
+            "seed": 42,
+            "batch_size": 8,
+            "max_seq_len": 512,
+            "max_steps": 2000,
+            "learning_rate": 0.0002,
+            "weight_decay": 0.01,
+            "beta_2": 0.999,
+            "grad_clip": 1.0,
+            "save_every": 1000,
+            "log_every": 10,
+            "moe_aux_loss_coefficient": 0.0,
+            "lora": {
+                "rank": 8,
+                "alpha": 16.0,
+                "dropout": 0.05,
+                "target_modules": ["q", "k", "v", "o", "ffn_expand", "ffn_contract"],
+                "target_layers": null
+            },
+            "model_config": {
+                "vocab_size": 8192,
+                "d_model": 2048,
+                "n_heads": 32,
+                "seq_len": 512,
+                "d_ff": 8192,
+                "n_layers": 8,
+                "pad_token_id": 0,
+                "tie_weights": true,
+                "moe_enabled": false,
+                "moe_experts": 4,
+                "moe_start_layer": 0
+            }
+        }"#;
+        let legacy: SftRunConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(legacy.micro_batch_size, 0);
+        assert!(!legacy.gradient_checkpointing);
+
+        let mut tuned = legacy.clone();
+        tuned.micro_batch_size = 2;
+        tuned.gradient_checkpointing = true;
+        assert!(legacy.compatible_for_resume(&tuned));
+    }
 }
