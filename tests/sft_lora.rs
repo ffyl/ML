@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use burn::module::Module;
+use burn::module::{Module, Param};
 use burn::prelude::*;
 use burn::tensor::{Int, TensorData};
 use tokenizers::Tokenizer;
@@ -23,7 +23,7 @@ use octox::sft::adapter::{
 };
 use octox::sft::cli::{run_generate_args, run_sft_args};
 use octox::sft::dataset::{SftDataset, build_example, collate_batch, encode_record};
-use octox::sft::dpo::{DpoOptions, train_dpo};
+use octox::sft::dpo::{DPO_DEFAULT_VALIDATION_INTERVAL, DpoOptions, train_dpo};
 use octox::sft::lora::{LoraAdapter, LoraConfig, TargetModule};
 use octox::sft::masked_loss::{IGNORE_INDEX, masked_next_token_loss};
 use octox::sft::merge::merge_adapter_checkpoint;
@@ -177,9 +177,30 @@ fn write_base_checkpoint(
     tokenizer_path: &Path,
     step: usize,
 ) -> (PathBuf, PathBuf, String) {
+    write_base_checkpoint_with(
+        root,
+        name,
+        config,
+        lowrank_rank,
+        tokenizer_path,
+        step,
+        |_, _| {},
+    )
+}
+
+fn write_base_checkpoint_with(
+    root: &Path,
+    name: &str,
+    config: &LowRankTransformerConfig,
+    lowrank_rank: usize,
+    tokenizer_path: &Path,
+    step: usize,
+    prepare: impl FnOnce(&mut LowRankTransformer, &Device),
+) -> (PathBuf, PathBuf, String) {
     let device = Device::cuda(0);
-    let model =
+    let mut model =
         LowRankTransformer::new_with_lowrank_rank(config.clone(), &device, lowrank_rank).unwrap();
+    prepare(&mut model, &device);
     let run_dir = root.join(name);
     let checkpoint_dir = run_dir.join(format!("checkpoint-{step:06}"));
     fs::create_dir_all(&checkpoint_dir).unwrap();
@@ -267,6 +288,8 @@ fn base_sft_options(
         validation_data: None,
         validation_interval: SFT_DEFAULT_VALIDATION_INTERVAL,
         validation_batches: 0,
+        epochs: 0,
+        early_stop_patience: 0,
         output: output_dir.to_path_buf(),
         resume: None,
         max_steps,
@@ -901,6 +924,8 @@ fn sft_train_freezes_base_resumes_and_runs_adapter_inference() {
         "say hello".to_owned(),
         "--max-new-tokens".to_owned(),
         "3".to_owned(),
+        "--prompt-format".to_owned(),
+        "raw".to_owned(),
     ])
     .unwrap();
 
@@ -1022,13 +1047,31 @@ fn moe_shared_ffn_merge_matches() {
     let tokenizer_sha = sha256_file(&tokenizer_path).unwrap();
     let config = test_config(true);
     let base_rank = 2;
-    let (_, base_checkpoint_dir, base_sha) = write_base_checkpoint(
+    // Deterministically route every token to the extra expert (index 1) so the
+    // shared extra-expert FFN LoRA path is always exercised regardless of the
+    // random router initialization.
+    let (_, base_checkpoint_dir, base_sha) = write_base_checkpoint_with(
         dir.path(),
         "moe_base",
         &config,
         base_rank,
         &tokenizer_path,
         3,
+        |model, device| {
+            let d_model = model.config().d_model;
+            for block in &mut model.blocks {
+                if let Some(router) = block.moe_router.as_mut() {
+                    router.weight = Param::from_tensor(Tensor::from_data(
+                        TensorData::new(vec![0.0f32; d_model * 2], [d_model, 2]),
+                        device,
+                    ));
+                    router.bias = Some(Param::from_tensor(Tensor::from_data(
+                        TensorData::new(vec![-100.0f32, 100.0], [2]),
+                        device,
+                    )));
+                }
+            }
+        },
     );
     let device = Device::cuda(0);
     let base = load_inference_checkpoint(&base_checkpoint_dir, &device).unwrap();
@@ -1047,33 +1090,15 @@ fn moe_shared_ffn_merge_matches() {
         &device,
     );
 
-    // Find a deterministic input for which both experts receive tokens so the
-    // shared extra-expert FFN LoRA path is exercised by the equivalence check.
-    let patterns: Vec<Vec<i32>> = vec![
-        vec![2, 4, 5, 3, 4, 5, 4, 5],
-        vec![2, 4, 5, 6, 7, 4, 5, 3],
-        vec![2, 4, 4, 4, 5, 5, 5, 3],
-        vec![2, 5, 4, 5, 4, 5, 4, 3],
-        vec![2, 4, 5, 3, 3, 4, 5, 4],
-        vec![2, 7, 6, 4, 5, 3, 4, 5],
-    ];
-    let mut selected: Option<Vec<i32>> = None;
-    for pattern in patterns {
-        let input = tensor_tokens(pattern.clone(), [1, 8], &device);
-        let (_, _, routing) = base
-            .model
-            .forward_with_adapter_aux_loss_and_routing(input, None)
-            .unwrap();
-        if routing
-            .first()
-            .is_some_and(|active| active.len() == 2 && active[0] && active[1])
-        {
-            selected = Some(pattern);
-            break;
-        }
-    }
-    let input_values = selected.expect("no test input routed tokens to both MoE experts");
-    let input = tensor_tokens(input_values.clone(), [1, 8], &device);
+    let input = tensor_tokens(vec![2, 4, 5, 3, 4, 5, 4, 5], [1, 8], &device);
+    let (_, _, routing) = base
+        .model
+        .forward_with_adapter_aux_loss_and_routing(input.clone(), None)
+        .unwrap();
+    assert!(
+        routing.first().is_some_and(|active| active.len() == 2 && active[1]),
+        "extra MoE expert must be active, routing={routing:?}"
+    );
 
     let merged_dir = dir.path().join("moe_merged");
     let merged =
@@ -1252,9 +1277,14 @@ fn dpo_train_uses_exact_dpo_loss_and_retains_latest_two_checkpoints() {
         base_checkpoint: base_run_dir,
         tokenizer: tokenizer_path,
         data: data_path,
+        validation_data: None,
+        validation_interval: DPO_DEFAULT_VALIDATION_INTERVAL,
+        validation_batches: 0,
+        early_stop_patience: 0,
         output: output_dir.clone(),
         resume: None,
         init_adapter: None,
+        epochs: 0,
         max_steps: 4,
         batch_size: 2,
         max_seq_len: 8,
@@ -1347,9 +1377,14 @@ fn dpo_init_adapter_chains_sft_policy_and_freezes_same_reference() {
         base_checkpoint: base_run_dir.clone(),
         tokenizer: tokenizer_path.clone(),
         data: data_path.clone(),
+        validation_data: None,
+        validation_interval: DPO_DEFAULT_VALIDATION_INTERVAL,
+        validation_batches: 0,
+        early_stop_patience: 0,
         output: output_dir.clone(),
         resume: None,
         init_adapter: Some(init_adapter_dir.clone()),
+        epochs: 0,
         max_steps: 1,
         batch_size: 1,
         max_seq_len: 8,
@@ -1437,4 +1472,416 @@ fn dpo_init_adapter_chains_sft_policy_and_freezes_same_reference() {
     mismatch.max_steps = 3;
     let error = train_dpo(mismatch).unwrap_err().to_string();
     assert!(error.contains("--init-adapter"), "{error}");
+}
+
+#[test]
+fn sft_epochs_override_max_steps_and_track_best_checkpoint() {
+    let dir = TempDir::new("sft_epochs_best");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let _tokenizer = write_test_tokenizer(&tokenizer_path);
+    let config = test_config(false);
+    let (base_run_dir, _, _) = write_base_checkpoint(
+        dir.path(),
+        "base_epochs",
+        &config,
+        2,
+        &tokenizer_path,
+        3,
+    );
+    let data_path = dir.path().join("data.jsonl");
+    let mut records = standard_records();
+    records.push(serde_json::json!({"instruction": "extra sample", "output": "done"}));
+    write_jsonl(&data_path, &records);
+    let validation_path = dir.path().join("validation.jsonl");
+    write_jsonl(&validation_path, &standard_records()[..2]);
+    let output_dir = dir.path().join("out");
+    // 5 records / batch 2 = 3 steps per epoch including the final partial batch;
+    // epochs=2 overrides max_steps=1.
+    let mut options = base_sft_options(&base_run_dir, &tokenizer_path, &data_path, &output_dir, 1);
+    options.epochs = 2;
+    options.validation_data = Some(validation_path);
+    options.validation_interval = 1;
+    options.validation_batches = 1;
+    options.save_every = 1;
+    let summary = train_sft(options).unwrap();
+    assert_eq!(summary.completed_steps, 6);
+    assert!(!summary.early_stopped);
+    let best = summary.best_checkpoint.clone().unwrap();
+    assert_eq!(summary.adapter_checkpoint, best);
+    let best_path = PathBuf::from(&best);
+    assert!(best_path.starts_with(output_dir.join("best")));
+    assert!(best_path.join("adapter.json").is_file());
+    assert!(best_path.join("optimizer.bpk").is_file());
+    assert!(summary.best_validation_loss.unwrap().is_finite());
+    let best_entries: Vec<String> = fs::read_dir(output_dir.join("best"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(best_entries.len(), 1, "best retention keeps one snapshot");
+    let run: serde_json::Value =
+        serde_json::from_slice(&fs::read(output_dir.join("sft_run.json")).unwrap()).unwrap();
+    assert_eq!(run["epochs"], 2);
+    assert_eq!(run["max_steps"], 6);
+    assert_eq!(run["early_stop_patience"], 0);
+    let rows: Vec<serde_json::Value> = fs::read_to_string(output_dir.join("metrics.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|row| row["validation_loss"].as_f64().is_some()));
+}
+
+#[test]
+fn sft_early_stop_on_validation_plateau_uses_best_checkpoint() {
+    let dir = TempDir::new("sft_early_stop");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let _tokenizer = write_test_tokenizer(&tokenizer_path);
+    let config = test_config(false);
+    let (base_run_dir, _, _) = write_base_checkpoint(
+        dir.path(),
+        "base_es",
+        &config,
+        2,
+        &tokenizer_path,
+        3,
+    );
+    let data_path = dir.path().join("data.jsonl");
+    write_jsonl(&data_path, &standard_records());
+    let validation_path = dir.path().join("validation.jsonl");
+    write_jsonl(&validation_path, &standard_records()[..1]);
+    let output_dir = dir.path().join("out");
+    let mut options = base_sft_options(&base_run_dir, &tokenizer_path, &data_path, &output_dir, 6);
+    options.validation_data = Some(validation_path);
+    options.validation_interval = 1;
+    options.validation_batches = 1;
+    options.early_stop_patience = 1;
+    // Negligible updates keep validation loss identical to the first check, so
+    // the second validation is not an improvement and patience=1 stops the run.
+    options.learning_rate = 1e-12;
+    let summary = train_sft(options).unwrap();
+    assert!(summary.early_stopped);
+    assert_eq!(summary.completed_steps, 2);
+    let best = summary.best_checkpoint.clone().unwrap();
+    assert!(best.ends_with("adapter-000001"), "best was {best}");
+    assert_eq!(summary.adapter_checkpoint, best);
+    assert_eq!(summary.best_validation_step, Some(1));
+    assert!(validate_early_stop_config().is_err());
+}
+
+fn validate_early_stop_config() -> Result<(), String> {
+    // Early stopping without validation data is rejected by the trainer.
+    let dir = TempDir::new("sft_early_stop_invalid");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let _tokenizer = write_test_tokenizer(&tokenizer_path);
+    let config = test_config(false);
+    let (base_run_dir, _, _) =
+        write_base_checkpoint(dir.path(), "base_es_invalid", &config, 2, &tokenizer_path, 3);
+    let data_path = dir.path().join("data.jsonl");
+    write_jsonl(&data_path, &standard_records());
+    let output_dir = dir.path().join("out");
+    let mut options =
+        base_sft_options(&base_run_dir, &tokenizer_path, &data_path, &output_dir, 2);
+    options.early_stop_patience = 1;
+    train_sft(options).map(|_| ()).map_err(|error| error.to_string())
+}
+
+#[test]
+fn dpo_epochs_validation_and_best_checkpoint() {
+    let dir = TempDir::new("dpo_epochs_best");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let _tokenizer = write_test_tokenizer(&tokenizer_path);
+    let data_path = dir.path().join("preferences.jsonl");
+    let pairs = [
+        serde_json::json!({"prompt":"say hello", "chosen":"hello world", "rejected":"done"}),
+        serde_json::json!({"prompt":"answer question", "chosen":"hello world", "rejected":"hello"}),
+        serde_json::json!({"prompt":"say hello", "chosen":"world hello", "rejected":"done"}),
+        serde_json::json!({"prompt":"answer the question", "chosen":"done hello", "rejected":"world"}),
+        serde_json::json!({"prompt":"say hello", "chosen":"hello hello", "rejected":"world"}),
+    ];
+    write_jsonl(&data_path, &pairs);
+    let validation_path = dir.path().join("validation.jsonl");
+    write_jsonl(&validation_path, &pairs[..2]);
+    let config = test_config(false);
+    let (base_run_dir, _, _) = write_base_checkpoint(
+        dir.path(),
+        "base_dpo_epochs",
+        &config,
+        2,
+        &tokenizer_path,
+        3,
+    );
+    let output_dir = dir.path().join("dpo_out");
+    // 5 pairs / batch 2 = 3 steps per epoch including the final partial batch;
+    // epochs=2 overrides max_steps=1.
+    let options = DpoOptions {
+        base_checkpoint: base_run_dir,
+        tokenizer: tokenizer_path,
+        data: data_path,
+        validation_data: Some(validation_path),
+        validation_interval: 1,
+        validation_batches: 1,
+        early_stop_patience: 0,
+        output: output_dir.clone(),
+        resume: None,
+        init_adapter: None,
+        epochs: 2,
+        max_steps: 1,
+        batch_size: 2,
+        max_seq_len: 8,
+        learning_rate: 0.01,
+        weight_decay: 0.0,
+        beta_2: 0.999,
+        grad_clip: 1.0,
+        seed: 7,
+        save_every: 1,
+        log_every: 1,
+        dpo_beta: 0.1,
+        lora: adapter_test_config(2),
+    };
+    let summary = train_dpo(options).unwrap();
+    assert_eq!(summary.completed_steps, 6);
+    assert!(!summary.early_stopped);
+    assert!(summary.validation_loss.unwrap().is_finite());
+    assert!(summary.validation_accuracy.unwrap() >= 0.0);
+    assert!(summary.best_validation_loss.unwrap().is_finite());
+    let best = summary.best_checkpoint.clone().unwrap();
+    assert_eq!(summary.dpo_checkpoint, best);
+    let best_path = PathBuf::from(&best);
+    assert!(best_path.starts_with(output_dir.join("best")));
+    assert!(best_path.join("adapter.json").is_file());
+    assert!(best_path.join("optimizer.bpk").is_file());
+    let best_entries: Vec<String> = fs::read_dir(output_dir.join("best"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(best_entries.len(), 1, "best retention keeps one snapshot");
+    let run: serde_json::Value =
+        serde_json::from_slice(&fs::read(output_dir.join("dpo_run.json")).unwrap()).unwrap();
+    assert_eq!(run["epochs"], 2);
+    assert_eq!(run["max_steps"], 6);
+    assert_eq!(run["validation_interval"], 1);
+    assert_eq!(run["validation_batches"], 1);
+    let rows: Vec<serde_json::Value> = fs::read_to_string(output_dir.join("metrics.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|row| row["validation_loss"].as_f64().is_some()));
+    assert!(rows.iter().all(|row| row["validation_accuracy"].as_f64().is_some()));
+}
+
+#[test]
+fn dpo_early_stop_on_validation_plateau_uses_best_checkpoint() {
+    let dir = TempDir::new("dpo_early_stop");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let _tokenizer = write_test_tokenizer(&tokenizer_path);
+    let data_path = dir.path().join("preferences.jsonl");
+    let pairs = [
+        serde_json::json!({"prompt":"say hello", "chosen":"hello world", "rejected":"done"}),
+        serde_json::json!({"prompt":"answer question", "chosen":"hello world", "rejected":"hello"}),
+        serde_json::json!({"prompt":"say hello", "chosen":"world hello", "rejected":"done"}),
+        serde_json::json!({"prompt":"answer the question", "chosen":"done hello", "rejected":"world"}),
+    ];
+    write_jsonl(&data_path, &pairs);
+    let validation_path = dir.path().join("validation.jsonl");
+    write_jsonl(&validation_path, &pairs[..1]);
+    let config = test_config(false);
+    let (base_run_dir, _, _) = write_base_checkpoint(
+        dir.path(),
+        "base_dpo_es",
+        &config,
+        2,
+        &tokenizer_path,
+        3,
+    );
+    let output_dir = dir.path().join("dpo_out");
+    let options = DpoOptions {
+        base_checkpoint: base_run_dir,
+        tokenizer: tokenizer_path,
+        data: data_path,
+        validation_data: Some(validation_path),
+        validation_interval: 1,
+        validation_batches: 1,
+        early_stop_patience: 1,
+        output: output_dir.clone(),
+        resume: None,
+        init_adapter: None,
+        epochs: 0,
+        max_steps: 6,
+        batch_size: 2,
+        max_seq_len: 8,
+        learning_rate: 1e-12,
+        weight_decay: 0.0,
+        beta_2: 0.999,
+        grad_clip: 1.0,
+        seed: 7,
+        save_every: 1,
+        log_every: 1,
+        dpo_beta: 0.1,
+        lora: adapter_test_config(2),
+    };
+    let summary = train_dpo(options).unwrap();
+    assert!(summary.early_stopped);
+    assert_eq!(summary.completed_steps, 2);
+    let best = summary.best_checkpoint.clone().unwrap();
+    assert!(best.ends_with("dpo-000001"), "best was {best}");
+    assert_eq!(summary.dpo_checkpoint, best);
+    assert_eq!(summary.best_validation_step, Some(1));
+
+    // Early stopping without validation data is rejected.
+    let mut invalid = DpoOptions {
+        base_checkpoint: dir.path().join("base_dpo_es"),
+        tokenizer: dir.path().join("tokenizer.json"),
+        data: dir.path().join("preferences.jsonl"),
+        validation_data: None,
+        validation_interval: 100,
+        validation_batches: 0,
+        early_stop_patience: 1,
+        output: dir.path().join("dpo_out_invalid"),
+        resume: None,
+        init_adapter: None,
+        epochs: 0,
+        max_steps: 2,
+        batch_size: 2,
+        max_seq_len: 8,
+        learning_rate: 0.01,
+        weight_decay: 0.0,
+        beta_2: 0.999,
+        grad_clip: 1.0,
+        seed: 7,
+        save_every: 1,
+        log_every: 1,
+        dpo_beta: 0.1,
+        lora: adapter_test_config(2),
+    };
+    invalid.validation_interval = 0;
+    let error = train_dpo(invalid).unwrap_err().to_string();
+    assert!(error.contains("validation_interval"), "{error}");
+}
+
+#[test]
+fn sft_resume_saves_final_checkpoint_and_keeps_previous_best() {
+    let dir = TempDir::new("sft_resume_best");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let _tokenizer = write_test_tokenizer(&tokenizer_path);
+    let config = test_config(false);
+    let (base_run_dir, _, _) = write_base_checkpoint(
+        dir.path(),
+        "base_resume_best",
+        &config,
+        2,
+        &tokenizer_path,
+        3,
+    );
+    let data_path = dir.path().join("data.jsonl");
+    write_jsonl(&data_path, &standard_records());
+    let validation_path = dir.path().join("validation.jsonl");
+    write_jsonl(&validation_path, &standard_records()[..1]);
+    let output_dir = dir.path().join("out");
+
+    let mut first_options =
+        base_sft_options(&base_run_dir, &tokenizer_path, &data_path, &output_dir, 1);
+    first_options.validation_data = Some(validation_path.clone());
+    first_options.validation_interval = 1;
+    first_options.validation_batches = 1;
+    first_options.learning_rate = 1e-12;
+    let first = train_sft(first_options).unwrap();
+    assert_eq!(first.completed_steps, 1);
+    let first_best = first.best_checkpoint.clone().unwrap();
+    assert_eq!(first.adapter_checkpoint, first_best);
+    assert!(output_dir.join("adapters/adapter-000001").is_dir());
+
+    // Resume between save intervals with a validation plateau: the run must
+    // keep returning the previous best snapshot AND still save the final
+    // adapter at step 2 before stopping early.
+    let mut resume_options =
+        base_sft_options(&base_run_dir, &tokenizer_path, &data_path, &output_dir, 3);
+    resume_options.resume = Some(output_dir.join("adapters/adapter-000001"));
+    resume_options.validation_data = Some(validation_path);
+    resume_options.validation_interval = 1;
+    resume_options.validation_batches = 1;
+    resume_options.early_stop_patience = 1;
+    resume_options.save_every = 100;
+    resume_options.learning_rate = 1e-12;
+    let resumed = train_sft(resume_options).unwrap();
+    assert!(resumed.early_stopped);
+    assert_eq!(resumed.completed_steps, 2);
+    assert_eq!(resumed.best_validation_step, Some(1));
+    assert_eq!(resumed.best_checkpoint.as_deref(), Some(first_best.as_str()));
+    assert_eq!(resumed.adapter_checkpoint, first_best);
+    let final_checkpoint = output_dir.join("adapters/adapter-000002");
+    assert!(final_checkpoint.join("adapter.json").is_file());
+    assert!(final_checkpoint.join("optimizer.bpk").is_file());
+}
+
+#[test]
+fn dpo_resume_saves_final_checkpoint_and_keeps_previous_best() {
+    let dir = TempDir::new("dpo_resume_best");
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let _tokenizer = write_test_tokenizer(&tokenizer_path);
+    let data_path = dir.path().join("preferences.jsonl");
+    let pairs = [
+        serde_json::json!({"prompt":"say hello", "chosen":"hello world", "rejected":"done"}),
+        serde_json::json!({"prompt":"answer question", "chosen":"hello world", "rejected":"hello"}),
+    ];
+    write_jsonl(&data_path, &pairs);
+    let validation_path = dir.path().join("validation.jsonl");
+    write_jsonl(&validation_path, &pairs[..1]);
+    let config = test_config(false);
+    let (base_run_dir, _, _) = write_base_checkpoint(
+        dir.path(),
+        "base_dpo_resume_best",
+        &config,
+        2,
+        &tokenizer_path,
+        3,
+    );
+    let output_dir = dir.path().join("dpo_out");
+    let options = |max_steps: usize, resume: Option<PathBuf>, save_every: usize| DpoOptions {
+        base_checkpoint: base_run_dir.clone(),
+        tokenizer: tokenizer_path.clone(),
+        data: data_path.clone(),
+        validation_data: Some(validation_path.clone()),
+        validation_interval: 1,
+        validation_batches: 1,
+        early_stop_patience: if save_every == 100 { 1 } else { 0 },
+        output: output_dir.clone(),
+        resume,
+        init_adapter: None,
+        epochs: 0,
+        max_steps,
+        batch_size: 2,
+        max_seq_len: 8,
+        learning_rate: 1e-12,
+        weight_decay: 0.0,
+        beta_2: 0.999,
+        grad_clip: 1.0,
+        seed: 7,
+        save_every,
+        log_every: 1,
+        dpo_beta: 0.1,
+        lora: adapter_test_config(2),
+    };
+    let first = train_dpo(options(1, None, 1)).unwrap();
+    assert_eq!(first.completed_steps, 1);
+    let first_best = first.best_checkpoint.clone().unwrap();
+    assert_eq!(first.dpo_checkpoint, first_best);
+    assert!(output_dir.join("dpo/dpo-000001").is_dir());
+
+    let resumed = train_dpo(options(
+        3,
+        Some(output_dir.join("dpo/dpo-000001")),
+        100,
+    ))
+    .unwrap();
+    assert!(resumed.early_stopped);
+    assert_eq!(resumed.completed_steps, 2);
+    assert_eq!(resumed.best_validation_step, Some(1));
+    assert_eq!(resumed.best_checkpoint.as_deref(), Some(first_best.as_str()));
+    assert_eq!(resumed.dpo_checkpoint, first_best);
+    let final_checkpoint = output_dir.join("dpo/dpo-000002");
+    assert!(final_checkpoint.join("adapter.json").is_file());
+    assert!(final_checkpoint.join("optimizer.bpk").is_file());
 }

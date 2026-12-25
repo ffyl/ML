@@ -14,7 +14,10 @@ use sha2::{Digest, Sha256};
 use tokenizers::{Tokenizer, pre_tokenizers::byte_level::ByteLevel};
 
 use crate::data::wiki::DatasetManifest;
-use crate::models::inference::{KvCache, MtpHead, speculative_generate_with_adapter};
+use crate::models::inference::{
+    KvCache, MtpHead, speculative_generate_with_adapter_with_options,
+};
+use crate::models::stop_conditions::{StopMonitor, StopOptions, StopReason};
 use crate::sft::adapter::{AdapterMetadata, load_lora_adapter};
 use crate::sft::lora::LoraAdapter;
 
@@ -27,6 +30,7 @@ pub struct GreedyGeneration {
     pub token_ids: Vec<u32>,
     pub text: String,
     pub stopped_on_eos: bool,
+    pub stop_reason: StopReason,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -158,6 +162,7 @@ pub struct ComparedGeneration {
     pub generated_text: String,
     pub generated_token_ids: Vec<u32>,
     pub stopped_on_eos: bool,
+    pub stop_reason: StopReason,
 }
 
 pub fn load_inference_checkpoint(
@@ -339,8 +344,39 @@ pub fn greedy_generate_with_adapter(
     eos_token_id: u32,
     device: &Device,
 ) -> GenerationResult<GreedyGeneration> {
+    greedy_generate_with_adapter_and_options(
+        model,
+        adapter,
+        tokenizer,
+        prompt,
+        max_new_tokens,
+        max_sequence_len,
+        pad_token_id,
+        bos_token_id,
+        eos_token_id,
+        device,
+        StopOptions::default(),
+    )
+}
+
+/// Same as [`greedy_generate_with_adapter`] with explicit stop-condition
+/// options (code-mode brace completion).
+#[allow(clippy::too_many_arguments)]
+pub fn greedy_generate_with_adapter_and_options(
+    model: &LowRankTransformer,
+    adapter: Option<&LoraAdapter>,
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    max_new_tokens: usize,
+    max_sequence_len: usize,
+    pad_token_id: u32,
+    bos_token_id: u32,
+    eos_token_id: u32,
+    device: &Device,
+    stop_options: StopOptions,
+) -> GenerationResult<GreedyGeneration> {
     let mtp = MtpHead::from_transformer(model, device);
-    speculative_generate_with_adapter(
+    speculative_generate_with_adapter_with_options(
         model,
         adapter,
         &mtp,
@@ -353,6 +389,7 @@ pub fn greedy_generate_with_adapter(
         bos_token_id,
         eos_token_id,
         device,
+        stop_options,
     )
 }
 
@@ -371,6 +408,35 @@ pub fn greedy_generate_with_adapter_cached(
     bos_token_id: u32,
     eos_token_id: u32,
     device: &Device,
+) -> GenerationResult<GreedyGeneration> {
+    greedy_generate_with_adapter_cached_and_options(
+        model,
+        adapter,
+        tokenizer,
+        prompt,
+        max_new_tokens,
+        max_sequence_len,
+        pad_token_id,
+        bos_token_id,
+        eos_token_id,
+        device,
+        StopOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn greedy_generate_with_adapter_cached_and_options(
+    model: &LowRankTransformer,
+    adapter: Option<&LoraAdapter>,
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    max_new_tokens: usize,
+    max_sequence_len: usize,
+    pad_token_id: u32,
+    bos_token_id: u32,
+    eos_token_id: u32,
+    device: &Device,
+    stop_options: StopOptions,
 ) -> GenerationResult<GreedyGeneration> {
     let vocabulary_size = tokenizer.get_vocab_size(true);
     if vocabulary_size == 0
@@ -403,7 +469,8 @@ pub fn greedy_generate_with_adapter_cached(
         Tensor::<3, Bool>::from_data(TensorData::new(pad_mask, [1, 1, vocabulary_size]), device);
     let inference_model = model.valid();
     let mut token_ids = Vec::with_capacity(max_new_tokens);
-    let mut stopped_on_eos = false;
+    let mut stop_reason = StopReason::MaxTokens;
+    let mut monitor = StopMonitor::new(stop_options, prompt);
 
     if max_new_tokens > 0 {
         let prompt_len = context.len();
@@ -440,14 +507,25 @@ pub fn greedy_generate_with_adapter_cached(
                 return Err("PAD token was selected despite being masked from generation".into());
             }
             if next_token == eos_token_id {
-                stopped_on_eos = true;
+                stop_reason = StopReason::Eos;
+                break;
+            }
+            token_ids.push(next_token);
+            let tentative_text = decode_human_readable(tokenizer, &token_ids)?;
+            if let Some(reason) = monitor.observe(
+                next_token,
+                eos_token_id,
+                &token_ids,
+                &tentative_text,
+                max_new_tokens,
+            ) {
+                if matches!(reason, StopReason::Whitespace | StopReason::Repeat) {
+                    token_ids.pop();
+                }
+                stop_reason = reason;
                 break;
             }
             context.push(next_token);
-            token_ids.push(next_token);
-            if token_ids.len() >= max_new_tokens {
-                break;
-            }
             let step_tensor = Tensor::<2, Int>::from_data(
                 TensorData::new(vec![next_token as i32], [1, 1]),
                 device,
@@ -466,7 +544,8 @@ pub fn greedy_generate_with_adapter_cached(
     Ok(GreedyGeneration {
         token_ids,
         text,
-        stopped_on_eos,
+        stopped_on_eos: stop_reason == StopReason::Eos,
+        stop_reason,
     })
 }
 
@@ -507,6 +586,7 @@ pub fn compare_fixed_prompts(
                 generated_text: generation.text,
                 generated_token_ids: generation.token_ids,
                 stopped_on_eos: generation.stopped_on_eos,
+                stop_reason: generation.stop_reason,
             });
         }
         comparisons.push(CheckpointGenerationComparison {

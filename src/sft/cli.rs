@@ -11,13 +11,16 @@ use burn::prelude::Device;
 
 use crate::data::wiki::{BOS_ID, EOS_ID};
 use crate::models::generation::{
-    greedy_generate_with_adapter, load_adapter_for_checkpoint, load_inference_checkpoint,
+    greedy_generate_with_adapter_and_options, load_adapter_for_checkpoint,
+    load_inference_checkpoint,
 };
+use crate::models::stop_conditions::StopOptions;
 use crate::models::release::load_release_package;
 
-use super::dpo::{DpoOptions, train_dpo};
+use super::dpo::{DPO_DEFAULT_VALIDATION_INTERVAL, DpoOptions, train_dpo};
 use super::lora::{LoraConfig, TargetModule};
 use super::merge::merge_adapter_checkpoint;
+use super::prompt::{PromptFormat, code_mode_enabled, format_inference_prompt};
 use super::trainer::{
     SFT_DEFAULT_VALIDATION_INTERVAL, SftOptions, load_sft_tokenizer, resolve_checkpoint_dir,
     train_sft,
@@ -41,7 +44,10 @@ Training options:
                                  also runs at each epoch end and final step)
   --validation-batches N         Validation batches per check, 0 = full split (default 0)
   --resume ADAPTER_DIR           Resume from an adapter-NNNNNN checkpoint
-  --max-steps N                  Optimizer steps (default 100)
+  --max-steps N                  Optimizer steps when --epochs 0 (default 100)
+  --epochs N                     Train for N full dataset epochs; >0 overrides --max-steps (default 0)
+  --early-stop-patience N        Stop after N validations without best-loss improvement,
+                                 0 = off (requires --validation-data; default 0)
   --batch-size N                 Examples per step (default 4)
   --micro-batch-size N           Examples per forward/backward, 0 = auto (default 0)
   --gradient-checkpointing       Recompute activations to save VRAM (default off)
@@ -81,6 +87,8 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
     let mut validation_data = None;
     let mut validation_interval = SFT_DEFAULT_VALIDATION_INTERVAL;
     let mut validation_batches = 0usize;
+    let mut epochs = 0usize;
+    let mut early_stop_patience = 0usize;
     let mut output = None;
     let mut resume = None;
     let mut max_steps = 100usize;
@@ -137,6 +145,8 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
             "--output" => output = Some(PathBuf::from(value)),
             "--resume" => resume = Some(PathBuf::from(value)),
             "--max-steps" => max_steps = parse_usize(&value)?,
+            "--epochs" => epochs = parse_usize(&value)?,
+            "--early-stop-patience" => early_stop_patience = parse_usize(&value)?,
             "--batch-size" => batch_size = parse_usize(&value)?,
             "--micro-batch-size" => micro_batch_size = parse_usize(&value)?,
             "--max-seq-len" => max_seq_len = parse_usize(&value)?,
@@ -203,6 +213,12 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
     if validation_interval == 0 {
         return Err("validation interval must be positive".into());
     }
+    if epochs == 0 && max_steps == 0 {
+        return Err("either --epochs or --max-steps must be positive".into());
+    }
+    if early_stop_patience > 0 && validation_data.is_none() {
+        return Err("--early-stop-patience requires --validation-data".into());
+    }
     if batch_size == 0 {
         return Err("batch size must be positive".into());
     }
@@ -224,6 +240,8 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
         validation_data,
         validation_interval,
         validation_batches,
+        epochs,
+        early_stop_patience,
         output,
         resume,
         max_steps,
@@ -252,7 +270,14 @@ DPO options:
   --init-adapter ADAPTER_DIR     Start policy from an existing LoRA adapter (e.g. SFT+LoRA);
                                  it is also frozen as the DPO reference model
   --resume DPO_DIR               Resume from a dpo-NNNNNN checkpoint
-  --max-steps N                  Optimizer steps (default 100)
+  --max-steps N                  Optimizer steps when --epochs 0 (default 100)
+  --epochs N                     Train for N full preference epochs; >0 overrides --max-steps (default 0)
+  --validation-data PREF.jsonl   Optional preference JSONL for validation
+  --validation-interval N        Validate every N optimizer steps (default 100;
+                                 also runs at each epoch end and final step)
+  --validation-batches N         Validation batches per check, 0 = full split (default 0)
+  --early-stop-patience N        Stop after N validations without best-loss improvement,
+                                 0 = off (requires --validation-data; default 0)
   --batch-size N                 Preference pairs per step (default 4)
   --max-seq-len N                Max tokens <= model seq_len (default model seq_len)
   --learning-rate F              AdamW learning rate (default 0.00005)
@@ -287,6 +312,11 @@ fn parse_dpo_options(args: Vec<String>) -> AppResult<Option<DpoOptions>> {
     let mut base_checkpoint = None;
     let mut tokenizer = None;
     let mut data = None;
+    let mut validation_data = None;
+    let mut validation_interval = DPO_DEFAULT_VALIDATION_INTERVAL;
+    let mut validation_batches = 0usize;
+    let mut epochs = 0usize;
+    let mut early_stop_patience = 0usize;
     let mut output = None;
     let mut resume = None;
     let mut init_adapter = None;
@@ -327,10 +357,15 @@ fn parse_dpo_options(args: Vec<String>) -> AppResult<Option<DpoOptions>> {
             "--base-checkpoint" => base_checkpoint = Some(PathBuf::from(value)),
             "--tokenizer" => tokenizer = Some(PathBuf::from(value)),
             "--data" => data = Some(PathBuf::from(value)),
+            "--validation-data" => validation_data = Some(PathBuf::from(value)),
+            "--validation-interval" => validation_interval = parse_usize(&value)?,
+            "--validation-batches" => validation_batches = parse_usize(&value)?,
             "--output" => output = Some(PathBuf::from(value)),
             "--resume" => resume = Some(PathBuf::from(value)),
             "--init-adapter" => init_adapter = Some(PathBuf::from(value)),
             "--max-steps" => max_steps = parse_usize(&value)?,
+            "--epochs" => epochs = parse_usize(&value)?,
+            "--early-stop-patience" => early_stop_patience = parse_usize(&value)?,
             "--batch-size" => batch_size = parse_usize(&value)?,
             "--max-seq-len" => max_seq_len = parse_usize(&value)?,
             "--learning-rate" | "--lr" => {
@@ -389,6 +424,18 @@ fn parse_dpo_options(args: Vec<String>) -> AppResult<Option<DpoOptions>> {
             lora.target_layers = Some(LoraConfig::parse_layers(&layers)?);
         }
     }
+    if validation_interval == 0 {
+        return Err("validation interval must be positive".into());
+    }
+    if epochs == 0 && max_steps == 0 {
+        return Err("either --epochs or --max-steps must be positive".into());
+    }
+    if early_stop_patience > 0 && validation_data.is_none() {
+        return Err("--early-stop-patience requires --validation-data".into());
+    }
+    if batch_size == 0 {
+        return Err("batch size must be positive".into());
+    }
     let base_checkpoint = base_checkpoint.ok_or("missing --base-checkpoint")?;
     let tokenizer = tokenizer.ok_or("missing --tokenizer")?;
     let data = data.ok_or("missing --data")?;
@@ -397,9 +444,14 @@ fn parse_dpo_options(args: Vec<String>) -> AppResult<Option<DpoOptions>> {
         base_checkpoint,
         tokenizer,
         data,
+        validation_data,
+        validation_interval,
+        validation_batches,
+        early_stop_patience,
         output,
         resume,
         init_adapter,
+        epochs,
         max_steps,
         batch_size,
         max_seq_len,
@@ -482,6 +534,7 @@ pub fn run_sft_args(args: Vec<String>) -> AppResult<()> {
     Ok(())
 }
 
+#[derive(Debug)]
 struct GenerateOptions {
     package: Option<PathBuf>,
     checkpoint: Option<PathBuf>,
@@ -489,6 +542,7 @@ struct GenerateOptions {
     adapter: Option<PathBuf>,
     prompts: Vec<String>,
     max_new_tokens: usize,
+    prompt_format: Option<PromptFormat>,
     output: Option<PathBuf>,
 }
 
@@ -499,7 +553,8 @@ fn parse_generate_options(args: Vec<String>) -> AppResult<Option<GenerateOptions
         tokenizer: None,
         adapter: None,
         prompts: Vec::new(),
-        max_new_tokens: 24,
+        max_new_tokens: 192,
+        prompt_format: None,
         output: None,
     };
     let mut iter = args.into_iter();
@@ -507,9 +562,20 @@ fn parse_generate_options(args: Vec<String>) -> AppResult<Option<GenerateOptions
         if option == "--help" || option == "-h" {
             println!(
                 "Usage:
-  octox_generate --package DIR [--prompt TEXT] [--max-new-tokens N] [--output JSON]
+  octox_generate --package DIR [--prompt TEXT] [--max-new-tokens N (default 192)] [--output JSON]
   octox_generate --checkpoint DIR [--tokenizer FILE] [--adapter DIR]
-                 [--prompt TEXT] [--max-new-tokens N] [--output JSON]"
+                 [--prompt TEXT] [--max-new-tokens N (default 192)] [--prompt-format FORMAT]
+                 [--output JSON]
+
+Prompt formats:
+  auto          Wrap raw prompts as Alpaca instructions, or as code continuation
+                for code snippets (default with --adapter)
+  raw           Send prompt text unchanged (default without --adapter)
+  instruction   Wrap raw text as ### Instruction / ### Response
+  code          Wrap raw text as \"Continue the following code naturally.\" input
+  text          Wrap raw text as \"Continue the following text naturally.\" input
+Prompts already starting with ### Context/Instruction/Input/Response headers
+are never wrapped twice."
             );
             return Ok(None);
         }
@@ -527,6 +593,7 @@ fn parse_generate_options(args: Vec<String>) -> AppResult<Option<GenerateOptions
                     .parse()
                     .map_err(|_| format!("invalid max new tokens: {value}"))?
             }
+            "--prompt-format" => options.prompt_format = Some(PromptFormat::parse(&value)?),
             "--output" => options.output = Some(PathBuf::from(value)),
             other => return Err(format!("unknown generate option: {other}").into()),
         }
@@ -575,6 +642,14 @@ fn resolve_tokenizer_path(checkpoint_dir: &Path, explicit: Option<&Path>) -> App
     .into())
 }
 
+fn effective_prompt_format(explicit: Option<PromptFormat>, has_adapter: bool) -> PromptFormat {
+    explicit.unwrap_or(if has_adapter {
+        PromptFormat::Auto
+    } else {
+        PromptFormat::Raw
+    })
+}
+
 fn run_generate(args: Vec<String>) -> AppResult<()> {
     let Some(options) = parse_generate_options(args)? else {
         return Ok(());
@@ -584,24 +659,31 @@ fn run_generate(args: Vec<String>) -> AppResult<()> {
     let report;
     if let Some(package) = options.package.as_ref() {
         let release = load_release_package(package, &device)?;
+        let format = effective_prompt_format(options.prompt_format, false);
         for prompt in &options.prompts {
-            let generation = greedy_generate_with_adapter(
+            let (model_prompt, template) = format_inference_prompt(prompt, format);
+            let code_mode = code_mode_enabled(prompt, &model_prompt, template);
+            let generation = greedy_generate_with_adapter_and_options(
                 &release.model,
                 None,
                 &release.tokenizer,
-                prompt,
+                &model_prompt,
                 options.max_new_tokens,
                 release.manifest.run.sequence_length,
                 release.manifest.pad_token_id,
                 release.manifest.bos_token_id,
                 release.manifest.eos_token_id,
                 &device,
+                StopOptions { code_mode },
             )?;
             samples.push(serde_json::json!({
                 "prompt": prompt,
+                "formatted_prompt": model_prompt,
+                "prompt_template": template.as_str(),
                 "generated_text": generation.text,
                 "generated_token_ids": generation.token_ids,
                 "stopped_on_eos": generation.stopped_on_eos,
+                "stop_reason": generation.stop_reason.as_str(),
             }));
         }
         report = serde_json::json!({
@@ -615,9 +697,11 @@ fn run_generate(args: Vec<String>) -> AppResult<()> {
             "decoding": {
                 "strategy": "greedy",
                 "max_new_tokens": options.max_new_tokens,
+                "prompt_format": format.as_str(),
                 "pad_token_id": release.manifest.pad_token_id,
                 "bos_token_id": release.manifest.bos_token_id,
                 "eos_token_id": release.manifest.eos_token_id,
+                "stop_conditions": ["eos", "whitespace", "repeat", "brace_close", "max_tokens"],
                 "autodiff": false
             },
             "samples": samples,
@@ -642,24 +726,31 @@ fn run_generate(args: Vec<String>) -> AppResult<()> {
         } else {
             None
         };
+        let format = effective_prompt_format(options.prompt_format, loaded_adapter.is_some());
         for prompt in &options.prompts {
-            let generation = greedy_generate_with_adapter(
+            let (model_prompt, template) = format_inference_prompt(prompt, format);
+            let code_mode = code_mode_enabled(prompt, &model_prompt, template);
+            let generation = greedy_generate_with_adapter_and_options(
                 &checkpoint.model,
                 loaded_adapter.as_ref(),
                 &tokenizer,
-                prompt,
+                &model_prompt,
                 options.max_new_tokens,
                 checkpoint.run.sequence_length,
                 checkpoint.run.pad_token_id,
                 BOS_ID,
                 EOS_ID,
                 &device,
+                StopOptions { code_mode },
             )?;
             samples.push(serde_json::json!({
                 "prompt": prompt,
+                "formatted_prompt": model_prompt,
+                "prompt_template": template.as_str(),
                 "generated_text": generation.text,
                 "generated_token_ids": generation.token_ids,
                 "stopped_on_eos": generation.stopped_on_eos,
+                "stop_reason": generation.stop_reason.as_str(),
             }));
         }
         report = serde_json::json!({
@@ -673,9 +764,11 @@ fn run_generate(args: Vec<String>) -> AppResult<()> {
             "decoding": {
                 "strategy": "greedy",
                 "max_new_tokens": options.max_new_tokens,
+                "prompt_format": format.as_str(),
                 "pad_token_id": checkpoint.run.pad_token_id,
                 "bos_token_id": BOS_ID,
                 "eos_token_id": EOS_ID,
+                "stop_conditions": ["eos", "whitespace", "repeat", "brace_close", "max_tokens"],
                 "autodiff": false
             },
             "samples": samples,
@@ -700,6 +793,51 @@ pub fn run_generate_args(args: Vec<String>) -> AppResult<()> {
 /// Parses LoRA targets for external callers/tests.
 pub fn parse_lora_targets(raw: &[String]) -> Result<Vec<TargetModule>, String> {
     LoraConfig::parse_targets(raw)
+}
+
+#[cfg(test)]
+mod generate_cli_tests {
+    use super::{effective_prompt_format, parse_generate_options};
+    use crate::sft::prompt::PromptFormat;
+
+    fn args() -> Vec<String> {
+        vec![
+            "--checkpoint".into(),
+            "base".into(),
+            "--prompt".into(),
+            "who is json?".into(),
+        ]
+    }
+
+    #[test]
+    fn generate_parses_prompt_format_and_defaults_by_adapter_mode() {
+        let options = parse_generate_options(args()).unwrap().unwrap();
+        assert_eq!(options.max_new_tokens, 192);
+        assert_eq!(options.prompt_format, None);
+        assert_eq!(
+            effective_prompt_format(options.prompt_format, false),
+            PromptFormat::Raw
+        );
+        assert_eq!(
+            effective_prompt_format(options.prompt_format, true),
+            PromptFormat::Auto
+        );
+
+        let mut formatted = args();
+        formatted.extend(["--adapter".into(), "adapter".into()]);
+        formatted.extend(["--prompt-format".into(), "code".into()]);
+        let options = parse_generate_options(formatted).unwrap().unwrap();
+        assert_eq!(options.prompt_format, Some(PromptFormat::CodeContinuation));
+        assert_eq!(
+            effective_prompt_format(options.prompt_format, true),
+            PromptFormat::CodeContinuation
+        );
+
+        let mut invalid = args();
+        invalid.extend(["--prompt-format".into(), "bogus".into()]);
+        let error = parse_generate_options(invalid).unwrap_err().to_string();
+        assert!(error.contains("invalid prompt format"), "{error}");
+    }
 }
 
 #[cfg(test)]

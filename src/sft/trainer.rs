@@ -98,6 +98,12 @@ pub struct SftOptions {
     /// `0` evaluates the full validation split; otherwise the first N batches
     /// of a deterministic validation order are evaluated.
     pub validation_batches: usize,
+    /// `0` uses `max_steps` directly; `> 0` trains for this many full dataset
+    /// epochs and overrides `max_steps`.
+    pub epochs: usize,
+    /// Stop after this many validations without a new best validation loss.
+    /// `0` disables early stopping; requires `validation_data`.
+    pub early_stop_patience: usize,
     pub output: PathBuf,
     pub resume: Option<PathBuf>,
     pub max_steps: usize,
@@ -133,6 +139,10 @@ pub struct SftRunConfig {
     pub validation_interval: usize,
     #[serde(default)]
     pub validation_batches: usize,
+    #[serde(default)]
+    pub epochs: usize,
+    #[serde(default)]
+    pub early_stop_patience: usize,
     pub seed: u64,
     pub batch_size: usize,
     #[serde(default)]
@@ -189,7 +199,11 @@ pub struct SftSummary {
     pub validation_batches: Option<usize>,
     pub best_validation_loss: Option<f64>,
     pub best_validation_step: Option<usize>,
+    /// Early-stopped best checkpoint, or the latest checkpoint when validation
+    /// never produced a best snapshot.
     pub adapter_checkpoint: String,
+    pub best_checkpoint: Option<String>,
+    pub early_stopped: bool,
     pub base_model_sha256: String,
     pub tokenizer_sha256: String,
     pub adapter_parameter_count: usize,
@@ -579,9 +593,68 @@ fn save_training_checkpoint(
     Ok((directory, saved_metadata))
 }
 
+fn save_best_training_checkpoint(
+    output_dir: &Path,
+    step: usize,
+    adapter: &LoraAdapter,
+    optimizer: &ModuleOptimizer,
+    metadata: &AdapterMetadata,
+    training: AdapterTrainingState,
+) -> AdapterResult<PathBuf> {
+    let directory = output_dir.join("best").join(format!("adapter-{step:06}"));
+    let mut metadata = metadata.clone();
+    metadata.training = Some(training);
+    let mut saved_metadata = save_lora_adapter(&directory, adapter, &metadata)?;
+    optimizer.save(directory.join("optimizer.bpk"))?;
+    let optimizer_sha = sha256_file(directory.join("optimizer.bpk"))?;
+    if let Some(training) = saved_metadata.training.as_mut() {
+        training.parameter_ids = parameter_ids(adapter);
+        training.optimizer_sha256 = Some(optimizer_sha);
+    }
+    update_adapter_metadata(&directory, &saved_metadata)?;
+    retain_latest_checkpoints(output_dir.join("best"), "adapter-", 1)?;
+    Ok(directory)
+}
+
+fn restore_best_sft_checkpoint(output_dir: &Path) -> Option<((usize, f64), String)> {
+    let content = fs::read_to_string(output_dir.join("metrics.jsonl")).ok()?;
+    let mut best: Option<(usize, f64)> = None;
+    for line in content.lines() {
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(step) = row.get("step").and_then(|value| value.as_u64()) else {
+            continue;
+        };
+        let Ok(step) = usize::try_from(step) else {
+            continue;
+        };
+        let Some(loss) = row
+            .get("validation_loss")
+            .and_then(|value| value.as_f64())
+            .filter(|loss| loss.is_finite())
+        else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(_, current)| loss < *current) {
+            best = Some((step, loss));
+        }
+    }
+    let (step, loss) = best?;
+    let directory = output_dir.join("best").join(format!("adapter-{step:06}"));
+    if directory.join("adapter.json").is_file() && directory.join("optimizer.bpk").is_file() {
+        Some(((step, loss), directory.display().to_string()))
+    } else {
+        None
+    }
+}
+
 pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
-    if options.max_steps == 0 {
-        return Err("max_steps must be positive".into());
+    if options.epochs == 0 && options.max_steps == 0 {
+        return Err("either epochs or max_steps must be positive".into());
+    }
+    if options.early_stop_patience > 0 && options.validation_data.is_none() {
+        return Err("early_stop_patience requires validation_data".into());
     }
     if options.batch_size == 0 {
         return Err("batch_size must be positive".into());
@@ -670,6 +743,19 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         Some(path) => Some(SftDataset::index(path)?),
         None => None,
     };
+    // Include the final partial batch so every record is trained each epoch.
+    let batches_per_epoch = dataset.len().div_ceil(options.batch_size);
+    if batches_per_epoch == 0 {
+        return Err("dataset contains no records".into());
+    }
+    let total_steps = if options.epochs > 0 {
+        options
+            .epochs
+            .checked_mul(batches_per_epoch)
+            .ok_or("epoch step budget overflowed")?
+    } else {
+        options.max_steps
+    };
 
     let run_config = SftRunConfig {
         format_version: SFT_RUN_FORMAT_VERSION,
@@ -685,12 +771,14 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
             .map(|path| path.display().to_string()),
         validation_interval: options.validation_interval,
         validation_batches: options.validation_batches,
+        epochs: options.epochs,
+        early_stop_patience: options.early_stop_patience,
         seed: options.seed,
         batch_size: options.batch_size,
         micro_batch_size,
         gradient_checkpointing: options.gradient_checkpointing,
         max_seq_len,
-        max_steps: options.max_steps,
+        max_steps: total_steps,
         learning_rate: options.learning_rate,
         weight_decay: options.weight_decay,
         beta_2: options.beta_2,
@@ -789,10 +877,6 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
             (adapter, metadata, 0usize, 0u64, 0usize, optimizer)
         };
 
-    let batches_per_epoch = dataset.len() / options.batch_size;
-    if batches_per_epoch == 0 {
-        return Err("dataset does not contain a full batch".into());
-    }
     if position >= batches_per_epoch {
         return Err("resume batch position is outside the current dataset epoch".into());
     }
@@ -811,17 +895,28 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
     let mut training_seconds = 0.0f64;
     let mut last_validation: Option<(f64, u64, usize)> = None;
     let mut best_validation: Option<(usize, f64)> = None;
+    let mut best_checkpoint: Option<String> = None;
+    if options.resume.is_some() {
+        if let Some((validation, checkpoint)) = restore_best_sft_checkpoint(&options.output) {
+            best_validation = Some(validation);
+            best_checkpoint = Some(checkpoint);
+        }
+    }
+    let mut validations_without_improvement = 0usize;
+    let mut early_stopped = false;
     let started = Instant::now();
 
     println!(
-        "SFT LoRA: base={} params={} lora_rank={} alpha={} targets={:?} layers={:?} steps={} batch={} micro_batch={} checkpointing={} seq_len={} lr={} seed={} validation_interval={} validation_batches={} (0=full)",
+        "SFT LoRA: base={} params={} lora_rank={} alpha={} targets={:?} layers={:?} steps={} epochs={} early_stop_patience={} batch={} micro_batch={} checkpointing={} seq_len={} lr={} seed={} validation_interval={} validation_batches={} (0=full)",
         checkpoint_dir.display(),
         adapter.parameter_count(),
         lora_config.rank,
         lora_config.alpha,
         lora_config.target_modules,
         lora_config.target_layers,
-        options.max_steps,
+        total_steps,
+        options.epochs,
+        options.early_stop_patience,
         options.batch_size,
         micro_batch_size,
         options.gradient_checkpointing,
@@ -832,16 +927,23 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         options.validation_batches
     );
 
-    while completed_steps < options.max_steps {
+    while completed_steps < total_steps {
         let step_started = Instant::now();
-        let micro_batch_count = options.batch_size.div_ceil(micro_batch_size);
         let step_base = position
             .checked_mul(options.batch_size)
             .ok_or("batch position overflow")?;
+        let batch_records = dataset
+            .len()
+            .saturating_sub(step_base)
+            .min(options.batch_size);
+        if batch_records == 0 {
+            return Err("SFT batch position is outside the dataset epoch".into());
+        }
+        let micro_batch_count = batch_records.div_ceil(micro_batch_size);
         let mut micro_batches = Vec::with_capacity(micro_batch_count);
         for micro in 0..micro_batch_count {
             let offset = micro * micro_batch_size;
-            let count = micro_batch_size.min(options.batch_size - offset);
+            let count = micro_batch_size.min(batch_records - offset);
             micro_batches.push(load_encoded_batch(
                 &mut reader,
                 &tokenizer,
@@ -926,10 +1028,11 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         let targets_per_second = trained_target_tokens as f64 / training_seconds.max(1e-9);
 
         let end_of_epoch = position + 1 >= batches_per_epoch;
+        let mut stop_early = false;
         let validation_due = validation_dataset.is_some()
             && (completed_steps % options.validation_interval == 0
                 || end_of_epoch
-                || completed_steps == options.max_steps);
+                || completed_steps == total_steps);
         let mut validation_record: Option<SftValidationRecord> = None;
         if validation_due {
             if let Some(validation) = validation_dataset.as_ref() {
@@ -951,11 +1054,45 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
                     .is_none_or(|(_, best)| evaluation.loss < *best)
                 {
                     best_validation = Some((completed_steps, evaluation.loss));
+                    validations_without_improvement = 0;
+                    let next_epoch = if position + 1 >= batches_per_epoch {
+                        epoch + 1
+                    } else {
+                        epoch
+                    };
+                    let next_position = if position + 1 >= batches_per_epoch {
+                        0
+                    } else {
+                        position + 1
+                    };
+                    let training = AdapterTrainingState {
+                        completed_steps,
+                        next_epoch,
+                        next_position,
+                        parameter_ids: parameter_ids(&adapter),
+                        optimizer_sha256: None,
+                    };
+                    let best_dir = save_best_training_checkpoint(
+                        &options.output,
+                        completed_steps,
+                        &adapter,
+                        &optimizer,
+                        &metadata,
+                        training,
+                    )?;
+                    best_checkpoint = Some(best_dir.display().to_string());
+                } else {
+                    validations_without_improvement += 1;
+                }
+                if options.early_stop_patience > 0
+                    && validations_without_improvement >= options.early_stop_patience
+                {
+                    stop_early = true;
                 }
                 println!(
                     "step {}/{} validation: loss={:.6} perplexity={:.3} targets={} batches={} full_split={} {:.2}s",
                     completed_steps,
-                    options.max_steps,
+                    total_steps,
                     evaluation.loss,
                     evaluation.loss.exp(),
                     evaluation.valid_targets,
@@ -997,11 +1134,11 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
             "validation_duration_seconds": validation_record.as_ref().map(|record| record.duration_seconds),
         });
         write_metrics_line(&metrics_path, &metric)?;
-        if completed_steps % options.log_every.max(1) == 0 || completed_steps == options.max_steps {
+        if completed_steps % options.log_every.max(1) == 0 || completed_steps == total_steps {
             println!(
                 "step {}/{} loss={:.6} grad_norm={:.4} targets={} seq={} {:.3}s",
                 completed_steps,
-                options.max_steps,
+                total_steps,
                 loss_value,
                 grad_norm_before,
                 total_valid_targets,
@@ -1017,7 +1154,7 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
             current_order = dataset.shuffled_order(options.seed, epoch);
         }
 
-        if completed_steps % options.save_every == 0 || completed_steps == options.max_steps {
+        if completed_steps % options.save_every == 0 || completed_steps == total_steps {
             let training = AdapterTrainingState {
                 completed_steps,
                 next_epoch: epoch,
@@ -1038,8 +1175,15 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
             last_saved_step = completed_steps;
             retain_latest_checkpoints(options.output.join("adapters"), "adapter-", 2)?;
         }
+        if stop_early {
+            early_stopped = true;
+            println!(
+                "early stop at step {}: no validation improvement for {} checks",
+                completed_steps, validations_without_improvement
+            );
+            break;
+        }
     }
-    let _ = last_saved_step;
 
     if let Some(validation) = validation_dataset.as_ref() {
         if last_validation.is_none() {
@@ -1054,7 +1198,7 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
             println!(
                 "step {}/{} validation: loss={:.6} perplexity={:.3} targets={} batches={} full_split={} {:.2}s",
                 completed_steps,
-                options.max_steps,
+                total_steps,
                 evaluation.loss,
                 evaluation.loss.exp(),
                 evaluation.valid_targets,
@@ -1072,6 +1216,22 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
                 .is_none_or(|(_, best)| evaluation.loss < *best)
             {
                 best_validation = Some((completed_steps, evaluation.loss));
+                let training = AdapterTrainingState {
+                    completed_steps,
+                    next_epoch: epoch,
+                    next_position: position,
+                    parameter_ids: parameter_ids(&adapter),
+                    optimizer_sha256: None,
+                };
+                let best_dir = save_best_training_checkpoint(
+                    &options.output,
+                    completed_steps,
+                    &adapter,
+                    &optimizer,
+                    &metadata,
+                    training,
+                )?;
+                best_checkpoint = Some(best_dir.display().to_string());
             }
             write_metrics_line(
                 &metrics_path,
@@ -1095,7 +1255,7 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         .unwrap_or((None, None));
     let validation_batches = last_validation.map(|(_, _, batches)| batches);
 
-    if last_checkpoint.is_empty() {
+    if completed_steps > last_saved_step {
         let training = AdapterTrainingState {
             completed_steps,
             next_epoch: epoch,
@@ -1123,7 +1283,11 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         validation_batches,
         best_validation_loss: best_validation.map(|(_, loss)| loss),
         best_validation_step: best_validation.map(|(step, _)| step),
-        adapter_checkpoint: last_checkpoint,
+        adapter_checkpoint: best_checkpoint
+            .clone()
+            .unwrap_or_else(|| last_checkpoint.clone()),
+        best_checkpoint,
+        early_stopped,
         base_model_sha256,
         tokenizer_sha256,
         adapter_parameter_count: adapter.parameter_count(),

@@ -460,6 +460,36 @@ mod tests {
     }
 
     #[test]
+    fn loss_mask_starts_strictly_after_response_boundary_and_includes_eos() {
+        let prompt = [10, 11, 12, 13];
+        let response = [20, 21, 22];
+        let example = build_example(&prompt, &response, 20, 2, 3).unwrap();
+        assert_eq!(example.input_ids, vec![2, 10, 11, 12, 13, 20, 21, 22, 3]);
+        assert_eq!(
+            example.labels,
+            vec![-100, -100, -100, -100, -100, 20, 21, 22, 3]
+        );
+        assert_eq!(example.prompt_tokens, prompt.len());
+        assert_eq!(example.response_tokens, response.len());
+        // BOS + prompt are masked; response and trailing EOS are supervised.
+        let first_response = 1 + example.prompt_tokens;
+        assert!(example.labels[..first_response].iter().all(|label| *label == -100));
+        assert_eq!(example.input_ids[first_response], response[0] as i32);
+        assert_eq!(example.labels[first_response], response[0] as i32);
+        assert_eq!(*example.labels.last().unwrap(), 3);
+        assert_eq!(*example.input_ids.last().unwrap(), 3);
+        assert_eq!(example.valid_targets(), response.len() + 1);
+
+        let padded = build_example(&[11], &[20], 20, 2, 3).unwrap();
+        let batch = collate_batch(&[example, padded], 0).unwrap();
+        assert_eq!(batch.seq_len, 9);
+        let second_row = &batch.labels[9..];
+        assert_eq!(second_row[..4], [-100, -100, 20, 3]);
+        assert!(second_row[4..].iter().all(|label| *label == -100));
+        assert_eq!(batch.valid_targets, 4 + 2);
+    }
+
+    #[test]
     fn truncates_prompt_from_left_then_response_tail_keeping_eos() {
         let example = build_example(&[1, 2, 3, 4], &[10, 11, 12, 13, 14], 5, 2, 3).unwrap();
         // max_len=5: drop 4 prompt tokens first -> [BOS, resp0..resp2, EOS]? Let's

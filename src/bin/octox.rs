@@ -30,11 +30,16 @@ use crossterm::{
 };
 use octox::{
     data::wiki::{BOS_ID, EOS_ID, PAD_ID},
-    models::generation::{
-        greedy_generate_with_adapter, load_adapter_for_checkpoint, load_inference_checkpoint,
+    models::{
+        generation::{
+            greedy_generate_with_adapter_and_options, load_adapter_for_checkpoint,
+            load_inference_checkpoint,
+        },
+        stop_conditions::StopOptions,
     },
     sft::adapter::AdapterMetadata,
     sft::lora::{LoraConfig, TargetModule},
+    sft::prompt::{PromptFormat, code_mode_enabled, format_inference_prompt},
     sft::trainer::resolve_sft_micro_batch_size,
 };
 use ratatui::{
@@ -228,30 +233,16 @@ fn render_button_bar(
             .border_style(Style::default().fg(if is_focused {
                 ACCENT_RED_BRIGHT
             } else {
-                ACCENT_RED
+                BORDER_GRAY
             }))
-            .style(if is_focused {
-                Style::default()
-                    .bg(BG_SELECTED)
-                    .fg(FG_WHITE)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().bg(BG_PANEL).fg(FG_WHITE)
-            });
+            .style(Style::default().bg(BG_PANEL).fg(FG_WHITE));
         let text = Paragraph::new(Line::from(Span::styled(
             label.to_string(),
             Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
         )))
         .alignment(Alignment::Center)
         .block(block)
-        .style(if is_focused {
-            Style::default()
-                .bg(BG_SELECTED)
-                .fg(FG_WHITE)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().bg(BG_PANEL).fg(FG_WHITE)
-        });
+        .style(Style::default().bg(BG_PANEL).fg(FG_WHITE));
         frame.render_widget(text, chunk);
         hits.push(ButtonHit {
             action,
@@ -417,6 +408,8 @@ struct SftSettings {
     output: String,
     resume: String,
     max_steps: usize,
+    epochs: usize,
+    early_stop_patience: usize,
     batch_size: usize,
     micro_batch_size: usize,
     gradient_checkpointing: bool,
@@ -445,6 +438,11 @@ struct SftSettings {
     dpo_beta: f32,
     dpo_save_every: usize,
     dpo_log_every: usize,
+    dpo_epochs: usize,
+    dpo_early_stop_patience: usize,
+    dpo_validation_data: String,
+    dpo_validation_interval: usize,
+    dpo_validation_batches: usize,
 }
 
 impl Default for SftSettings {
@@ -459,6 +457,8 @@ impl Default for SftSettings {
             output: "target/octox_sft".into(),
             resume: String::new(),
             max_steps: 100,
+            epochs: 0,
+            early_stop_patience: 0,
             batch_size: 4,
             micro_batch_size: 0,
             gradient_checkpointing: false,
@@ -487,6 +487,11 @@ impl Default for SftSettings {
             dpo_beta: 0.1,
             dpo_save_every: 50,
             dpo_log_every: 1,
+            dpo_epochs: 0,
+            dpo_early_stop_patience: 0,
+            dpo_validation_data: String::new(),
+            dpo_validation_interval: octox::sft::dpo::DPO_DEFAULT_VALIDATION_INTERVAL,
+            dpo_validation_batches: 0,
         }
     }
 }
@@ -583,6 +588,34 @@ fn model_active_parameter_count(
     let router_per_layer =
         settings.d_model as u64 * settings.moe_experts as u64 + settings.moe_experts as u64;
     base + settings.n_layers.saturating_sub(settings.moe_start_layer) as u64 * router_per_layer
+}
+
+/// Parameters updated by Muon: every LowRank factor pair A/B (attention and
+/// FFN projections in all layers, plus extra MoE experts). Everything else
+/// (embeddings, norms, routers, lm_head) stays on AdamW.
+fn model_muon_parameter_count(settings: &Settings) -> u64 {
+    let d_model = settings.d_model as u64;
+    let d_ff = settings.d_ff as u64;
+    let rank = settings.lowrank_rank as u64;
+    let matrix_linear =
+        |input: u64, output: u64| settings_lowrank_parameter_count(input, output, rank);
+    let block = matrix_linear(d_model, 3 * d_model)
+        + matrix_linear(d_model, d_model)
+        + matrix_linear(d_model, d_ff)
+        + matrix_linear(d_ff, d_model);
+    let layers = settings.n_layers as u64;
+    let mut total = layers * block;
+    if settings.moe {
+        let moe_layers = settings.n_layers.saturating_sub(settings.moe_start_layer) as u64;
+        let extra_experts = settings.moe_experts.saturating_sub(1) as u64;
+        total += moe_layers * extra_experts * (matrix_linear(d_model, d_ff) + matrix_linear(d_ff, d_model));
+    }
+    total
+}
+
+fn model_adamw_parameter_count(data: &DataInfo, tied_embeddings: bool, settings: &Settings) -> u64 {
+    model_parameter_count(data, tied_embeddings, settings)
+        .saturating_sub(model_muon_parameter_count(settings))
 }
 
 fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> {
@@ -1899,7 +1932,7 @@ fn styled_transcript<'a>(transcript: &'a str) -> Vec<Line<'a>> {
                     line,
                     Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
                 ))
-            } else if line == "[EOS]" {
+            } else if line == "[EOS]" || line.starts_with("[stop: ") {
                 Line::from(Span::styled(line, Style::default().fg(FG_MUTED)))
             } else {
                 Line::from(Span::styled(line, Style::default().fg(FG_GRAY)))
@@ -1908,12 +1941,21 @@ fn styled_transcript<'a>(transcript: &'a str) -> Vec<Line<'a>> {
         .collect()
 }
 
+fn visible_prompt_window(editor: &TextEditor, width: usize) -> (String, usize) {
+    let width = width.max(1);
+    let scroll = (editor.cursor + 1).saturating_sub(width);
+    let visible: String = editor.chars.iter().skip(scroll).take(width).collect();
+    let cursor = visible.chars().count().min(editor.cursor.saturating_sub(scroll));
+    (visible, cursor)
+}
+
 fn render_inference_playground(
     frame: &mut Frame,
     checkpoint: &str,
     transcript: &str,
-    input: &str,
+    input: &TextEditor,
     status: &str,
+    prompt_format_label: &str,
     scroll_offset: u16,
     auto_scroll: bool,
     focus: Focus,
@@ -1953,22 +1995,45 @@ fn render_inference_playground(
     } else {
         Style::default().fg(FG_MUTED)
     };
+    let input_width = (chunks[2].width as usize).saturating_sub(2).max(1);
+    let (visible, cursor_in_view) = visible_prompt_window(input, input_width);
+    let visible_chars: Vec<char> = visible.chars().collect();
+    let mut prompt_spans = vec![Span::styled("> ", prompt_style)];
+    if focus == Focus::Content && cursor_in_view < visible_chars.len() {
+        let before: String = visible_chars[..cursor_in_view].iter().collect();
+        let at = visible_chars[cursor_in_view].to_string();
+        let after: String = visible_chars[cursor_in_view + 1..].iter().collect();
+        prompt_spans.push(Span::styled(before, Style::default().fg(FG_WHITE)));
+        prompt_spans.push(Span::styled(
+            at,
+            Style::default()
+                .fg(FG_WHITE)
+                .add_modifier(Modifier::REVERSED),
+        ));
+        prompt_spans.push(Span::styled(after, Style::default().fg(FG_WHITE)));
+    } else {
+        prompt_spans.push(Span::styled(visible, Style::default().fg(FG_WHITE)));
+        if focus == Focus::Content {
+            prompt_spans.push(Span::styled(
+                "█",
+                Style::default().fg(ACCENT_RED_BRIGHT),
+            ));
+        }
+    }
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
                 if focus == Focus::Content {
-                    "PROMPT (Enter to generate · Tab for buttons)"
+                    format!(
+                        "PROMPT [{prompt_format_label}] (Enter generate · ←/→ Home/End edit · F2 format)"
+                    )
                 } else {
-                    "PROMPT"
+                    format!("PROMPT [{prompt_format_label}]")
                 },
                 Style::default().fg(FG_MUTED),
             )),
-            Line::from(vec![
-                Span::styled("> ", prompt_style),
-                Span::styled(input, Style::default().fg(FG_WHITE)),
-            ]),
-        ])
-        .wrap(Wrap { trim: false }),
+            Line::from(prompt_spans),
+        ]),
         chunks[2],
     );
     let hits = ScreenHits {
@@ -1984,7 +2049,7 @@ fn render_inference_playground(
         Paragraph::new(vec![
             Line::from(Span::styled(status, Style::default().fg(ACCENT_RED_BRIGHT))),
             Line::from(Span::styled(
-                "Tab Focus  ←/→ Button  ↑/↓ PgUp/PgDn Home/End scroll  Enter generate  Esc back  Drag to select text",
+                "F2 format  Tab Focus  ←/→ edit/buttons  Home/End  Del  Ctrl+W/U  Enter generate  Esc back  ↑/↓ PgUp/PgDn scroll",
                 Style::default().fg(FG_MUTED),
             )),
         ]),
@@ -2089,7 +2154,10 @@ fn checkpoint_model_sha256(checkpoint_dir: &Path) -> Option<String> {
 fn adapter_step_from_path(path: &Path) -> usize {
     path.file_name()
         .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix("adapter-"))
+        .and_then(|name| {
+            name.strip_prefix("adapter-")
+                .or_else(|| name.strip_prefix("dpo-"))
+        })
         .and_then(|suffix| {
             let digits = suffix
                 .chars()
@@ -2107,58 +2175,98 @@ fn adapter_step_from_path(path: &Path) -> usize {
         .unwrap_or(0)
 }
 
-fn inference_adapter_search_dirs(main_output: &Path, sft_output: Option<&Path>) -> Vec<PathBuf> {
+fn inference_adapter_search_dirs(
+    main_output: &Path,
+    sft_output: Option<&Path>,
+    dpo_output: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(output) = sft_output.filter(|path| !path.as_os_str().is_empty()) {
-        dirs.push(output.to_path_buf());
-    }
-    let parent = main_output
-        .parent()
+    let mut parents = Vec::new();
+    for output in [Some(main_output), sft_output, dpo_output]
+        .into_iter()
+        .flatten()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if let Ok(entries) = fs::read_dir(parent) {
+    {
+        dirs.push(output.to_path_buf());
+        let parent = output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        parents.push(parent.to_path_buf());
+    }
+    parents.sort();
+    parents.dedup();
+    for parent in parents {
+        let Ok(entries) = fs::read_dir(&parent) else {
+            continue;
+        };
         for entry in entries.flatten() {
             if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
                 continue;
             }
             let path = entry.path();
-            if path.join("sft_run.json").is_file() || path.join("adapters").is_dir() {
+            let is_run = path.join("sft_run.json").is_file()
+                || path.join("dpo_run.json").is_file()
+                || path.join("adapters").is_dir()
+                || path.join("dpo").is_dir()
+                || path.join("best").is_dir()
+                || path.join("adapter.json").is_file();
+            if is_run {
                 dirs.push(path);
             }
         }
-    }
-    if main_output.join("adapters").is_dir() || main_output.join("adapter.json").is_file() {
-        dirs.push(main_output.to_path_buf());
     }
     dirs.sort();
     dirs.dedup();
     dirs
 }
 
+fn collect_adapter_checkpoint_dirs(dir: &Path, adapter_dirs: &mut Vec<PathBuf>) {
+    let looks_like_adapter = |path: &Path| {
+        path.is_dir()
+            && path.join("adapter.json").is_file()
+            && path.join("adapter.bin").is_file()
+    };
+    if looks_like_adapter(dir) {
+        adapter_dirs.push(dir.to_path_buf());
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with("adapter-") || name.starts_with("dpo-") {
+            if looks_like_adapter(&path) {
+                adapter_dirs.push(path);
+            }
+        } else if path.is_dir() && (name == "adapters" || name == "dpo" || name == "best") {
+            let Ok(nested) = fs::read_dir(&path) else {
+                continue;
+            };
+            for nested_entry in nested.flatten() {
+                let nested_path = nested_entry.path();
+                let Some(nested_name) =
+                    nested_path.file_name().and_then(|name| name.to_str())
+                else {
+                    continue;
+                };
+                if (nested_name.starts_with("adapter-") || nested_name.starts_with("dpo-"))
+                    && looks_like_adapter(&nested_path)
+                {
+                    adapter_dirs.push(nested_path);
+                }
+            }
+        }
+    }
+}
+
 fn collect_adapter_candidates(search_dirs: &[PathBuf]) -> Vec<InferenceAdapterCandidate> {
     let mut adapter_dirs = Vec::new();
     for dir in search_dirs {
-        if dir.join("adapter.json").is_file() && dir.join("adapter.bin").is_file() {
-            adapter_dirs.push(dir.clone());
-        }
-        let adapters_dir = dir.join("adapters");
-        let Ok(entries) = fs::read_dir(&adapters_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir()
-                || !path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("adapter-"))
-            {
-                continue;
-            }
-            if path.join("adapter.json").is_file() && path.join("adapter.bin").is_file() {
-                adapter_dirs.push(path);
-            }
-        }
+        collect_adapter_checkpoint_dirs(dir, &mut adapter_dirs);
     }
     adapter_dirs.sort();
     adapter_dirs.dedup();
@@ -2191,6 +2299,23 @@ fn collect_adapter_candidates(search_dirs: &[PathBuf]) -> Vec<InferenceAdapterCa
                     .cmp(&a.metadata.created_unix_seconds)
             })
             .then_with(|| a.path.cmp(&b.path))
+    });
+    // The same weights are often stored both in `adapters/`/`dpo/` and in the
+    // protected `best/` snapshot at the same step; show each once.
+    let mut seen_weights = Vec::new();
+    candidates.retain(|candidate| {
+        let sha = &candidate.metadata.weights_sha256;
+        if sha.is_empty() {
+            return true;
+        }
+        if seen_weights
+            .iter()
+            .any(|(seen_sha, seen_step)| seen_sha == sha && *seen_step == candidate.step)
+        {
+            return false;
+        }
+        seen_weights.push((sha.clone(), candidate.step));
+        true
     });
     candidates
 }
@@ -2399,9 +2524,11 @@ fn inference_playground(
 
     let sft_settings = load_sft_settings(settings);
     let sft_output = PathBuf::from(sft_settings.output.trim());
+    let dpo_output = PathBuf::from(sft_settings.dpo_output.trim());
     let search_dirs = inference_adapter_search_dirs(
         Path::new(&settings.output),
         (!sft_output.as_os_str().is_empty()).then_some(sft_output.as_path()),
+        (!dpo_output.as_os_str().is_empty()).then_some(dpo_output.as_path()),
     );
     let mut fine_tuned: Vec<FineTunedInferenceChoice> = Vec::new();
     for adapter_candidate in collect_adapter_candidates(&search_dirs) {
@@ -2611,16 +2738,22 @@ fn inference_playground(
         checkpoint.model_parameter_tensor_count,
         checkpoint.run.sequence_length
     );
-    let mut input = String::new();
+    let mut input = TextEditor::new("");
     let mut scroll_offset: u16 = 0;
     let mut auto_scroll = true;
     let mut last_max_scroll: usize = 0;
     let mut last_page_size: usize = 10;
+    let mut prompt_format = if loaded_adapter.is_some() {
+        PromptFormat::Auto
+    } else {
+        PromptFormat::Raw
+    };
     let mut status = if loaded_adapter.is_some() {
-        "Inference ready with base + LoRA adapter. Use Alpaca-style prompts for SFT responses."
+        "Inference ready with base + LoRA adapter. Raw prompts are auto-formatted as Alpaca; F2 changes format."
             .to_string()
     } else {
-        "Inference ready with base only (no adapter).".to_string()
+        "Inference ready with base only (no adapter). Raw prompts are sent unchanged; F2 changes format."
+            .to_string()
     };
     let _mouse_pause = MouseCapturePause::enter();
     let mut hits = ScreenHits::default();
@@ -2644,6 +2777,7 @@ fn inference_playground(
                     &transcript,
                     &input,
                     &status,
+                    prompt_format.label(),
                     scroll_offset,
                     auto_scroll,
                     focus,
@@ -2710,11 +2844,49 @@ fn inference_playground(
                         _ => continue,
                     }
                 }
+                KeyCode::Left if focus == Focus::Content => {
+                    input.left();
+                    continue;
+                }
+                KeyCode::Right if focus == Focus::Content => {
+                    input.right();
+                    continue;
+                }
+                KeyCode::Home if focus == Focus::Content => {
+                    input.home();
+                    continue;
+                }
+                KeyCode::End if focus == Focus::Content => {
+                    input.end();
+                    continue;
+                }
+                KeyCode::Backspace if focus == Focus::Content => {
+                    input.backspace();
+                    continue;
+                }
+                KeyCode::Delete if focus == Focus::Content => {
+                    input.delete();
+                    continue;
+                }
+                KeyCode::Char('u') | KeyCode::Char('U')
+                    if focus == Focus::Content
+                        && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    input.clear();
+                    continue;
+                }
+                KeyCode::Char('w') | KeyCode::Char('W')
+                    if focus == Focus::Content
+                        && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    input.delete_word_back();
+                    continue;
+                }
                 KeyCode::Char(ch)
                     if focus == Focus::Content
                         && !key.modifiers.contains(KeyModifiers::CONTROL) =>
                 {
-                    input.push(ch);
+                    input.insert(ch);
                     continue;
                 }
                 KeyCode::Backspace if focus != Focus::Content => continue,
@@ -2728,6 +2900,10 @@ fn inference_playground(
         };
         match key_code {
             KeyCode::Esc => break,
+            KeyCode::F(2) => {
+                prompt_format = prompt_format.next();
+                status = format!("Prompt format: {}.", prompt_format.label());
+            }
             KeyCode::Up => {
                 auto_scroll = false;
                 scroll_offset = scroll_offset.saturating_sub(1);
@@ -2760,15 +2936,13 @@ fn inference_playground(
                 auto_scroll = true;
                 scroll_offset = last_max_scroll.min(u16::MAX as usize) as u16;
             }
-            KeyCode::Backspace => {
-                input.pop();
-            }
             KeyCode::Enter => {
-                let prompt = input.trim().to_owned();
-                if prompt.is_empty() {
+                let raw_prompt = input.text().trim().to_owned();
+                if raw_prompt.is_empty() {
                     continue;
                 }
                 input.clear();
+                let (prompt, template) = format_inference_prompt(&raw_prompt, prompt_format);
                 let encoding = tokenizer
                     .encode(prompt.as_str(), false)
                     .map_err(|e| e.to_string())?;
@@ -2778,13 +2952,18 @@ fn inference_playground(
                     .saturating_sub(encoding.len().saturating_add(1));
                 if available == 0 {
                     status = format!(
-                        "Prompt is too long for the {}-token context.",
-                        checkpoint.run.sequence_length
+                        "Prompt is too long for the {}-token context ({}).",
+                        checkpoint.run.sequence_length,
+                        template.label()
                     );
                     continue;
                 }
-                let max_new_tokens = available.min(48);
-                status = format!("Generating up to {max_new_tokens} tokens...");
+                let max_new_tokens = available.min(192);
+                let code_mode = code_mode_enabled(&raw_prompt, &prompt, template);
+                status = format!(
+                    "Generating up to {max_new_tokens} tokens ({} format)...",
+                    template.label()
+                );
                 auto_scroll = true;
                 terminal
                     .draw(|frame| {
@@ -2799,13 +2978,14 @@ fn inference_playground(
                             &transcript,
                             &input,
                             &status,
+                            prompt_format.label(),
                             scroll_offset,
                             auto_scroll,
                             focus,
                         );
                     })
                     .map_err(|e| e.to_string())?;
-                match greedy_generate_with_adapter(
+                match greedy_generate_with_adapter_and_options(
                     &checkpoint.model,
                     loaded_adapter.as_ref(),
                     &tokenizer,
@@ -2816,19 +2996,24 @@ fn inference_playground(
                     BOS_ID,
                     EOS_ID,
                     &device,
+                    StopOptions { code_mode },
                 ) {
                     Ok(generation) => {
                         transcript.push_str("PROMPT\n");
-                        transcript.push_str(&prompt);
+                        transcript.push_str(prompt.trim_end());
                         transcript.push_str("\n\nGENERATION\n");
                         transcript.push_str(&generation.text);
-                        transcript.push_str(if generation.stopped_on_eos {
-                            "\n\n[EOS]\n\n"
-                        } else {
-                            "\n\n"
-                        });
+                        transcript.push_str(&format!(
+                            "\n\n[stop: {}]\n\n",
+                            generation.stop_reason.as_str()
+                        ));
                         auto_scroll = true;
-                        status = format!("Generated {} tokens.", generation.token_ids.len());
+                        status = format!(
+                            "Generated {} tokens ({} format, stop_reason={}).",
+                            generation.token_ids.len(),
+                            template.label(),
+                            generation.stop_reason.as_str()
+                        );
                     }
                     Err(error) => status = format!("Generation failed: {error}"),
                 }
@@ -2885,6 +3070,11 @@ fn sft_setting_rows(settings: &SftSettings) -> Vec<(&'static str, String)> {
         ("Output directory", settings.output.clone()),
         ("Resume adapter", settings.resume.clone()),
         ("Max steps", settings.max_steps.to_string()),
+        ("Epochs", settings.epochs.to_string()),
+        (
+            "Early stop patience",
+            settings.early_stop_patience.to_string(),
+        ),
         ("Batch size", settings.batch_size.to_string()),
         ("Max sequence length", settings.max_seq_len.to_string()),
         ("Learning rate", settings.learning_rate.to_string()),
@@ -2937,6 +3127,27 @@ fn sft_setting_rows(settings: &SftSettings) -> Vec<(&'static str, String)> {
         ("DPO beta", settings.dpo_beta.to_string()),
         ("DPO save every", settings.dpo_save_every.to_string()),
         ("DPO log every", settings.dpo_log_every.to_string()),
+        ("DPO epochs", settings.dpo_epochs.to_string()),
+        (
+            "DPO early stop patience",
+            settings.dpo_early_stop_patience.to_string(),
+        ),
+        (
+            "DPO validation JSONL",
+            settings.dpo_validation_data.clone(),
+        ),
+        (
+            "DPO validation every",
+            settings.dpo_validation_interval.to_string(),
+        ),
+        (
+            "DPO validation batches",
+            if settings.dpo_validation_batches == 0 {
+                "Full split".into()
+            } else {
+                settings.dpo_validation_batches.to_string()
+            },
+        ),
     ]
 }
 
@@ -2949,18 +3160,20 @@ fn sft_setting_groups() -> [SettingsGroup; 4] {
         },
         SettingsGroup {
             title: "Training",
-            summary: "Steps, batch, sequence, optimizer, validation, saving",
-            indices: &[4, 5, 8, 9, 24, 25, 10, 11, 12, 23, 13, 14, 15, 16, 17],
+            summary: "Steps, epochs, early stop, batch, sequence, optimizer, validation, saving",
+            indices: &[4, 5, 8, 9, 10, 11, 26, 27, 12, 13, 14, 25, 15, 16, 17, 18, 19],
         },
         SettingsGroup {
             title: "LoRA",
             summary: "Shared rank, alpha, dropout, target projections and layers",
-            indices: &[18, 19, 20, 21, 22],
+            indices: &[20, 21, 22, 23, 24],
         },
         SettingsGroup {
             title: "DPO",
-            summary: "Preferences, SFT adapter chain, beta, steps and output",
-            indices: &[26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36],
+            summary: "Preferences, SFT adapter chain, beta, epochs, validation and output",
+            indices: &[
+                28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+            ],
         },
     ]
 }
@@ -3000,120 +3213,148 @@ fn sft_setting_help(index: usize) -> SettingHelp {
             "Path to adapter-NNNNNN or empty",
         ),
         8 => (
-            "Total number of optimizer steps for this SFT run.",
+            "Total number of optimizer steps when Epochs is 0; ignored when Epochs > 0.",
             "Positive integer, e.g. 100",
         ),
         9 => (
+            "Train for this many dataset epochs (including the final partial batch); >0 overrides Max steps and sets steps = epochs * ceil(records / batch).",
+            "Integer >= 0 (0 = use Max steps)",
+        ),
+        10 => (
+            "Stop early after N validations without best-loss improvement; requires Validation JSONL.",
+            "Integer >= 0 (0 = off)",
+        ),
+        11 => (
             "Effective batch size; micro-batches are accumulated to this before each optimizer step.",
             "Positive integer, e.g. 4",
         ),
-        10 => (
+        12 => (
             "Maximum tokens per training example; 0 uses the base model sequence length.",
             "Integer 0 or 3..=model max, e.g. 0 or 512",
         ),
-        11 => (
+        13 => (
             "Peak AdamW learning rate for the LoRA adapter.",
             "Positive decimal, e.g. 0.0002",
         ),
-        12 => (
+        14 => (
             "AdamW weight decay applied to LoRA parameters.",
             "Non-negative decimal, e.g. 0.0",
         ),
-        13 => (
+        15 => (
             "AdamW second-moment decay (beta2).",
             "Decimal between 0 and 1, e.g. 0.999",
         ),
-        14 => (
+        16 => (
             "Global gradient norm clipping threshold.",
             "Positive decimal, e.g. 1.0",
         ),
-        15 => (
+        17 => (
             "Seed for sampling and adapter initialization.",
             "Unsigned integer, e.g. 42",
         ),
-        16 => (
+        18 => (
             "Save a new adapter checkpoint every N optimizer steps.",
             "Positive integer, e.g. 100",
         ),
-        17 => (
+        19 => (
             "Append a metrics row every N optimizer steps.",
             "Positive integer, e.g. 10",
         ),
-        18 => (
+        20 => (
             "Low-rank dimension of the LoRA adapter.",
             "Positive integer, e.g. 8",
         ),
-        19 => (
+        21 => (
             "LoRA scaling numerator (applied scale is alpha / rank).",
             "Non-negative decimal, e.g. 16.0",
         ),
-        20 => (
+        22 => (
             "Dropout probability applied to LoRA activations.",
             "Decimal in [0,1), e.g. 0.05",
         ),
-        21 => (
+        23 => (
             "Projection names to adapt: all, or comma-separated names.",
             "Text: all or qkv,o,ffn_up,ffn_down",
         ),
-        22 => (
+        24 => (
             "Layer indices to adapt: all, or comma-separated indices.",
             "Text: all or 0,1,2,3",
         ),
-        23 => (
+        25 => (
             "Auxiliary load-balancing loss coefficient for MoE layers in the base model (0.0 disables it).",
             "Non-negative decimal, e.g. 0.0 or 0.01",
         ),
-        24 => (
+        26 => (
             "Examples processed per forward/backward micro-batch; 0 selects automatically up to Batch size.",
             "Integer 0..=Batch size (0 = auto)",
         ),
-        25 => (
+        27 => (
             "Recompute layer activations during backward to reduce VRAM at the cost of speed.",
             "true/false (or on/off)",
         ),
-        26 => (
+        28 => (
             "Preference JSONL for DPO with prompt, chosen and rejected fields.",
             "Path to .jsonl, e.g. data/dpo_preferences.jsonl",
         ),
-        27 => (
+        29 => (
             "Folder where DPO checkpoints, metrics and dpo_run.json are saved.",
             "Directory path, e.g. target/octox_sft_dpo",
         ),
-        28 => (
+        30 => (
             "Initial LoRA adapter for DPO training; leave blank to use the latest adapter from the SFT output directory. It also becomes the frozen DPO reference.",
             "Path to adapter-NNNNNN or empty for latest SFT adapter",
         ),
-        29 => (
-            "Total optimizer steps for this DPO run.",
+        31 => (
+            "Total optimizer steps for this DPO run when Epochs is 0; ignored when Epochs > 0.",
             "Positive integer, e.g. 100",
         ),
-        30 => (
+        32 => (
             "Optional dpo-NNNNNN directory to resume DPO training from.",
             "Path to dpo-NNNNNN or empty",
         ),
-        31 => (
+        33 => (
             "Preference pairs per DPO optimizer step.",
             "Positive integer, e.g. 4",
         ),
-        32 => (
+        34 => (
             "Maximum tokens per preference pair; 0 uses the base model sequence length.",
             "Integer 0 or 3..=model max, e.g. 0 or 512",
         ),
-        33 => (
+        35 => (
             "AdamW learning rate for DPO.",
             "Positive decimal, e.g. 0.00005",
         ),
-        34 => (
+        36 => (
             "DPO temperature beta (higher keeps policy closer to the reference).",
             "Positive decimal, e.g. 0.1",
         ),
-        35 => (
+        37 => (
             "Save a DPO checkpoint every N optimizer steps; latest two are kept.",
             "Positive integer, e.g. 50",
         ),
-        36 => (
+        38 => (
             "Append a DPO metrics row every N optimizer steps.",
             "Positive integer, e.g. 1",
+        ),
+        39 => (
+            "Train DPO for this many full preference epochs; >0 overrides DPO max steps.",
+            "Integer >= 0 (0 = use DPO max steps)",
+        ),
+        40 => (
+            "Stop DPO early after N validations without best-loss improvement; requires DPO validation JSONL.",
+            "Integer >= 0 (0 = off)",
+        ),
+        41 => (
+            "Optional preference JSONL for DPO validation; leave empty to skip validation.",
+            "Path to .jsonl or empty",
+        ),
+        42 => (
+            "Run DPO validation every N optimizer steps (also at epoch end and final step).",
+            "Positive integer, e.g. 100",
+        ),
+        43 => (
+            "Number of DPO validation batches; 0 evaluates the full validation split.",
+            "Integer >= 0 (0 = full split)",
         ),
         _ => ("No description available.", "Enter a valid value"),
     };
@@ -3373,8 +3614,11 @@ fn validate_sft_values(settings: &SftSettings) -> Result<(), String> {
     if settings.validation_interval == 0 {
         return Err("Validation every must be positive".into());
     }
-    if settings.max_steps == 0 {
-        return Err("Max steps must be positive".into());
+    if settings.max_steps == 0 && settings.epochs == 0 {
+        return Err("either Max steps or Epochs must be positive".into());
+    }
+    if settings.early_stop_patience > 0 && settings.validation_data.trim().is_empty() {
+        return Err("Early stop patience requires Validation JSONL".into());
     }
     if settings.batch_size == 0 {
         return Err("Batch size must be positive".into());
@@ -3410,11 +3654,17 @@ fn validate_sft_values(settings: &SftSettings) -> Result<(), String> {
 }
 
 fn validate_dpo_values(settings: &SftSettings) -> Result<(), String> {
-    if settings.dpo_max_steps == 0 {
-        return Err("DPO max steps must be positive".into());
+    if settings.dpo_max_steps == 0 && settings.dpo_epochs == 0 {
+        return Err("either DPO max steps or DPO epochs must be positive".into());
     }
     if settings.dpo_batch_size == 0 {
         return Err("DPO batch size must be positive".into());
+    }
+    if settings.dpo_validation_interval == 0 {
+        return Err("DPO validation every must be positive".into());
+    }
+    if settings.dpo_early_stop_patience > 0 && settings.dpo_validation_data.trim().is_empty() {
+        return Err("DPO early stop patience requires DPO validation JSONL".into());
     }
     if settings.dpo_max_seq_len != 0 && settings.dpo_max_seq_len < 3 {
         return Err("DPO max sequence length must be 0 (model default) or at least 3".into());
@@ -3531,37 +3781,39 @@ fn apply_sft_setting_value(
         }
         7 => candidate.resume = trimmed.to_owned(),
         8 => candidate.max_steps = parse_usize("Max steps")?,
-        9 => candidate.batch_size = parse_usize("Batch size")?,
-        10 => candidate.max_seq_len = parse_usize("Max sequence length")?,
-        11 => candidate.learning_rate = parse_f64("Learning rate")?,
-        12 => candidate.weight_decay = parse_f32("Weight decay")?,
-        13 => candidate.beta_2 = parse_f32("Beta2")?,
-        14 => candidate.grad_clip = parse_f32("Gradient clip")?,
-        15 => {
+        9 => candidate.epochs = parse_usize("Epochs")?,
+        10 => candidate.early_stop_patience = parse_usize("Early stop patience")?,
+        11 => candidate.batch_size = parse_usize("Batch size")?,
+        12 => candidate.max_seq_len = parse_usize("Max sequence length")?,
+        13 => candidate.learning_rate = parse_f64("Learning rate")?,
+        14 => candidate.weight_decay = parse_f32("Weight decay")?,
+        15 => candidate.beta_2 = parse_f32("Beta2")?,
+        16 => candidate.grad_clip = parse_f32("Gradient clip")?,
+        17 => {
             candidate.seed = trimmed.parse::<u64>().map_err(|_| {
                 format!("Random seed must be a non-negative integer, got '{trimmed}'.")
             })?
         }
-        16 => candidate.save_every = parse_usize("Save every")?,
-        17 => candidate.log_every = parse_usize("Log every")?,
-        18 => candidate.lora_rank = parse_usize("LoRA rank")?,
-        19 => candidate.lora_alpha = parse_f32("LoRA alpha")?,
-        20 => candidate.lora_dropout = parse_f64("LoRA dropout")?,
-        21 => {
+        18 => candidate.save_every = parse_usize("Save every")?,
+        19 => candidate.log_every = parse_usize("Log every")?,
+        20 => candidate.lora_rank = parse_usize("LoRA rank")?,
+        21 => candidate.lora_alpha = parse_f32("LoRA alpha")?,
+        22 => candidate.lora_dropout = parse_f64("LoRA dropout")?,
+        23 => {
             if trimmed.is_empty() {
                 return Err("LoRA targets cannot be empty.".into());
             }
             candidate.lora_targets = trimmed.to_owned();
         }
-        22 => {
+        24 => {
             if trimmed.is_empty() {
                 return Err("LoRA layers cannot be empty; use 'all' for all layers.".into());
             }
             candidate.lora_layers = trimmed.to_owned();
         }
-        23 => candidate.moe_aux_loss = parse_f32("MoE aux-loss")?,
-        24 => candidate.micro_batch_size = parse_usize("Micro-batch")?,
-        25 => {
+        25 => candidate.moe_aux_loss = parse_f32("MoE aux-loss")?,
+        26 => candidate.micro_batch_size = parse_usize("Micro-batch")?,
+        27 => {
             candidate.gradient_checkpointing = match trimmed.to_ascii_lowercase().as_str() {
                 "true" | "on" | "yes" | "1" => true,
                 "false" | "off" | "no" | "0" => false,
@@ -3572,30 +3824,37 @@ fn apply_sft_setting_value(
                 }
             }
         }
-        26 => {
+        28 => {
             if trimmed.is_empty() {
                 return Err("DPO preferences JSONL cannot be empty.".into());
             }
             candidate.dpo_data = trimmed.to_owned();
         }
-        27 => {
+        29 => {
             if trimmed.is_empty() {
                 return Err("DPO output directory cannot be empty.".into());
             }
             candidate.dpo_output = trimmed.to_owned();
         }
-        28 => candidate.dpo_init_adapter = trimmed.to_owned(),
-        29 => candidate.dpo_max_steps = parse_usize("DPO max steps")?,
-        30 => candidate.dpo_resume = trimmed.to_owned(),
-        31 => candidate.dpo_batch_size = parse_usize("DPO batch size")?,
-        32 => candidate.dpo_max_seq_len = parse_usize("DPO max sequence length")?,
-        33 => candidate.dpo_learning_rate = parse_f64("DPO learning rate")?,
-        34 => candidate.dpo_beta = parse_f32("DPO beta")?,
-        35 => candidate.dpo_save_every = parse_usize("DPO save every")?,
-        36 => candidate.dpo_log_every = parse_usize("DPO log every")?,
+        30 => candidate.dpo_init_adapter = trimmed.to_owned(),
+        31 => candidate.dpo_max_steps = parse_usize("DPO max steps")?,
+        32 => candidate.dpo_resume = trimmed.to_owned(),
+        33 => candidate.dpo_batch_size = parse_usize("DPO batch size")?,
+        34 => candidate.dpo_max_seq_len = parse_usize("DPO max sequence length")?,
+        35 => candidate.dpo_learning_rate = parse_f64("DPO learning rate")?,
+        36 => candidate.dpo_beta = parse_f32("DPO beta")?,
+        37 => candidate.dpo_save_every = parse_usize("DPO save every")?,
+        38 => candidate.dpo_log_every = parse_usize("DPO log every")?,
+        39 => candidate.dpo_epochs = parse_usize("DPO epochs")?,
+        40 => {
+            candidate.dpo_early_stop_patience = parse_usize("DPO early stop patience")?
+        }
+        41 => candidate.dpo_validation_data = trimmed.to_owned(),
+        42 => candidate.dpo_validation_interval = parse_usize("DPO validation every")?,
+        43 => candidate.dpo_validation_batches = parse_usize("DPO validation batches")?,
         _ => return Err("This setting is not editable.".into()),
     }
-    if index >= 26 {
+    if index >= 28 {
         validate_dpo_values(&candidate)?;
         validate_lora_values(&candidate)?;
     } else {
@@ -3615,11 +3874,12 @@ fn edit_sft_setting(
         return Ok(None);
     };
     let current = if (matches!(index, 5) && settings.validation_batches == 0)
-        || (matches!(index, 24) && settings.micro_batch_size == 0)
-        || (matches!(index, 32) && settings.dpo_max_seq_len == 0)
+        || (matches!(index, 26) && settings.micro_batch_size == 0)
+        || (matches!(index, 34) && settings.dpo_max_seq_len == 0)
+        || (matches!(index, 43) && settings.dpo_validation_batches == 0)
     {
         "0".to_owned()
-    } else if matches!(index, 28) && settings.dpo_init_adapter.trim().is_empty() {
+    } else if matches!(index, 30) && settings.dpo_init_adapter.trim().is_empty() {
         String::new()
     } else {
         current.clone()
@@ -3658,6 +3918,10 @@ fn sft_cli_args(settings: &SftSettings) -> Result<Vec<String>, String> {
         output,
         "--max-steps".to_owned(),
         settings.max_steps.to_string(),
+        "--epochs".to_owned(),
+        settings.epochs.to_string(),
+        "--early-stop-patience".to_owned(),
+        settings.early_stop_patience.to_string(),
         "--batch-size".to_owned(),
         settings.batch_size.to_string(),
         "--micro-batch-size".to_owned(),
@@ -3749,7 +4013,7 @@ fn sft_steps_per_epoch(data: &str, batch_size: usize) -> Result<usize, String> {
             "dataset has {records} records, fewer than batch_size {batch_size}"
         ));
     }
-    Ok((records / batch_size).max(1))
+    Ok(records.div_ceil(batch_size))
 }
 
 fn log_tail(path: &Path, max_lines: usize) -> Option<String> {
@@ -3766,46 +4030,66 @@ fn log_tail(path: &Path, max_lines: usize) -> Option<String> {
     Some(lines[start..].join(" | "))
 }
 
+fn allocate_posttrain_output_dir(path: &Path) -> Result<PathBuf, String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or("output directory must have a final path component")?
+        .to_string_lossy();
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    for suffix in 0_u64.. {
+        let candidate = if suffix == 0 {
+            path.to_path_buf()
+        } else {
+            parent.join(format!("{name}_{suffix:03}"))
+        };
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not create output directory {}: {error}",
+                    candidate.display()
+                ))
+            }
+        }
+    }
+    unreachable!("the u64 suffix range is finite")
+}
+
 fn sft_output_preflight(settings: &SftSettings) -> Result<(), String> {
-    let output = Path::new(settings.output.trim());
-    if !settings.resume.trim().is_empty() || !output.join("sft_run.json").is_file() {
+    if settings.resume.trim().is_empty() {
         return Ok(());
     }
-    let has_adapter = fs::read_dir(output.join("adapters"))
-        .ok()
-        .map(|entries| {
-            entries.filter_map(Result::ok).any(|entry| {
-                entry.path().is_dir()
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with("adapter-"))
-            })
-        })
-        .unwrap_or(false);
-    Err(format!(
-        "{} already has sft_run.json; use a new Output directory or set Resume adapter (saved adapters: {})",
-        output.display(),
-        if has_adapter { "yes" } else { "none yet" }
-    ))
+    let output = Path::new(settings.output.trim());
+    if !output.join("sft_run.json").is_file() {
+        return Err(format!(
+            "Resume adapter requires an existing SFT run in Output (missing sft_run.json in {})",
+            output.display()
+        ));
+    }
+    Ok(())
 }
 
 fn launch_sft_from_tui(
-    settings: &SftSettings,
+    settings: &mut SftSettings,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> Result<String, String> {
-    let args = sft_cli_args(settings)?;
     ensure_no_active_training()?;
+    validate_sft_settings(settings)?;
+    if settings.resume.trim().is_empty() {
+        let output = allocate_posttrain_output_dir(Path::new(settings.output.trim()))?;
+        settings.output = output.display().to_string();
+    }
     sft_output_preflight(settings)?;
+    let args = sft_cli_args(settings)?;
     let steps_per_epoch = sft_steps_per_epoch(settings.data.trim(), settings.batch_size)?;
     save_sft_settings(settings)?;
     let log_dir = Path::new(settings.output.trim());
-    fs::create_dir_all(log_dir).map_err(|e| {
-        format!(
-            "could not create output directory {}: {e}",
-            log_dir.display()
-        )
-    })?;
     let log_path = log_dir.join("sft.log");
     let log_file = fs::File::create(&log_path)
         .map_err(|e| format!("could not create {}: {e}", log_path.display()))?;
@@ -3822,10 +4106,15 @@ fn launch_sft_from_tui(
         .stderr(Stdio::from(log_err))
         .spawn()
         .map_err(|e| format!("failed to launch detached SFT (setsid): {e}"))?;
+    let total_steps = if settings.epochs > 0 {
+        settings.epochs.saturating_mul(steps_per_epoch)
+    } else {
+        settings.max_steps
+    };
     let session = ActiveTraining {
         pid: child.id(),
         output: settings.output.trim().to_owned(),
-        total_steps: settings.max_steps,
+        total_steps,
         steps_per_epoch,
         kind: ActiveKind::Sft,
     };
@@ -3872,7 +4161,16 @@ fn latest_sft_adapter(sft_output: &str) -> Result<PathBuf, String> {
     if output.is_empty() {
         return Err("SFT Output directory is empty; set DPO init adapter explicitly".into());
     }
-    collect_adapter_candidates(&[PathBuf::from(output)])
+    let output_dir = PathBuf::from(output);
+    // Prefer the protected best snapshot selected by validation/early stopping.
+    let best_dir = output_dir.join("best");
+    if let Some(candidate) = collect_adapter_candidates(std::slice::from_ref(&best_dir))
+        .into_iter()
+        .find(|candidate| candidate.path.starts_with(&best_dir))
+    {
+        return Ok(candidate.path);
+    }
+    collect_adapter_candidates(&[output_dir])
         .into_iter()
         .next()
         .map(|candidate| candidate.path)
@@ -3941,6 +4239,14 @@ fn dpo_cli_args(settings: &SftSettings) -> Result<Vec<String>, String> {
         settings.dpo_output.trim().to_owned(),
         "--max-steps".to_owned(),
         settings.dpo_max_steps.to_string(),
+        "--epochs".to_owned(),
+        settings.dpo_epochs.to_string(),
+        "--early-stop-patience".to_owned(),
+        settings.dpo_early_stop_patience.to_string(),
+        "--validation-interval".to_owned(),
+        settings.dpo_validation_interval.to_string(),
+        "--validation-batches".to_owned(),
+        settings.dpo_validation_batches.to_string(),
         "--batch-size".to_owned(),
         settings.dpo_batch_size.to_string(),
         "--max-seq-len".to_owned(),
@@ -3976,6 +4282,13 @@ fn dpo_cli_args(settings: &SftSettings) -> Result<Vec<String>, String> {
         args.extend([
             "--init-adapter".to_owned(),
             adapter.display().to_string(),
+        ]);
+    }
+    let validation_data = settings.dpo_validation_data.trim();
+    if !validation_data.is_empty() {
+        args.extend([
+            "--validation-data".to_owned(),
+            validation_data.to_owned(),
         ]);
     }
     if !resume.is_empty() {
@@ -4025,49 +4338,38 @@ fn dpo_steps_per_epoch(data: &str, batch_size: usize) -> Result<usize, String> {
             "preference dataset has {records} records, fewer than batch_size {batch_size}"
         ));
     }
-    Ok((records / batch_size).max(1))
+    Ok(records.div_ceil(batch_size))
 }
 
 fn dpo_output_preflight(settings: &SftSettings) -> Result<(), String> {
-    let output = Path::new(settings.dpo_output.trim());
-    if !settings.dpo_resume.trim().is_empty() || !output.join("dpo_run.json").is_file() {
+    if settings.dpo_resume.trim().is_empty() {
         return Ok(());
     }
-    let has_checkpoint = fs::read_dir(output.join("dpo"))
-        .ok()
-        .map(|entries| {
-            entries.filter_map(Result::ok).any(|entry| {
-                entry.path().is_dir()
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with("dpo-"))
-            })
-        })
-        .unwrap_or(false);
-    Err(format!(
-        "{} already has dpo_run.json; use a new DPO output directory or set DPO resume (saved checkpoints: {})",
-        output.display(),
-        if has_checkpoint { "yes" } else { "none yet" }
-    ))
+    let output = Path::new(settings.dpo_output.trim());
+    if !output.join("dpo_run.json").is_file() {
+        return Err(format!(
+            "DPO resume requires an existing DPO run in DPO output (missing dpo_run.json in {})",
+            output.display()
+        ));
+    }
+    Ok(())
 }
 
 fn launch_dpo_from_tui(
-    settings: &SftSettings,
+    settings: &mut SftSettings,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> Result<String, String> {
-    let args = dpo_cli_args(settings)?;
     ensure_no_active_training()?;
+    validate_dpo_settings(settings)?;
+    if settings.dpo_resume.trim().is_empty() {
+        let output = allocate_posttrain_output_dir(Path::new(settings.dpo_output.trim()))?;
+        settings.dpo_output = output.display().to_string();
+    }
     dpo_output_preflight(settings)?;
+    let args = dpo_cli_args(settings)?;
     let steps_per_epoch = dpo_steps_per_epoch(settings.dpo_data.trim(), settings.dpo_batch_size)?;
     save_sft_settings(settings)?;
     let log_dir = Path::new(settings.dpo_output.trim());
-    fs::create_dir_all(log_dir).map_err(|e| {
-        format!(
-            "could not create DPO output directory {}: {e}",
-            log_dir.display()
-        )
-    })?;
     let log_path = log_dir.join("dpo.log");
     let log_file = fs::File::create(&log_path)
         .map_err(|e| format!("could not create {}: {e}", log_path.display()))?;
@@ -4084,10 +4386,15 @@ fn launch_dpo_from_tui(
         .stderr(Stdio::from(log_err))
         .spawn()
         .map_err(|e| format!("failed to launch detached DPO (setsid): {e}"))?;
+    let total_steps = if settings.dpo_epochs > 0 {
+        settings.dpo_epochs.saturating_mul(steps_per_epoch)
+    } else {
+        settings.dpo_max_steps
+    };
     let session = ActiveTraining {
         pid: child.id(),
         output: settings.dpo_output.trim().to_owned(),
-        total_steps: settings.dpo_max_steps,
+        total_steps,
         steps_per_epoch,
         kind: ActiveKind::Dpo,
     };
@@ -5112,13 +5419,13 @@ fn sft_training_screen(
                 );
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
-                status = match launch_sft_from_tui(&settings, terminal) {
+                status = match launch_sft_from_tui(&mut settings, terminal) {
                     Ok(message) => message,
                     Err(error) => format!("SFT failed: {error}"),
                 };
             }
             KeyCode::Char('d') | KeyCode::Char('D') => {
-                status = match launch_dpo_from_tui(&settings, terminal) {
+                status = match launch_dpo_from_tui(&mut settings, terminal) {
                     Ok(message) => message,
                     Err(error) => format!("DPO failed: {error}"),
                 };
@@ -5630,15 +5937,31 @@ fn render(
         Ok(d) => {
             let parameters = model_parameter_count(&d, settings.tied, settings);
             let active_parameters = model_active_parameter_count(&d, settings.tied, settings);
-            vec![
+            let active_line = if settings.moe {
+                Line::from(Span::styled(
+                    format!("Active params/tok {}", fmt(active_parameters)),
+                    Style::default().fg(ACCENT_RED_BRIGHT),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    "Dense model       all params active",
+                    Style::default().fg(FG_GRAY),
+                ))
+            };
+            let optimizer_line = (settings.optimizer == "muon").then(|| {
+                let muon = model_muon_parameter_count(settings);
+                let adamw = model_adamw_parameter_count(&d, settings.tied, settings);
+                Line::from(Span::styled(
+                    format!("Muon A/B / AdamW  {} / {}", fmt(muon), fmt(adamw)),
+                    Style::default().fg(FG_GRAY),
+                ))
+            });
+            let mut lines = vec![
                 Line::from(Span::styled(
                     format!("Total params      {}", fmt(parameters)),
                     Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
                 )),
-                Line::from(Span::styled(
-                    format!("Active params/tok {}", fmt(active_parameters)),
-                    Style::default().fg(ACCENT_RED_BRIGHT),
-                )),
+                active_line,
                 Line::from(Span::styled(
                     format!(
                         "MoE               {}",
@@ -5655,6 +5978,11 @@ fn render(
                     ),
                     Style::default().fg(FG_GRAY),
                 )),
+            ];
+            if let Some(line) = optimizer_line {
+                lines.push(line);
+            }
+            lines.extend([
                 Line::from(Span::styled(
                     format!(
                         "FP32 weights      {}",
@@ -5695,7 +6023,8 @@ fn render(
                     ),
                     Style::default().fg(FG_MUTED),
                 )),
-            ]
+            ]);
+            lines
         }
         Err(_) => vec![Line::from(Span::styled(
             "Model estimate unavailable until dataset manifest is valid.",
@@ -7243,18 +7572,21 @@ fn tui() -> Result<(), String> {
 #[cfg(test)]
 mod sft_tui_tests {
     use super::{
-        ActiveKind, ActiveTraining, BG_SELECTED, ButtonHit, Focus, ListHit, ScreenHits, Settings,
-        SftSettings, TextEditor, adapter_step_from_path, apply_setting_value,
+        ACCENT_RED_BRIGHT, ActiveKind, ActiveTraining, BG_PANEL, BORDER_GRAY, ButtonHit, Focus,
+        ListHit, ScreenHits, Settings, SftSettings, TextEditor, adapter_step_from_path,
+        allocate_posttrain_output_dir, apply_setting_value,
         apply_sft_setting_value, discover_compatible_adapters, focus_next, focus_prev,
         focus_step_button, format_command, inference_adapter_search_dirs, is_toggle_setting,
         log_tail, render, render_inference_playground, render_settings_group,
         render_sft_group_screen, render_sft_screen, render_training_monitor, setting_groups,
+        visible_prompt_window,
         setting_help, setting_rows, sft_cli_args, sft_output_preflight, sft_resource_estimate,
         sft_setting_groups, sft_setting_help, sft_setting_rows, sft_steps_per_epoch,
         toggle_setting, validate_settings, validate_sft_settings, dpo_cli_args,
         dpo_init_adapter_preflight, dpo_output_preflight, dpo_steps_per_epoch, latest_sft_adapter,
         live_metrics, resolve_dpo_init_adapter, sft_lora_config, validate_dpo_settings,
-        validate_dpo_values,
+        validate_dpo_values, DataInfo, model_active_parameter_count, model_adamw_parameter_count,
+        model_muon_parameter_count, model_parameter_count,
     };
     use octox::sft::adapter::{AdapterMetadata, ModelConfigRecord};
     use octox::sft::cli::SFT_EXAMPLE_JSONL;
@@ -7362,8 +7694,9 @@ mod sft_tui_tests {
                     frame,
                     "model",
                     "line\nline",
-                    "prompt",
+                    &TextEditor::new("prompt"),
                     "ready",
+                    "Auto",
                     0,
                     true,
                     Focus::Content,
@@ -7379,6 +7712,9 @@ mod sft_tui_tests {
                 "missing inference-screen button {action}"
             );
         }
+        let inference_text = buffer_text(&terminal);
+        assert!(inference_text.contains("PROMPT [Auto]"));
+        assert!(inference_text.contains("F2 format"));
     }
 
     fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
@@ -7573,6 +7909,41 @@ mod sft_tui_tests {
     }
 
     #[test]
+    fn inference_prompt_window_follows_cursor_and_supports_mid_string_edits() {
+        let mut editor = TextEditor::new("hello world");
+        editor.home();
+        for _ in 0..5 {
+            editor.right();
+        }
+        editor.insert(',');
+        assert_eq!(editor.text(), "hello, world");
+        editor.left();
+        editor.delete();
+        assert_eq!(editor.text(), "hello world");
+        editor.home();
+        editor.end();
+        editor.insert('!');
+        assert_eq!(editor.text(), "hello world!");
+        editor.delete_word_back();
+        assert_eq!(editor.text(), "hello ");
+
+        let mut long = TextEditor::new("0123456789");
+        long.home();
+        let (visible, cursor) = visible_prompt_window(&long, 4);
+        assert_eq!(visible, "0123");
+        assert_eq!(cursor, 0);
+        long.end();
+        let (visible, cursor) = visible_prompt_window(&long, 4);
+        assert_eq!(visible, "789");
+        assert_eq!(cursor, 3);
+        long.left();
+        long.left();
+        let (visible, cursor) = visible_prompt_window(&long, 4);
+        assert_eq!(visible, "5678");
+        assert_eq!(cursor, 3);
+    }
+
+    #[test]
     fn training_monitor_renders_progress_and_loss_graph() {
         let dir = std::env::temp_dir().join(format!("octox_monitor_graph_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7660,17 +8031,20 @@ mod sft_tui_tests {
         let focused = hits.buttons[2].area;
         let unfocused = hits.buttons[0].area;
         let buffer = terminal.backend().buffer();
+        // Selection is shown only by the border: no red fill in the button body.
         assert_eq!(
             buffer
                 .cell((focused.x + 1, focused.y + 1))
                 .map(|cell| cell.bg),
-            Some(BG_SELECTED)
+            Some(BG_PANEL)
         );
-        assert_ne!(
-            buffer
-                .cell((unfocused.x + 1, unfocused.y + 1))
-                .map(|cell| cell.bg),
-            Some(BG_SELECTED)
+        assert_eq!(
+            buffer.cell((focused.x, focused.y)).map(|cell| cell.fg),
+            Some(ACCENT_RED_BRIGHT)
+        );
+        assert_eq!(
+            buffer.cell((unfocused.x, unfocused.y)).map(|cell| cell.fg),
+            Some(BORDER_GRAY)
         );
 
         let sft = SftSettings::default();
@@ -7699,8 +8073,9 @@ mod sft_tui_tests {
                     frame,
                     "model",
                     "line",
-                    "prompt",
+                    &TextEditor::new("prompt"),
                     "ready",
+                    "Auto",
                     0,
                     true,
                     Focus::Button(1),
@@ -7716,24 +8091,36 @@ mod sft_tui_tests {
     }
 
     #[test]
-    fn rejects_reusing_sft_output_without_resume_adapter() {
-        let path =
-            std::env::temp_dir().join(format!("octox_sft_tui_output_{}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
-        std::fs::write(path.join("sft_run.json"), "{}").unwrap();
-        let mut settings = SftSettings::default();
-        settings.output = path.display().to_string();
-        let error = sft_output_preflight(&settings).unwrap_err();
-        assert!(error.contains("already has sft_run.json"));
-        assert!(error.contains("saved adapters: none yet"));
-        assert!(error.contains("Resume adapter"));
+    fn posttrain_output_allocation_uses_001_suffix_and_resume_requires_run() {
+        let root = std::env::temp_dir().join(format!(
+            "octox_sft_tui_output_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.join("sft_out");
+        let first = allocate_posttrain_output_dir(&base).unwrap();
+        assert_eq!(first, base);
+        std::fs::write(first.join("sentinel"), "preserve").unwrap();
+        let second = allocate_posttrain_output_dir(&base).unwrap();
+        assert_eq!(second, root.join("sft_out_001"));
+        assert_eq!(
+            std::fs::read_to_string(first.join("sentinel")).unwrap(),
+            "preserve"
+        );
+        assert!(second.is_dir());
 
+        let mut settings = SftSettings::default();
+        settings.output = base.display().to_string();
+        // Fresh runs are allowed even when the directory is occupied; launch
+        // allocates the next free suffix.
+        assert!(sft_output_preflight(&settings).is_ok());
         settings.resume = "target/octox_run_sft/adapters/adapter-000100".into();
+        let error = sft_output_preflight(&settings).unwrap_err();
+        assert!(error.contains("sft_run.json"), "{error}");
+        std::fs::write(base.join("sft_run.json"), "{}").unwrap();
         assert!(sft_output_preflight(&settings).is_ok());
-        settings.resume.clear();
-        std::fs::remove_file(path.join("sft_run.json")).unwrap();
-        assert!(sft_output_preflight(&settings).is_ok());
-        let _ = std::fs::remove_dir_all(path);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -7831,7 +8218,7 @@ mod sft_tui_tests {
         )
         .unwrap();
         let steps = sft_steps_per_epoch(path.to_str().unwrap(), 2).unwrap();
-        assert_eq!(steps, 1);
+        assert_eq!(steps, 2);
         assert!(sft_steps_per_epoch(path.to_str().unwrap(), 4).is_err());
         let _ = std::fs::remove_file(path);
     }
@@ -7972,7 +8359,8 @@ mod sft_tui_tests {
             )
             .unwrap();
         }
-        let search_dirs = inference_adapter_search_dirs(&main_output, Some(sft_output.as_path()));
+        let search_dirs =
+            inference_adapter_search_dirs(&main_output, Some(sft_output.as_path()), None);
         assert!(search_dirs.contains(&sft_output));
         let found = discover_compatible_adapters(&search_dirs, "base-sha", Some("token-sha"));
         assert_eq!(found.len(), 2);
@@ -7987,6 +8375,47 @@ mod sft_tui_tests {
         }));
         assert!(
             discover_compatible_adapters(&search_dirs, "base-sha", Some("wrong-token")).is_empty()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discovers_dpo_and_best_sft_adapters_for_inference() {
+        let root = std::env::temp_dir().join(format!(
+            "octox_tui_dpo_adapter_discovery_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let main_output = root.join("base_run");
+        let sft_output = root.join("sft_run");
+        let dpo_output = root.join("dpo_run");
+        std::fs::create_dir_all(&main_output).unwrap();
+        let lora = sft_lora_config(&SftSettings::default()).unwrap();
+        let sft_best = sft_output.join("best/adapter-000007");
+        let sft_latest = sft_output.join("adapters/adapter-000010");
+        write_fake_sft_adapter(&sft_best, &lora);
+        write_fake_sft_adapter(&sft_latest, &lora);
+        let dpo_checkpoint = dpo_output.join("dpo/dpo-000037");
+        let dpo_best = dpo_output.join("best/dpo-000030");
+        write_fake_sft_adapter(&dpo_checkpoint, &lora);
+        write_fake_sft_adapter(&dpo_best, &lora);
+        std::fs::write(dpo_output.join("dpo_run.json"), "{}").unwrap();
+
+        let search_dirs = inference_adapter_search_dirs(
+            &main_output,
+            Some(sft_output.as_path()),
+            Some(dpo_output.as_path()),
+        );
+        let found = discover_compatible_adapters(&search_dirs, "base-sha", None);
+        let paths: Vec<_> = found.iter().map(|candidate| candidate.path.clone()).collect();
+        assert!(paths.contains(&sft_best), "{paths:?}");
+        assert!(paths.contains(&sft_latest), "{paths:?}");
+        assert!(paths.contains(&dpo_checkpoint), "{paths:?}");
+        assert!(paths.contains(&dpo_best), "{paths:?}");
+        // Auto DPO init prefers the protected SFT best snapshot.
+        assert_eq!(
+            latest_sft_adapter(&sft_output.display().to_string()).unwrap(),
+            sft_best
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -8072,19 +8501,19 @@ mod sft_tui_tests {
     #[test]
     fn sft_settings_block_invalid_moe_aux_loss_and_conflicts() {
         let mut settings = SftSettings::default();
-        apply_sft_setting_value(&mut settings, 23, "0.01").unwrap();
+        apply_sft_setting_value(&mut settings, 25, "0.01").unwrap();
         assert!((settings.moe_aux_loss - 0.01).abs() < 1e-6);
         let baseline = settings.clone();
-        let error = apply_sft_setting_value(&mut settings, 23, "-0.1").unwrap_err();
+        let error = apply_sft_setting_value(&mut settings, 25, "-0.1").unwrap_err();
         assert!(error.contains("MoE aux-loss"), "{error}");
         assert!((settings.moe_aux_loss - 0.01).abs() < 1e-6);
-        assert!(apply_sft_setting_value(&mut settings, 23, "nan").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 25, "nan").is_err());
 
-        assert!(apply_sft_setting_value(&mut settings, 10, "2").is_err());
-        assert!(apply_sft_setting_value(&mut settings, 13, "1.0").is_err());
-        assert!(apply_sft_setting_value(&mut settings, 20, "1.0").is_err());
-        assert!(apply_sft_setting_value(&mut settings, 21, "bad_target").is_err());
-        assert!(apply_sft_setting_value(&mut settings, 22, "bad_layer").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 12, "2").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 15, "1.0").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 22, "1.0").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 23, "bad_target").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 24, "bad_layer").is_err());
         assert!(apply_sft_setting_value(&mut settings, 2, "").is_err());
         assert_eq!(settings, baseline);
 
@@ -8096,10 +8525,10 @@ mod sft_tui_tests {
         );
         assert!(args.iter().any(|arg| arg == "--no-gradient-checkpointing"));
 
-        apply_sft_setting_value(&mut settings, 24, "2").unwrap();
+        apply_sft_setting_value(&mut settings, 26, "2").unwrap();
         assert_eq!(settings.micro_batch_size, 2);
-        assert!(apply_sft_setting_value(&mut settings, 24, "99").is_err());
-        apply_sft_setting_value(&mut settings, 25, "on").unwrap();
+        assert!(apply_sft_setting_value(&mut settings, 26, "99").is_err());
+        apply_sft_setting_value(&mut settings, 27, "on").unwrap();
         assert!(settings.gradient_checkpointing);
         let args = sft_cli_args(&settings).unwrap();
         assert!(
@@ -8107,45 +8536,121 @@ mod sft_tui_tests {
                 .any(|w| w == ["--micro-batch-size", "2"])
         );
         assert!(args.iter().any(|arg| arg == "--gradient-checkpointing"));
-        apply_sft_setting_value(&mut settings, 25, "off").unwrap();
+        apply_sft_setting_value(&mut settings, 27, "off").unwrap();
         assert!(!settings.gradient_checkpointing);
-        assert!(apply_sft_setting_value(&mut settings, 25, "maybe").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 27, "maybe").is_err());
+
+        // Epochs override max steps, and early stop requires validation data.
+        let mut epochs = SftSettings::default();
+        apply_sft_setting_value(&mut epochs, 8, "0").unwrap_err();
+        apply_sft_setting_value(&mut epochs, 9, "3").unwrap();
+        assert_eq!(epochs.epochs, 3);
+        apply_sft_setting_value(&mut epochs, 10, "2").unwrap_err();
+        apply_sft_setting_value(&mut epochs, 3, "data/val.jsonl").unwrap();
+        apply_sft_setting_value(&mut epochs, 10, "2").unwrap();
+        apply_sft_setting_value(&mut epochs, 8, "0").unwrap();
+        let args = sft_cli_args(&epochs).unwrap();
+        assert!(args.windows(2).any(|w| w == ["--epochs", "3"]));
+        assert!(args.windows(2).any(|w| w == ["--max-steps", "0"]));
+        assert!(args.windows(2).any(|w| w == ["--early-stop-patience", "2"]));
 
         settings.base_checkpoint.clear();
         assert!(validate_sft_settings(&settings).is_err());
     }
 
     #[test]
+    fn pretrain_parameter_counts_are_dense_active_and_split_muon_adamw() {
+        let data = DataInfo {
+            tokens: 1,
+            validation: 0,
+            windows: 1,
+            docs: 1,
+            vocab: 8192,
+            seq: 512,
+            train_sha256: String::new(),
+        };
+        let mut dense = Settings::default();
+        dense.d_model = 2048;
+        dense.d_ff = 8192;
+        dense.n_layers = 8;
+        dense.lowrank_rank = 64;
+        dense.tied = true;
+        dense.moe = false;
+        dense.optimizer = "muon".into();
+        let total = model_parameter_count(&data, true, &dense);
+        let active = model_active_parameter_count(&data, true, &dense);
+        assert_eq!(total, 34_637_824);
+        assert_eq!(active, total, "dense model has no inactive parameters");
+        let muon = model_muon_parameter_count(&dense);
+        let adamw = model_adamw_parameter_count(&data, true, &dense);
+        assert_eq!(muon, 16_777_216);
+        assert_eq!(adamw, 17_860_608);
+        assert_eq!(muon + adamw, total);
+
+        let mut moe = dense.clone();
+        moe.moe = true;
+        moe.moe_experts = 4;
+        moe.moe_start_layer = 2;
+        let moe_total = model_parameter_count(&data, true, &moe);
+        let moe_active = model_active_parameter_count(&data, true, &moe);
+        assert!(moe_active < moe_total);
+        assert!(moe_active > total);
+        let moe_muon = model_muon_parameter_count(&moe);
+        let moe_adamw = model_adamw_parameter_count(&data, true, &moe);
+        assert_eq!(moe_total, 58_279_960);
+        assert_eq!(moe_active, 34_687_000);
+        assert_eq!(moe_muon, 40_370_176);
+        assert_eq!(moe_adamw, 17_909_784);
+        assert_eq!(moe_muon + moe_adamw, moe_total);
+        assert!(moe_muon > muon, "extra MoE experts are LowRank A/B updated by Muon");
+        assert!(moe_adamw > adamw, "MoE routers stay on AdamW");
+    }
+
+    #[test]
     fn sft_tui_rows_keep_lowrank_lora_fields_and_defaults() {
         let settings = SftSettings::default();
         let rows = sft_setting_rows(&settings);
-        assert_eq!(rows.len(), 37);
+        assert_eq!(rows.len(), 44);
         let labels: Vec<&str> = rows.iter().map(|(label, _)| *label).collect();
         assert_eq!(labels[0], "Base checkpoint");
         assert_eq!(labels[8], "Max steps");
-        assert_eq!(labels[18], "LoRA rank");
-        assert_eq!(labels[22], "LoRA layers");
-        assert_eq!(labels[23], "MoE aux-loss");
-        assert_eq!(labels[24], "Micro-batch");
-        assert_eq!(labels[25], "Gradient checkpointing");
-        assert_eq!(labels[26], "DPO preferences JSONL");
-        assert_eq!(labels[27], "DPO output directory");
-        assert_eq!(labels[28], "DPO init adapter");
-        assert_eq!(labels[29], "DPO max steps");
-        assert_eq!(labels[30], "DPO resume");
-        assert_eq!(labels[31], "DPO batch size");
-        assert_eq!(labels[32], "DPO max sequence length");
-        assert_eq!(labels[33], "DPO learning rate");
-        assert_eq!(labels[34], "DPO beta");
-        assert_eq!(labels[35], "DPO save every");
-        assert_eq!(labels[36], "DPO log every");
-        assert_eq!(rows[24].1, "Auto");
-        assert_eq!(rows[25].1, "false");
-        assert_eq!(rows[28].1, "Auto (latest SFT adapter)");
-        assert_eq!(rows[32].1, "Model max");
-        assert_eq!(rows[29].1, "100");
-        assert_eq!(rows[31].1, "4");
-        assert_eq!(rows[34].1, "0.1");
+        assert_eq!(labels[9], "Epochs");
+        assert_eq!(labels[10], "Early stop patience");
+        assert_eq!(labels[11], "Batch size");
+        assert_eq!(labels[20], "LoRA rank");
+        assert_eq!(labels[24], "LoRA layers");
+        assert_eq!(labels[25], "MoE aux-loss");
+        assert_eq!(labels[26], "Micro-batch");
+        assert_eq!(labels[27], "Gradient checkpointing");
+        assert_eq!(labels[28], "DPO preferences JSONL");
+        assert_eq!(labels[29], "DPO output directory");
+        assert_eq!(labels[30], "DPO init adapter");
+        assert_eq!(labels[31], "DPO max steps");
+        assert_eq!(labels[32], "DPO resume");
+        assert_eq!(labels[33], "DPO batch size");
+        assert_eq!(labels[34], "DPO max sequence length");
+        assert_eq!(labels[35], "DPO learning rate");
+        assert_eq!(labels[36], "DPO beta");
+        assert_eq!(labels[37], "DPO save every");
+        assert_eq!(labels[38], "DPO log every");
+        assert_eq!(labels[39], "DPO epochs");
+        assert_eq!(labels[40], "DPO early stop patience");
+        assert_eq!(labels[41], "DPO validation JSONL");
+        assert_eq!(labels[42], "DPO validation every");
+        assert_eq!(labels[43], "DPO validation batches");
+        assert_eq!(rows[9].1, "0");
+        assert_eq!(rows[10].1, "0");
+        assert_eq!(rows[26].1, "Auto");
+        assert_eq!(rows[27].1, "false");
+        assert_eq!(rows[30].1, "Auto (latest SFT adapter)");
+        assert_eq!(rows[34].1, "Model max");
+        assert_eq!(rows[31].1, "100");
+        assert_eq!(rows[33].1, "4");
+        assert_eq!(rows[36].1, "0.1");
+        assert_eq!(rows[39].1, "0");
+        assert_eq!(rows[40].1, "0");
+        assert_eq!(rows[42].1, "100");
+        assert_eq!(rows[43].1, "Full split");
         assert!(rows.iter().all(|(label, _)| !label.contains("kernel")));
         assert_eq!(settings.lora_rank, 8);
         assert_eq!(settings.lora_targets, "all");
@@ -8156,12 +8661,13 @@ mod sft_tui_tests {
         assert_eq!(sft_setting_groups()[3].title, "DPO");
         assert_eq!(
             sft_setting_groups()[3].indices,
-            &[26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
+            &[28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43]
         );
         assert_eq!(settings.dpo_data, "data/dpo_preferences.jsonl");
         assert_eq!(settings.dpo_output, "target/octox_sft_dpo");
         assert_eq!(settings.dpo_max_seq_len, 0);
         assert_eq!(settings.dpo_beta, 0.1);
+        assert_eq!(settings.dpo_validation_interval, 100);
     }
 
     fn write_fake_sft_adapter(dir: &std::path::Path, lora: &LoraConfig) {
@@ -8267,35 +8773,70 @@ mod sft_tui_tests {
 
     #[test]
     fn dpo_tui_validation_edits_and_output_preflight() {
+        let root = std::env::temp_dir().join(format!(
+            "octox_dpo_tui_preflight_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let fake_adapter = root.join("sft_out/adapters/adapter-000010");
+        write_fake_sft_adapter(
+            &fake_adapter,
+            &sft_lora_config(&SftSettings::default()).unwrap(),
+        );
         let mut settings = SftSettings::default();
+        settings.output = root.join("sft_out").display().to_string();
         assert!(validate_dpo_settings(&settings).is_ok());
-        assert!(dpo_cli_args(&settings).is_err()); // no SFT adapter yet
+        assert!(dpo_cli_args(&settings).is_ok());
 
-        apply_sft_setting_value(&mut settings, 26, "data/prefs.jsonl").unwrap();
+        apply_sft_setting_value(&mut settings, 28, "data/prefs.jsonl").unwrap();
         assert_eq!(settings.dpo_data, "data/prefs.jsonl");
-        assert!(apply_sft_setting_value(&mut settings, 26, "").is_err());
-        apply_sft_setting_value(&mut settings, 27, "target/my_dpo").unwrap();
+        assert!(apply_sft_setting_value(&mut settings, 28, "").is_err());
+        apply_sft_setting_value(&mut settings, 29, "target/my_dpo").unwrap();
         assert_eq!(settings.dpo_output, "target/my_dpo");
-        assert!(apply_sft_setting_value(&mut settings, 27, "").is_err());
-        apply_sft_setting_value(&mut settings, 29, "25").unwrap();
+        assert!(apply_sft_setting_value(&mut settings, 29, "").is_err());
+        apply_sft_setting_value(&mut settings, 31, "25").unwrap();
         assert_eq!(settings.dpo_max_steps, 25);
-        assert!(apply_sft_setting_value(&mut settings, 29, "0").is_err());
-        apply_sft_setting_value(&mut settings, 31, "2").unwrap();
         assert!(apply_sft_setting_value(&mut settings, 31, "0").is_err());
-        apply_sft_setting_value(&mut settings, 32, "0").unwrap();
-        assert_eq!(settings.dpo_max_seq_len, 0);
-        assert!(apply_sft_setting_value(&mut settings, 32, "2").is_err());
-        apply_sft_setting_value(&mut settings, 33, "0.0002").unwrap();
+        apply_sft_setting_value(&mut settings, 33, "2").unwrap();
         assert!(apply_sft_setting_value(&mut settings, 33, "0").is_err());
-        apply_sft_setting_value(&mut settings, 34, "0.2").unwrap();
-        assert!(apply_sft_setting_value(&mut settings, 34, "0").is_err());
+        apply_sft_setting_value(&mut settings, 34, "0").unwrap();
+        assert_eq!(settings.dpo_max_seq_len, 0);
+        assert!(apply_sft_setting_value(&mut settings, 34, "2").is_err());
+        apply_sft_setting_value(&mut settings, 35, "0.0002").unwrap();
         assert!(apply_sft_setting_value(&mut settings, 35, "0").is_err());
+        apply_sft_setting_value(&mut settings, 36, "0.2").unwrap();
         assert!(apply_sft_setting_value(&mut settings, 36, "0").is_err());
-        apply_sft_setting_value(&mut settings, 28, "target/sft/adapters/adapter-000010")
+        assert!(apply_sft_setting_value(&mut settings, 37, "0").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 38, "0").is_err());
+        apply_sft_setting_value(&mut settings, 30, &fake_adapter.display().to_string())
             .unwrap();
         assert_eq!(
             settings.dpo_init_adapter,
-            "target/sft/adapters/adapter-000010"
+            fake_adapter.display().to_string()
+        );
+        // DPO epochs override max steps; validation options are passed through.
+        apply_sft_setting_value(&mut settings, 31, "0").unwrap_err();
+        apply_sft_setting_value(&mut settings, 39, "2").unwrap();
+        apply_sft_setting_value(&mut settings, 31, "0").unwrap();
+        assert_eq!(settings.dpo_max_steps, 0);
+        assert_eq!(settings.dpo_epochs, 2);
+        apply_sft_setting_value(&mut settings, 42, "0").unwrap_err();
+        apply_sft_setting_value(&mut settings, 40, "1").unwrap_err();
+        apply_sft_setting_value(&mut settings, 41, "data/prefs_val.jsonl").unwrap();
+        apply_sft_setting_value(&mut settings, 40, "1").unwrap();
+        apply_sft_setting_value(&mut settings, 42, "50").unwrap();
+        apply_sft_setting_value(&mut settings, 43, "4").unwrap();
+        assert_eq!(settings.dpo_validation_interval, 50);
+        assert_eq!(settings.dpo_validation_batches, 4);
+        let args = dpo_cli_args(&settings).unwrap();
+        assert!(args.windows(2).any(|w| w == ["--epochs", "2"]));
+        assert!(args.windows(2).any(|w| w == ["--max-steps", "0"]));
+        assert!(args.windows(2).any(|w| w == ["--early-stop-patience", "1"]));
+        assert!(args.windows(2).any(|w| w == ["--validation-interval", "50"]));
+        assert!(args.windows(2).any(|w| w == ["--validation-batches", "4"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--validation-data", "data/prefs_val.jsonl"])
         );
 
         let mut invalid = SftSettings::default();
@@ -8306,23 +8847,21 @@ mod sft_tui_tests {
         invalid.dpo_batch_size = 0;
         assert!(validate_dpo_settings(&invalid).is_err());
 
-        let root = std::env::temp_dir().join(format!(
-            "octox_dpo_tui_preflight_{}",
-            std::process::id()
-        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("dpo_run.json"), "{}").unwrap();
+        let dpo_base = root.join("dpo_out");
+        assert_eq!(allocate_posttrain_output_dir(&dpo_base).unwrap(), dpo_base);
+        assert_eq!(
+            allocate_posttrain_output_dir(&dpo_base).unwrap(),
+            root.join("dpo_out_001")
+        );
         let mut preflight = SftSettings::default();
-        preflight.dpo_output = root.display().to_string();
-        let error = dpo_output_preflight(&preflight).unwrap_err();
-        assert!(error.contains("already has dpo_run.json"));
-        assert!(error.contains("saved checkpoints: none yet"));
-        assert!(error.contains("DPO resume"));
-        preflight.dpo_resume = "target/octox_sft_dpo/dpo/dpo-000050".into();
+        preflight.dpo_output = dpo_base.display().to_string();
         assert!(dpo_output_preflight(&preflight).is_ok());
-        preflight.dpo_resume.clear();
-        std::fs::remove_file(root.join("dpo_run.json")).unwrap();
+        preflight.dpo_resume = "target/octox_sft_dpo/dpo/dpo-000050".into();
+        let error = dpo_output_preflight(&preflight).unwrap_err();
+        assert!(error.contains("dpo_run.json"), "{error}");
+        std::fs::write(dpo_base.join("dpo_run.json"), "{}").unwrap();
         assert!(dpo_output_preflight(&preflight).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -8342,7 +8881,7 @@ mod sft_tui_tests {
         )
         .unwrap();
         let steps = dpo_steps_per_epoch(path.to_str().unwrap(), 2).unwrap();
-        assert_eq!(steps, 1);
+        assert_eq!(steps, 2);
         assert!(dpo_steps_per_epoch(path.to_str().unwrap(), 4).is_err());
         assert!(dpo_steps_per_epoch(path.to_str().unwrap(), 0).is_err());
 

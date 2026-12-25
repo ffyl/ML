@@ -125,6 +125,59 @@ mod tests {
     }
 
     #[test]
+    fn masked_loss_excludes_masked_prompt_targets_from_shifted_loss() {
+        let device = cuda();
+        // labels[:, 1..] = [-100, 2, 1]: logits positions 0 and 3 are ignored;
+        // only logits[1] -> token 2 and logits[2] -> token 1 contribute.
+        let logits = Tensor::<3>::from_data(
+            TensorData::new(
+                vec![
+                    5.0f32, 0.0, 0.0, // position 0: paired with masked label
+                    0.0, 0.0, 4.0, // position 1 -> target 2
+                    0.0, 3.0, 0.0, // position 2 -> target 1
+                    0.0, 0.0, 6.0, // position 3: no next target (unused)
+                ],
+                [1, 4, 3],
+            ),
+            &device,
+        );
+        let labels =
+            Tensor::<2, Int>::from_data(TensorData::new(vec![-100i32, -100, 2, 1], [1, 4]), &device);
+        let loss = masked_next_token_loss(logits.clone(), labels.clone())
+            .unwrap()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        let log_soft = log_softmax(logits.clone(), 2);
+        let values = log_soft.into_data().try_to_vec::<f32>().unwrap();
+        let expected = -(values[3 + 2] + values[6 + 1]) / 2.0;
+        assert!(
+            (loss - expected).abs() < 1e-5,
+            "loss={loss} expected={expected}"
+        );
+
+        // Altering logits paired with masked/final positions must not change loss.
+        let altered = Tensor::<3>::from_data(
+            TensorData::new(
+                vec![
+                    0.0f32, 9.0, 0.0, //
+                    0.0, 0.0, 4.0, //
+                    0.0, 3.0, 0.0, //
+                    9.0, 0.0, 0.0, //
+                ],
+                [1, 4, 3],
+            ),
+            &device,
+        );
+        let loss_again = masked_next_token_loss(altered, labels)
+            .unwrap()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        assert!((loss - loss_again).abs() < 1e-6);
+    }
+
+    #[test]
     fn masked_loss_ignores_padding_targets() {
         let device = cuda();
         let logits = Tensor::<3>::from_data(

@@ -27,6 +27,7 @@ use tokenizers::Tokenizer;
 
 use crate::data::wiki::{BOS_ID, EOS_ID};
 use crate::models::generation::{load_inference_checkpoint, model_config_from_run};
+use crate::models::transformer::LowRankTransformer;
 
 use super::adapter::{
     AdapterMetadata, AdapterResult, AdapterTrainingState, ModelConfigRecord, load_lora_adapter,
@@ -43,15 +44,27 @@ use super::trainer::{
 
 pub const DPO_RUN_FORMAT_VERSION: u32 = 1;
 pub const DPO_CHECKPOINT_RETENTION: usize = 2;
+pub const DPO_DEFAULT_VALIDATION_INTERVAL: usize = 100;
+
+fn default_dpo_validation_interval() -> usize {
+    DPO_DEFAULT_VALIDATION_INTERVAL
+}
 
 #[derive(Clone, Debug)]
 pub struct DpoOptions {
     pub base_checkpoint: PathBuf,
     pub tokenizer: PathBuf,
     pub data: PathBuf,
+    pub validation_data: Option<PathBuf>,
+    pub validation_interval: usize,
+    pub validation_batches: usize,
+    pub early_stop_patience: usize,
     pub output: PathBuf,
     pub resume: Option<PathBuf>,
     pub init_adapter: Option<PathBuf>,
+    /// `0` uses `max_steps` directly; `> 0` trains for this many full dataset
+    /// epochs and overrides `max_steps`.
+    pub epochs: usize,
     pub max_steps: usize,
     pub batch_size: usize,
     pub max_seq_len: usize,
@@ -75,6 +88,16 @@ pub struct DpoRunConfig {
     pub tokenizer_path: String,
     pub tokenizer_sha256: String,
     pub data_path: String,
+    #[serde(default)]
+    pub validation_data_path: Option<String>,
+    #[serde(default = "default_dpo_validation_interval")]
+    pub validation_interval: usize,
+    #[serde(default)]
+    pub validation_batches: usize,
+    #[serde(default)]
+    pub epochs: usize,
+    #[serde(default)]
+    pub early_stop_patience: usize,
     pub seed: u64,
     pub batch_size: usize,
     pub max_seq_len: usize,
@@ -105,6 +128,9 @@ impl DpoRunConfig {
             && self.tokenizer_path == other.tokenizer_path
             && self.tokenizer_sha256 == other.tokenizer_sha256
             && self.data_path == other.data_path
+            && self.validation_data_path == other.validation_data_path
+            && self.validation_interval == other.validation_interval
+            && self.validation_batches == other.validation_batches
             && self.seed == other.seed
             && self.batch_size == other.batch_size
             && self.max_seq_len == other.max_seq_len
@@ -130,7 +156,15 @@ pub struct DpoSummary {
     pub final_reward_chosen: Option<f64>,
     pub final_reward_rejected: Option<f64>,
     pub final_reward_margin: Option<f64>,
+    pub validation_loss: Option<f64>,
+    pub validation_accuracy: Option<f64>,
+    pub best_validation_loss: Option<f64>,
+    pub best_validation_step: Option<usize>,
+    /// Early-stopped best checkpoint, or the latest checkpoint when validation
+    /// never produced a best snapshot.
     pub dpo_checkpoint: String,
+    pub best_checkpoint: Option<String>,
+    pub early_stopped: bool,
     pub init_adapter: Option<String>,
     pub base_model_sha256: String,
     pub tokenizer_sha256: String,
@@ -417,6 +451,138 @@ fn save_dpo_checkpoint(
     Ok((directory, saved_metadata))
 }
 
+fn save_best_dpo_checkpoint(
+    output_dir: &Path,
+    step: usize,
+    adapter: &LoraAdapter,
+    optimizer: &ModuleOptimizer,
+    metadata: &AdapterMetadata,
+    training: AdapterTrainingState,
+) -> AdapterResult<PathBuf> {
+    let directory = output_dir.join("best").join(format!("dpo-{step:06}"));
+    let mut metadata = metadata.clone();
+    metadata.training = Some(training);
+    let mut saved_metadata = save_lora_adapter(&directory, adapter, &metadata)?;
+    optimizer.save(directory.join("optimizer.bpk"))?;
+    let optimizer_sha = sha256_file(directory.join("optimizer.bpk"))?;
+    if let Some(training) = saved_metadata.training.as_mut() {
+        training.parameter_ids = parameter_ids(adapter);
+        training.optimizer_sha256 = Some(optimizer_sha);
+    }
+    update_adapter_metadata(&directory, &saved_metadata)?;
+    retain_latest_checkpoints(output_dir.join("best"), "dpo-", 1)?;
+    Ok(directory)
+}
+
+struct DpoEvaluation {
+    loss: f64,
+    accuracy: f64,
+    pairs: usize,
+    batches: usize,
+    full_split: bool,
+    duration_seconds: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_dpo(
+    base_model: &LowRankTransformer,
+    policy_adapter: &LoraAdapter,
+    reference_adapter: Option<&LoraAdapter>,
+    dataset: &PreferenceDataset,
+    tokenizer: &Tokenizer,
+    dpo_beta: f32,
+    max_seq_len: usize,
+    vocab_size: usize,
+    batch_size: usize,
+    validation_batches: usize,
+    device: &Device,
+) -> Result<DpoEvaluation, String> {
+    let started = Instant::now();
+    let inference_model = base_model.valid();
+    let policy = policy_adapter.valid();
+    let mut reader = dataset.open_reader()?;
+    let batch_size = batch_size.max(1);
+    let full_split = validation_batches == 0;
+    let mut order: Vec<usize> = (0..dataset.len()).collect();
+    if !full_split {
+        order.truncate(
+            validation_batches
+                .saturating_mul(batch_size)
+                .min(dataset.len()),
+        );
+    }
+    if order.is_empty() {
+        return Err("validation dataset contains no preference pairs".into());
+    }
+    let total_batches = order.len().div_ceil(batch_size);
+    let mut loss_sum = 0.0f64;
+    let mut correct = 0usize;
+    let mut pairs = 0usize;
+    for chunk in order.chunks(batch_size) {
+        for index in chunk {
+            let record = reader.read(*index)?;
+            let (chosen, rejected) = encode_preference(
+                &record,
+                tokenizer,
+                max_seq_len,
+                vocab_size,
+                BOS_ID,
+                EOS_ID,
+            )?;
+            let chosen_input = input_tensor(&chosen, device);
+            let chosen_labels = label_tensor(&chosen, device);
+            let rejected_input = input_tensor(&rejected, device);
+            let rejected_labels = label_tensor(&rejected, device);
+            let ref_chosen_logits = inference_model
+                .forward_with_adapter(chosen_input.clone(), reference_adapter)
+                .map_err(|error| error.to_string())?;
+            let ref_rejected_logits = inference_model
+                .forward_with_adapter(rejected_input.clone(), reference_adapter)
+                .map_err(|error| error.to_string())?;
+            let ref_chosen_logp =
+                masked_response_logprob(ref_chosen_logits, chosen_labels.clone())?;
+            let ref_rejected_logp =
+                masked_response_logprob(ref_rejected_logits, rejected_labels.clone())?;
+            let policy_chosen_logits = inference_model
+                .forward_with_adapter(chosen_input, Some(&policy))
+                .map_err(|error| error.to_string())?;
+            let policy_rejected_logits = inference_model
+                .forward_with_adapter(rejected_input, Some(&policy))
+                .map_err(|error| error.to_string())?;
+            let policy_chosen_logp =
+                masked_response_logprob(policy_chosen_logits, chosen_labels)?;
+            let policy_rejected_logp =
+                masked_response_logprob(policy_rejected_logits, rejected_labels)?;
+            let loss = dpo_loss(
+                policy_chosen_logp.clone(),
+                policy_rejected_logp.clone(),
+                ref_chosen_logp,
+                ref_rejected_logp,
+                dpo_beta,
+            )?;
+            let loss_value = scalar_f32(loss)?;
+            if !loss_value.is_finite() {
+                return Err("validation DPO loss is non-finite".into());
+            }
+            let policy_chosen = scalar_f32(policy_chosen_logp)?;
+            let policy_rejected = scalar_f32(policy_rejected_logp)?;
+            loss_sum += loss_value as f64;
+            if policy_chosen > policy_rejected {
+                correct += 1;
+            }
+            pairs += 1;
+        }
+    }
+    Ok(DpoEvaluation {
+        loss: loss_sum / pairs.max(1) as f64,
+        accuracy: correct as f64 / pairs.max(1) as f64,
+        pairs,
+        batches: total_batches,
+        full_split,
+        duration_seconds: started.elapsed().as_secs_f64(),
+    })
+}
+
 struct StepMetrics {
     loss: f64,
     policy_chosen: f64,
@@ -426,9 +592,48 @@ struct StepMetrics {
     accuracy: f64,
 }
 
+fn restore_best_dpo_checkpoint(output_dir: &Path) -> Option<((usize, f64), String)> {
+    let content = fs::read_to_string(output_dir.join("metrics.jsonl")).ok()?;
+    let mut best: Option<(usize, f64)> = None;
+    for line in content.lines() {
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(step) = row.get("step").and_then(|value| value.as_u64()) else {
+            continue;
+        };
+        let Ok(step) = usize::try_from(step) else {
+            continue;
+        };
+        let Some(loss) = row
+            .get("validation_loss")
+            .and_then(|value| value.as_f64())
+            .filter(|loss| loss.is_finite())
+        else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(_, current)| loss < *current) {
+            best = Some((step, loss));
+        }
+    }
+    let (step, loss) = best?;
+    let directory = output_dir.join("best").join(format!("dpo-{step:06}"));
+    if directory.join("adapter.json").is_file() && directory.join("optimizer.bpk").is_file() {
+        Some(((step, loss), directory.display().to_string()))
+    } else {
+        None
+    }
+}
+
 pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
-    if options.max_steps == 0 {
-        return Err("max_steps must be positive".into());
+    if options.epochs == 0 && options.max_steps == 0 {
+        return Err("either epochs or max_steps must be positive".into());
+    }
+    if options.validation_interval == 0 {
+        return Err("validation_interval must be positive".into());
+    }
+    if options.early_stop_patience > 0 && options.validation_data.is_none() {
+        return Err("early_stop_patience requires validation_data".into());
     }
     if options.batch_size == 0 {
         return Err("batch_size must be positive".into());
@@ -486,6 +691,23 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
         )
         .into());
     }
+    let validation_dataset = match options.validation_data.as_deref() {
+        Some(path) => Some(PreferenceDataset::index(path)?),
+        None => None,
+    };
+    // Include the final partial batch so every preference pair is trained each epoch.
+    let batches_per_epoch = dataset.len().div_ceil(options.batch_size);
+    if batches_per_epoch == 0 {
+        return Err("DPO dataset contains no records".into());
+    }
+    let total_steps = if options.epochs > 0 {
+        options
+            .epochs
+            .checked_mul(batches_per_epoch)
+            .ok_or("epoch step budget overflowed")?
+    } else {
+        options.max_steps
+    };
 
     fs::create_dir_all(&options.output)?;
     let run_config_path = options.output.join("dpo_run.json");
@@ -560,10 +782,18 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
         tokenizer_path: options.tokenizer.display().to_string(),
         tokenizer_sha256: tokenizer_sha256.clone(),
         data_path: options.data.display().to_string(),
+        validation_data_path: options
+            .validation_data
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        validation_interval: options.validation_interval,
+        validation_batches: options.validation_batches,
+        epochs: options.epochs,
+        early_stop_patience: options.early_stop_patience,
         seed: options.seed,
         batch_size: options.batch_size,
         max_seq_len,
-        max_steps: options.max_steps,
+        max_steps: total_steps,
         learning_rate: options.learning_rate,
         weight_decay: options.weight_decay,
         beta_2: options.beta_2,
@@ -663,12 +893,8 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
             (adapter, metadata, 0usize, 0u64, 0usize, optimizer)
         };
 
-    if completed_steps >= options.max_steps {
-        return Err("resume DPO checkpoint already reached max_steps".into());
-    }
-    let batches_per_epoch = dataset.len() / options.batch_size;
-    if batches_per_epoch == 0 {
-        return Err("DPO dataset does not contain a full batch".into());
+    if completed_steps >= total_steps {
+        return Err("resume DPO checkpoint already reached the step budget".into());
     }
     if position >= batches_per_epoch {
         return Err("resume batch position is outside the current DPO dataset epoch".into());
@@ -683,10 +909,22 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_default();
+    let mut last_saved_step = completed_steps;
+    let mut best_validation: Option<(usize, f64)> = None;
+    let mut last_validation: Option<(f64, f64)> = None;
+    let mut best_checkpoint: Option<String> = None;
+    if options.resume.is_some() {
+        if let Some((validation, checkpoint)) = restore_best_dpo_checkpoint(&options.output) {
+            best_validation = Some(validation);
+            best_checkpoint = Some(checkpoint);
+        }
+    }
+    let mut validations_without_improvement = 0usize;
+    let mut early_stopped = false;
     let started = Instant::now();
 
     println!(
-        "DPO LoRA: base={} init_adapter={} params={} lora_rank={} alpha={} targets={:?} layers={:?} steps={} batch={} seq_len={} lr={} beta={} seed={}",
+        "DPO LoRA: base={} init_adapter={} params={} lora_rank={} alpha={} targets={:?} layers={:?} steps={} epochs={} early_stop_patience={} batch={} seq_len={} lr={} beta={} seed={} validation_interval={} validation_batches={} (0=full)",
         checkpoint_dir.display(),
         init_adapter_path
             .as_ref()
@@ -697,19 +935,30 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
         lora_config.alpha,
         lora_config.target_modules,
         lora_config.target_layers,
-        options.max_steps,
+        total_steps,
+        options.epochs,
+        options.early_stop_patience,
         options.batch_size,
         max_seq_len,
         options.learning_rate,
         options.dpo_beta,
         options.seed,
+        options.validation_interval,
+        options.validation_batches,
     );
 
-    while completed_steps < options.max_steps {
+    while completed_steps < total_steps {
         let step_started = Instant::now();
         let step_base = position
             .checked_mul(options.batch_size)
             .ok_or("batch position overflow")?;
+        let batch_records = dataset
+            .len()
+            .saturating_sub(step_base)
+            .min(options.batch_size);
+        if batch_records == 0 {
+            return Err("DPO batch position is outside the dataset epoch".into());
+        }
         let mut metrics = StepMetrics {
             loss: 0.0,
             policy_chosen: 0.0,
@@ -722,7 +971,7 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
         let mut valid_targets = 0usize;
         let mut seq_len = 0usize;
 
-        for offset in 0..options.batch_size {
+        for offset in 0..batch_records {
             let index = current_order[step_base + offset];
             let record = reader.read(index)?;
             let (chosen, rejected) = encode_preference(
@@ -737,7 +986,7 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
             seq_len = seq_len
                 .max(chosen.input_ids.len())
                 .max(rejected.input_ids.len());
-            let weight = 1.0f32 / options.batch_size as f32;
+            let weight = 1.0f32 / batch_records as f32;
 
             let chosen_input = input_tensor(&chosen, &device);
             let chosen_labels = label_tensor(&chosen, &device);
@@ -829,6 +1078,75 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
         });
         let duration = step_started.elapsed().as_secs_f64();
         let reward_margin = metrics.reward_chosen - metrics.reward_rejected;
+        let end_of_epoch = position + 1 >= batches_per_epoch;
+        let mut stop_early = false;
+        let validation_due = validation_dataset.is_some()
+            && (completed_steps % options.validation_interval == 0
+                || end_of_epoch
+                || completed_steps == total_steps);
+        let mut validation_metrics: Option<(f64, f64)> = None;
+        if validation_due {
+            if let Some(validation) = validation_dataset.as_ref() {
+                let evaluation = evaluate_dpo(
+                    &base_model,
+                    &adapter,
+                    reference_adapter.as_ref(),
+                    validation,
+                    &tokenizer,
+                    options.dpo_beta,
+                    max_seq_len,
+                    model_config.vocab_size,
+                    options.batch_size,
+                    options.validation_batches,
+                    &device,
+                )?;
+                last_validation = Some((evaluation.loss, evaluation.accuracy));
+                validation_metrics = Some((evaluation.loss, evaluation.accuracy));
+                if best_validation
+                    .as_ref()
+                    .is_none_or(|(_, best)| evaluation.loss < *best)
+                {
+                    best_validation = Some((completed_steps, evaluation.loss));
+                    validations_without_improvement = 0;
+                    let next_epoch = if end_of_epoch { epoch + 1 } else { epoch };
+                    let next_position = if end_of_epoch { 0 } else { position + 1 };
+                    let training = AdapterTrainingState {
+                        completed_steps,
+                        next_epoch,
+                        next_position,
+                        parameter_ids: parameter_ids(&adapter),
+                        optimizer_sha256: None,
+                    };
+                    let best_dir = save_best_dpo_checkpoint(
+                        &options.output,
+                        completed_steps,
+                        &adapter,
+                        &optimizer,
+                        &metadata,
+                        training,
+                    )?;
+                    best_checkpoint = Some(best_dir.display().to_string());
+                } else {
+                    validations_without_improvement += 1;
+                }
+                if options.early_stop_patience > 0
+                    && validations_without_improvement >= options.early_stop_patience
+                {
+                    stop_early = true;
+                }
+                println!(
+                    "step {}/{} dpo validation: loss={:.6} accuracy={:.3} pairs={} batches={} full_split={} {:.2}s",
+                    completed_steps,
+                    total_steps,
+                    evaluation.loss,
+                    evaluation.accuracy,
+                    evaluation.pairs,
+                    evaluation.batches,
+                    evaluation.full_split,
+                    evaluation.duration_seconds
+                );
+            }
+        }
         let metric = serde_json::json!({
             "step": completed_steps,
             "epoch": epoch,
@@ -848,13 +1166,15 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
             "seq_len": seq_len,
             "step_seconds": duration,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
+            "validation_loss": validation_metrics.map(|(loss, _)| loss),
+            "validation_accuracy": validation_metrics.map(|(_, accuracy)| accuracy),
         });
         write_metrics_line(&metrics_path, &metric)?;
-        if completed_steps % options.log_every == 0 || completed_steps == options.max_steps {
+        if completed_steps % options.log_every == 0 || completed_steps == total_steps {
             println!(
                 "step {}/{} dpo_loss={:.6} reward_margin={:.4} acc={:.3} grad_norm={:.4} {:.3}s",
                 completed_steps,
-                options.max_steps,
+                total_steps,
                 metrics.loss,
                 reward_margin,
                 metrics.accuracy,
@@ -870,7 +1190,7 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
             current_order = dataset.shuffled_order(options.seed, epoch);
         }
 
-        if completed_steps % options.save_every == 0 || completed_steps == options.max_steps {
+        if completed_steps % options.save_every == 0 || completed_steps == total_steps {
             let training = AdapterTrainingState {
                 completed_steps,
                 next_epoch: epoch,
@@ -888,10 +1208,19 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
             )?;
             metadata = saved_metadata;
             last_checkpoint = dir.display().to_string();
+            last_saved_step = completed_steps;
+        }
+        if stop_early {
+            early_stopped = true;
+            println!(
+                "early stop at step {}: no validation improvement for {} checks",
+                completed_steps, validations_without_improvement
+            );
+            break;
         }
     }
 
-    if last_checkpoint.is_empty() {
+    if completed_steps > last_saved_step {
         let training = AdapterTrainingState {
             completed_steps,
             next_epoch: epoch,
@@ -920,7 +1249,15 @@ pub fn train_dpo(options: DpoOptions) -> AdapterResult<DpoSummary> {
         final_reward_chosen: Some(final_metrics.reward_chosen),
         final_reward_rejected: Some(final_metrics.reward_rejected),
         final_reward_margin: Some(final_metrics.reward_chosen - final_metrics.reward_rejected),
-        dpo_checkpoint: last_checkpoint,
+        validation_loss: last_validation.map(|(loss, _)| loss),
+        validation_accuracy: last_validation.map(|(_, accuracy)| accuracy),
+        best_validation_loss: best_validation.map(|(_, loss)| loss),
+        best_validation_step: best_validation.map(|(step, _)| step),
+        dpo_checkpoint: best_checkpoint
+            .clone()
+            .unwrap_or_else(|| last_checkpoint.clone()),
+        best_checkpoint,
+        early_stopped,
         init_adapter: run_config.init_adapter.clone(),
         base_model_sha256,
         tokenizer_sha256,

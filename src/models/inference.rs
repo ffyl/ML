@@ -16,6 +16,7 @@ use burn::tensor::{Bool, Int, TensorData};
 use tokenizers::Tokenizer;
 
 use crate::models::generation::{GreedyGeneration, decode_human_readable};
+use crate::models::stop_conditions::{StopMonitor, StopOptions, StopReason};
 use crate::models::transformer::LowRankTransformer;
 use crate::sft::lora::LoraAdapter;
 
@@ -306,6 +307,40 @@ pub fn speculative_generate_with_adapter(
     eos_token_id: u32,
     device: &Device,
 ) -> InferenceResult<GreedyGeneration> {
+    speculative_generate_with_adapter_with_options(
+        model,
+        adapter,
+        mtp,
+        max_draft_tokens,
+        tokenizer,
+        prompt,
+        max_new_tokens,
+        max_sequence_len,
+        pad_token_id,
+        bos_token_id,
+        eos_token_id,
+        device,
+        StopOptions::default(),
+    )
+}
+
+/// SpeCache greedy generation with explicit centralized stop-condition options.
+#[allow(clippy::too_many_arguments)]
+pub fn speculative_generate_with_adapter_with_options(
+    model: &LowRankTransformer,
+    adapter: Option<&LoraAdapter>,
+    mtp: &MtpHead,
+    max_draft_tokens: usize,
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    max_new_tokens: usize,
+    max_sequence_len: usize,
+    pad_token_id: u32,
+    bos_token_id: u32,
+    eos_token_id: u32,
+    device: &Device,
+    stop_options: StopOptions,
+) -> InferenceResult<GreedyGeneration> {
     let vocabulary_size = tokenizer.get_vocab_size(true);
     if vocabulary_size == 0
         || pad_token_id as usize >= vocabulary_size
@@ -350,7 +385,8 @@ pub fn speculative_generate_with_adapter(
         prefill_hidden.slice([0..1, prompt_len - 1..prompt_len, 0..model.config().d_model]);
     let mut last_token = *context.last().expect("BOS token present");
     let mut token_ids = Vec::with_capacity(max_new_tokens);
-    let mut stopped_on_eos = false;
+    let mut stop_reason = StopReason::MaxTokens;
+    let mut monitor = StopMonitor::new(stop_options, prompt);
 
     while token_ids.len() < max_new_tokens {
         let remaining = max_new_tokens - token_ids.len();
@@ -426,14 +462,32 @@ pub fn speculative_generate_with_adapter(
             candidates.push(u32::try_from(bonus_row)?);
         }
 
+        // Evaluate centralized stop conditions for every candidate in order.
         let mut emitted = Vec::new();
-        let mut hit_eos = false;
+        let mut stop_here = None;
         for token in candidates {
             if token == pad_token_id {
                 return Err("PAD token selected despite being masked".into());
             }
             if token == eos_token_id {
-                hit_eos = true;
+                stop_here = Some(StopReason::Eos);
+                break;
+            }
+            token_ids.push(token);
+            let tentative_text = decode_human_readable(tokenizer, &token_ids)?;
+            if let Some(reason) = monitor.observe(
+                token,
+                eos_token_id,
+                &token_ids,
+                &tentative_text,
+                max_new_tokens,
+            ) {
+                if matches!(reason, StopReason::Whitespace | StopReason::Repeat) {
+                    token_ids.pop();
+                } else {
+                    emitted.push(token);
+                }
+                stop_here = Some(reason);
                 break;
             }
             emitted.push(token);
@@ -443,23 +497,16 @@ pub fn speculative_generate_with_adapter(
         // accepted drafts prefix (up to `cache_candidate_count`). Everything
         // after that (at most the corrected/bonus token) must be fed once.
         let cached_accepted = emitted.len().min(cache_candidate_count);
-        let mut emitted_limit = remaining;
-        if hit_eos && emitted.len() == remaining {
-            // Room for the EOS-triggering token is not counted as output.
-        }
-        emitted.truncate(emitted_limit);
-        emitted_limit = emitted.len();
-        let cached_accepted = cached_accepted.min(emitted_limit);
         cache.truncate(context_before + cached_accepted)?;
         context.extend_from_slice(&emitted);
-        token_ids.extend_from_slice(&emitted);
         last_token = *context.last().expect("context is never empty");
 
-        if hit_eos {
-            stopped_on_eos = true;
+        if let Some(reason) = stop_here {
+            stop_reason = reason;
             break;
         }
-        if emitted_limit == 0 || token_ids.len() >= max_new_tokens {
+        if emitted.is_empty() || token_ids.len() >= max_new_tokens {
+            stop_reason = StopReason::MaxTokens;
             break;
         }
 
@@ -480,6 +527,7 @@ pub fn speculative_generate_with_adapter(
             // state are already reflected in the final step.
         }
         if token_ids.len() >= max_new_tokens {
+            stop_reason = StopReason::MaxTokens;
             break;
         }
     }
@@ -488,7 +536,8 @@ pub fn speculative_generate_with_adapter(
     Ok(GreedyGeneration {
         token_ids,
         text,
-        stopped_on_eos,
+        stopped_on_eos: stop_reason == StopReason::Eos,
+        stop_reason,
     })
 }
 
