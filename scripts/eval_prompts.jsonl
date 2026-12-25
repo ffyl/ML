@@ -1,0 +1,31 @@
+{"id":"rust_mutex_rwlock","category":"rust_qa","format":"instruction","prompt":"What is the difference between a mutex and a read-write lock?","expect_any":["Mutex","mutex","RwLock","read-write","writers","readers"]}
+{"id":"rust_borrow_local","category":"rust_qa","format":"instruction","prompt":"Why does Rust borrow checker reject returning a reference to a local variable?","expect_any":["drop","freed","lifetime","owned","outlive","local"]}
+{"id":"rust_ownership","category":"rust_qa","format":"instruction","prompt":"Explain Rust ownership in two sentences.","expect_any":["owner","move","borrow","drop","scope"]}
+{"id":"rust_result_option","category":"rust_qa","format":"instruction","prompt":"When should I use Result versus Option in Rust?","expect_any":["error","absent","None","Err","Ok","missing"]}
+{"id":"rust_borrow_mut","category":"rust_qa","format":"instruction","prompt":"Why does my Rust code fail with 'cannot borrow as mutable'?","expect_any":["mut","reference","borrow","conflict","RefCell"]}
+{"id":"rust_lifetimes","category":"rust_qa","format":"instruction","prompt":"What are lifetimes in Rust and when do I need explicit lifetime annotations?","expect_any":["reference","outlive","borrow","lifetime"]}
+{"id":"rust_string_str","category":"rust_qa","format":"instruction","prompt":"What is the difference between String and &str in Rust?","expect_any":["owned","borrow","heap","str"]}
+{"id":"rust_arc_mutex","category":"rust_qa","format":"instruction","prompt":"Why should I use Arc<Mutex<T>> for shared mutable state across threads?","expect_any":["thread","Mutex","Arc","share","lock"]}
+{"id":"rust_box_rc","category":"rust_qa","format":"instruction","prompt":"What is the difference between Box and Rc in Rust?","expect_any":["heap","shared","ownership","reference"]}
+{"id":"rust_rc_arc","category":"rust_qa","format":"instruction","prompt":"What is the difference between Rc and Arc in Rust?","expect_any":["thread","atomic","single","shared"]}
+{"id":"rust_traits","category":"rust_qa","format":"instruction","prompt":"What is the difference between generics and trait objects in Rust?","expect_any":["compile","dynamic","dispatch","monomorph"]}
+{"id":"rust_process_thread","category":"rust_qa","format":"instruction","prompt":"What is the difference between a process and a thread?","expect_any":["address space","share","memory","thread"]}
+{"id":"rust_stack_heap","category":"rust_qa","format":"instruction","prompt":"What is the difference between the stack and the heap?","expect_any":["stack","heap","pointer","memory"]}
+{"id":"rust_async","category":"rust_qa","format":"instruction","prompt":"What is the difference between an async function and a thread?","expect_any":["future","executor","thread","async"]}
+{"id":"rust_panic_result","category":"rust_qa","format":"instruction","prompt":"What is the difference between panic! and returning Result?","expect_any":["panic","Result","error","recover"]}
+{"id":"rust_add","category":"rust_code","format":"instruction","prompt":"Write a Rust function that adds two integers.","expect_any":["fn ","+"]}
+{"id":"rust_factorial","category":"rust_code","format":"instruction","prompt":"Write a Rust function that returns the factorial of a non-negative integer.","expect_any":["fn ","factorial","product","*"]}
+{"id":"rust_reverse","category":"rust_code","format":"instruction","prompt":"Write a Rust function that reverses a string.","expect_any":["fn ","chars","rev","collect"]}
+{"id":"rust_sum_slice","category":"rust_code","format":"instruction","prompt":"Write a Rust function that sums a slice of integers.","expect_any":["fn ","iter","sum"]}
+{"id":"rust_max_slice","category":"rust_code","format":"instruction","prompt":"Write a Rust function that returns the maximum value in a slice.","expect_any":["fn ","max"]}
+{"id":"rust_words","category":"rust_code","format":"instruction","prompt":"Write a Rust function that counts words in a string.","expect_any":["fn ","split_whitespace","count"]}
+{"id":"rust_parse_double","category":"rust_code","format":"instruction","prompt":"Write a Rust function that parses an integer and doubles it.","expect_any":["fn ","parse","Ok","Result"]}
+{"id":"rust_mutex_counter","category":"rust_code","format":"instruction","prompt":"Write a Rust snippet that increments a shared counter from two threads.","expect_any":["Arc","Mutex","thread","*"]}
+{"id":"linux_du_etc","category":"linux","format":"instruction","prompt":"How do I show the 15 largest directories under /etc at depth 1?","expect_any":["du -h","sort -hr","head"]}
+{"id":"linux_mtime","category":"linux","format":"instruction","prompt":"How do I list files by modification time in Linux?","expect_any":["ls -lt","ls -ltr","find"]}
+{"id":"linux_unique_field","category":"linux","format":"instruction","prompt":"Show unique values from field 5 in events.log.","expect_any":["awk","sort -u","cut"]}
+{"id":"linux_shutdown","category":"linux","format":"instruction","prompt":"Give me the command to shutdown the system immediately","expect_any":["shutdown"]}
+{"id":"linux_zip","category":"linux","format":"instruction","prompt":"Compress everything in /home/user/docs into docs.zip, please","expect_any":["zip -r"]}
+{"id":"code_js_strict","category":"code_continuation","format":"code","prompt":"\"use strict\";\n"}
+{"id":"code_rust_vec","category":"code_continuation","format":"code","prompt":"fn main() {\n    let v = vec![1, 2, 3];\n"}
+{"id":"code_rust_iter","category":"code_continuation","format":"code","prompt":"fn sum_even(xs: &[i32]) -> i32 {\n    xs.iter()\n"}
