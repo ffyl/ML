@@ -18,46 +18,6 @@ pub(crate) fn run_with_args(args: Vec<String>) -> AppResult<()> {
 
 fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult<()> {
     let mut options = parse_options_from(args.into_iter())?;
-    let octonion_forward_kernel = match std::env::var("OCTOX_OCTONION_FORWARD_KERNEL") {
-        Ok(v) => v,
-        Err(_) => {
-            let v = default_octonion_forward_kernel();
-            println!("INFO: OCTOX_OCTONION_FORWARD_KERNEL not set, defaulting to {v}");
-            v
-        }
-    };
-    if octonion_forward_kernel != "baseline"
-        && octonion_forward_kernel != "tiled"
-        && octonion_forward_kernel != "dense_fp16"
-        && octonion_forward_kernel != "dense_bf16"
-        && !(cfg!(feature = "cublas-gemm")
-            && (octonion_forward_kernel == "dense_fp16_cublas"
-                || octonion_forward_kernel == "dense_bf16_cublas"))
-    {
-        return Err(
-            "OCTOX_OCTONION_FORWARD_KERNEL must be baseline, tiled, dense_fp16, dense_bf16, or a cublas variant when cublas-gemm is enabled"
-                .into(),
-        );
-    }
-    let octonion_dw_kernel = match std::env::var("OCTOX_OCTONION_DW_KERNEL") {
-        Ok(v) => v,
-        Err(_) => {
-            let v = if octonion_forward_kernel.contains("bf16") {
-                "dense_bf16".to_owned()
-            } else {
-                default_octonion_dw_kernel()
-            };
-            println!("INFO: OCTOX_OCTONION_DW_KERNEL not set, defaulting to {v}");
-            v
-        }
-    };
-    if octonion_dw_kernel != "baseline"
-        && octonion_dw_kernel != "tiled"
-        && octonion_dw_kernel != "dense_fp16"
-        && octonion_dw_kernel != "dense_bf16"
-    {
-        return Err("OCTOX_OCTONION_DW_KERNEL must be baseline, tiled, dense_fp16, or dense_bf16".into());
-    }
     let manifest = load_manifest(&options.data_dir)?;
     let sequence_length = manifest.windowing.sequence_length;
     let vocab_size = manifest.vocabulary_size;
@@ -95,6 +55,19 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
             options.validation_batches, // 0 = весь сплит
         )?;
 
+    let micro_batch_size = if options.lowrank_cpu_offload {
+        options.batch_size
+    } else {
+        resolve_micro_batch_size(
+            options.micro_batch_size,
+            options.batch_size,
+            options.n_layers,
+            options.d_model,
+            options.d_ff,
+            options.n_heads,
+            sequence_length,
+        )
+    };
     let config = RunConfig {
         stage: options.stage.clone(),
         run_id: run_id.clone(),
@@ -115,9 +88,12 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         layers: options.n_layers,
         sequence_length,
         batch_size: options.batch_size,
+        micro_batch_size,
         max_updates: options.updates,
         optimizer: if options.lowrank_cpu_offload {
             "CpuAdamW (CPU RAM master state)".to_owned()
+        } else if options.optimizer == "muon" {
+            "Burn Muon (LowRank A/B factors) + AdamW (embeddings, norms, lm_head)".to_owned()
         } else {
             "Burn AdamW".to_owned()
         },
@@ -137,17 +113,11 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
             )
         },
         pad_token_id: PAD_ID,
-        device: "CUDA FP32, device 0".to_owned(),
-        initialization: if options.matrix_kernel == "lowrank" {
-            if options.tie_weights {
-                "CUDA device RNG seeded before construction; token/position embeddings Normal(0, 0.02); tied LM projection reuses token embedding weights; LowRank A Normal(0, 1/sqrt(in_features)), B Normal(0, 1/sqrt(rank))".to_owned()
-            } else {
-                "CUDA device RNG seeded before construction; token/position embeddings and LM head Normal(0, 0.02); LowRank A Normal(0, 1/sqrt(in_features)), B Normal(0, 1/sqrt(rank))".to_owned()
-            }
-        } else if options.tie_weights {
-            "CUDA device RNG seeded before construction; token/position embeddings Normal(0, 0.02); tied LM projection reuses token embedding weights; Octonion weights Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned()
+        device: "CUDA, device 0".to_owned(),
+        initialization: if options.tie_weights {
+            "CUDA device RNG seeded before construction; token/position embeddings Normal(0, 0.02); tied LM projection reuses token embedding weights; LowRank A Normal(0, 1/sqrt(in_features)), B Normal(0, 1/sqrt(rank))".to_owned()
         } else {
-            "CUDA device RNG seeded before construction; token/position embeddings and LM head Normal(0, 0.02); Octonion weights Uniform(-1/sqrt(in_features), +1/sqrt(in_features))".to_owned()
+            "CUDA device RNG seeded before construction; token/position embeddings and LM head Normal(0, 0.02); LowRank A Normal(0, 1/sqrt(in_features)), B Normal(0, 1/sqrt(rank))".to_owned()
         },
         tie_weights: options.tie_weights,
         gradient_checkpointing: options.gradient_checkpointing,
@@ -160,30 +130,23 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
             .as_ref()
             .map(|path| path.display().to_string()),
         precision: if options.lowrank_cpu_offload {
-            "FP32 CPU-RAM master LowRank factors/AdamW state; bounded LRU GPU factor cache; FP32 GEMM accumulation/output".to_owned()
-        } else if options.matrix_kernel == "lowrank" {
-            "FP32 LowRank factors and FP32 GEMM accumulation/output".to_owned()
-        } else if octonion_forward_kernel.contains("bf16") || octonion_dw_kernel == "dense_bf16" {
-            "FP32 master weights/optimizer; BF16 Octonion GEMM operands; FP32 GEMM accumulation/output".to_owned()
+            "FP32 CPU-RAM master weights and AdamW state; bounded LRU GPU factor cache; BF16 LowRank GEMM operands; FP32 GEMM accumulation/output".to_owned()
         } else {
-            "FP32".to_owned()
+            "FP32 master weights/optimizer; BF16 LowRank GEMM operands; FP32 GEMM accumulation/output".to_owned()
         },
         model_record_version: 3,
         matrix_kernel: options.matrix_kernel.clone(),
         lowrank_rank: options.lowrank_rank,
         lowrank_cpu_offload: options.lowrank_cpu_offload,
-        architecture: {
-            let matrix_name = if options.matrix_kernel == "lowrank" { "LowRank" } else { "Octonion" };
-            format!(
-                "decoder-only; learned absolute positions; pre-RMSNorm (epsilon 1e-6); fused {matrix_name} QKV D->3D; causal scaled dot-product attention; {matrix_name} attention output; {matrix_name} FFN D->4D->D with GELU; residual connections; {}; {}",
-                if options.tie_weights { "tied FP32 LM projection using token_embedding.weight transpose" } else { "independent dense bias-free LM head" },
-                if options.moe_enabled {
-                    format!("Top-1 sparse MoE with {} experts in layers {}..{}; load-balancing coefficient=0.01", options.moe_experts, options.moe_start_layer, LAYERS - 1)
-                } else { "dense FFN".to_owned() },
-            )
-        },
-        octonion_forward_kernel: octonion_forward_kernel.clone(),
-        octonion_dw_kernel: octonion_dw_kernel.clone(),
+        architecture: format!(
+            "decoder-only; learned absolute positions; pre-RMSNorm (epsilon 1e-6); LowRank QKV D->3D; tiled causal attention with online softmax; LowRank attention output; LowRank FFN D->4D->D with GELU; residual connections; {}; {}",
+            if options.tie_weights { "tied LM projection using token_embedding.weight transpose" } else { "independent dense bias-free LM head" },
+            if options.moe_enabled {
+                format!("Top-1 sparse MoE with {} experts in layers {}..{}; load-balancing coefficient=0.01", options.moe_experts, options.moe_start_layer, options.n_layers - 1)
+            } else { "dense FFN".to_owned() },
+        ),
+        attention_kernel: default_attention_kernel(),
+        lowrank_gemm_kernel: default_lowrank_gemm_kernel(),
         adamw_beta_1: 0.9,
         adamw_beta_2: options.beta_2,
         adamw_epsilon: 1e-5,
@@ -251,8 +214,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         Device::cuda(0).autodiff()
     };
     device.seed(options.seed);
-    let matrix_kernel = if options.matrix_kernel == "lowrank" { MatrixKernel::LowRank } else { MatrixKernel::Octonion };
-    let mut model_config = OctonionTransformerConfig::small();
+    let mut model_config = LowRankTransformerConfig::small();
     model_config.vocab_size = vocab_size;
     model_config.d_model = options.d_model;
     model_config.n_heads = options.n_heads;
@@ -291,19 +253,23 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     let (mut model, mut optimizer) = if let (Some(checkpoint_path), Some(metadata)) =
         (options.resume_from.as_deref(), resume_metadata.as_ref())
     {
-        let model = load_transformer_checkpoint_with_matrix_kernel(
+        let model = load_transformer_checkpoint(
             checkpoint_path.join("model.bpk"),
             model_config,
             &device,
             metadata.run_config.model_record_version,
-            matrix_kernel,
             options.lowrank_rank,
         )?.train();
         let model = restore_parameter_ids(model, &metadata.parameter_ids)?;
         let optimizer = build_optimizer(&options).load(checkpoint_path.join("optimizer.bpk"))?;
         (model, optimizer)
     } else {
-        let model = OctonionTransformer::new_with_matrix_kernel(model_config, &device, matrix_kernel, options.lowrank_rank)?.train();
+        let model = LowRankTransformer::new_with_lowrank_rank(
+            model_config,
+            &device,
+            options.lowrank_rank,
+        )?
+        .train();
         let optimizer = build_optimizer(&options);
         (model, optimizer)
     };
@@ -455,18 +421,21 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
 
     println!(
         "Starting updates {}..={} (batches_per_epoch={batches_per_epoch}, epochs_target={:?}): \
-         vocab={}, d_model={D_MODEL}, layers={LAYERS}, batch={}, \
-         seq={}, validation_batches={} (0=full), octonion_forward_kernel={}, \
-         octonion_dw_kernel={}, MoE={} experts={} start_layer={} AdamW lr={} wd={} seed={} run_id={}",
+         vocab={}, d_model={D_MODEL}, layers={LAYERS}, batch={}, micro_batch={}, \
+         seq={}, validation_batches={} (0=full), attention_kernel={}, gemm={}, \
+         optimizer={}, rank={}, MoE={} experts={} start_layer={} lr={} wd={} seed={} run_id={}",
         completed_updates + 1,
         options.updates,
         options.epochs,
         config.vocab_size,
         options.batch_size,
+        micro_batch_size,
         config.sequence_length,
         options.validation_batches,
-        octonion_forward_kernel,
-        octonion_dw_kernel,
+        config.attention_kernel,
+        config.lowrank_gemm_kernel,
+        config.optimizer,
+        options.lowrank_rank,
         options.moe_enabled,
         options.moe_experts,
         options.moe_start_layer,
@@ -477,7 +446,11 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
     );
     for step in completed_updates + 1..=options.updates {
         let batch_started = Instant::now();
-        let (tokens, target_count) = next_train_batch(
+        let TrainingBatch {
+            tokens,
+            target_count,
+            row_target_counts,
+        } = next_train_batch(
             &train,
             config.sequence_length,
             &device,
@@ -489,23 +462,62 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         if target_count == 0 {
             return Err(format!("training batch at step {step} contains no targets").into());
         }
-        let forward_started = Instant::now();
-        let (logits, router_auxiliary_loss, active_experts_by_layer) =
-            model.forward_with_aux_loss_and_routing(tokens.clone())?;
-        let allowed_missing_parameter_ids =
-            model.inactive_moe_parameter_ids(&active_experts_by_layer)?;
-        let forward_seconds = forward_started.elapsed().as_secs_f64();
-        let loss_started = Instant::now();
-        let loss = model.next_token_loss(logits, tokens)?
-            + router_auxiliary_loss.mul_scalar(config.moe_aux_loss_coefficient);
-        // Do not read the loss back to the host yet. The scalar read synchronizes
-        // the CUDA stream; enqueue backward and the gradient-norm reduction first
-        // so their work can overlap the host-side gap that the loss read creates.
-        let loss_for_value = loss.clone();
+        let total_rows = row_target_counts.len();
+        if total_rows == 0 {
+            return Err(format!("training batch at step {step} is empty").into());
+        }
+        let mut accumulator = GradientsAccumulator::<LowRankTransformer>::new();
+        let mut micro_loss_values = Vec::new();
+        let mut allowed_missing_parameter_ids: Option<HashSet<u64>> = None;
+        let mut forward_seconds = 0.0_f64;
+        let mut loss_seconds = 0.0_f64;
+        let mut backward_seconds = 0.0_f64;
+        let mut offset = 0usize;
+        while offset < total_rows {
+            let rows = micro_batch_size.min(total_rows - offset);
+            let micro_targets: u64 = row_target_counts[offset..offset + rows].iter().sum();
+            let micro_tokens = tokens.clone().slice([
+                offset..offset + rows,
+                0..config.sequence_length,
+            ]);
+            offset += rows;
+            if micro_targets == 0 {
+                continue;
+            }
+            let target_weight = micro_targets as f64 / target_count as f64;
+            let row_weight = rows as f64 / total_rows as f64;
 
-        let backward_started = Instant::now();
-        let mut gradients = loss.backward();
-        let backward_seconds = backward_started.elapsed().as_secs_f64();
+            let forward_started = Instant::now();
+            let (logits, router_auxiliary_loss, active_experts_by_layer) =
+                model.forward_with_aux_loss_and_routing(micro_tokens.clone())?;
+            forward_seconds += forward_started.elapsed().as_secs_f64();
+            let inactive = model.inactive_moe_parameter_ids(&active_experts_by_layer)?;
+            match &mut allowed_missing_parameter_ids {
+                Some(allowed) => allowed.retain(|id| inactive.contains(id)),
+                None => allowed_missing_parameter_ids = Some(inactive),
+            }
+
+            let loss_started = Instant::now();
+            let loss = model
+                .next_token_loss(logits, micro_tokens)?
+                .mul_scalar(target_weight as f32)
+                + router_auxiliary_loss.mul_scalar(
+                    (f64::from(config.moe_aux_loss_coefficient) * row_weight) as f32,
+                );
+            // Detach the scalar value so holding it does not keep this micro-batch
+            // graph reachable while the next micro-batch runs.
+            let loss_for_value = loss.clone().detach();
+            loss_seconds += loss_started.elapsed().as_secs_f64();
+
+            let backward_started = Instant::now();
+            let gradients = loss.backward();
+            backward_seconds += backward_started.elapsed().as_secs_f64();
+            let grad_params = GradientsParams::from_grads(gradients, &model);
+            accumulator.accumulate(&model, grad_params);
+            micro_loss_values.push(loss_for_value);
+        }
+        let allowed_missing_parameter_ids = allowed_missing_parameter_ids.unwrap_or_default();
+        let mut gradients = accumulator.grads();
         let grad_norm_started = Instant::now();
         let (gradient_norm_before_clip, gradient_norm_after_clip) =
             clip_global_gradient_norm(
@@ -517,6 +529,7 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         // Read loss and both clipping metrics together. The clipping scale is
         // computed and applied on-device, so this is the only scalar readback
         // required by the training hot path.
+        let loss_for_value = Tensor::cat(micro_loss_values, 0).sum();
         let metric_values = read_float_values(Tensor::cat(
             vec![loss_for_value, gradient_norm_before_clip, gradient_norm_after_clip],
             0,
@@ -528,8 +541,6 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
         let gradient_norm_before_clip = metric_values[1];
         let gradient_norm_after_clip = metric_values[2];
         let grad_norm_seconds = grad_norm_started.elapsed().as_secs_f64();
-        let loss_seconds =
-            (loss_started.elapsed().as_secs_f64() - backward_seconds - grad_norm_seconds).max(0.0);
         if !loss_value.is_finite() {
             let step_duration = batch_started.elapsed().as_secs_f64();
             let prior_is_finite = parameters_are_finite(&model)?;
@@ -628,7 +639,6 @@ fn run_inner(active_run: &mut Option<ActiveRun>, args: Vec<String>) -> AppResult
             )?;
             return Err(format!("non-finite gradient norm at step {step}").into());
         }
-        let gradients = GradientsParams::from_grads(gradients, &model);
         let effective_lr = effective_learning_rate(
             options.learning_rate,
             options.warmup_steps,

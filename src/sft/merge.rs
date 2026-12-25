@@ -8,8 +8,8 @@
 //! q/k/v LoRA deltas are embedded as a block-sparse `B` extension, which keeps
 //! the result exact without materializing dense `[out, in]` matrices.
 //!
-//! Octonion base checkpoints are not mergeable into this factorized format;
-//! base + adapter inference remains supported for them.
+//! All base checkpoints use the LowRank factorized projection, so every
+//! checkpoint produced by the current stack is mergeable.
 
 use std::fs;
 use std::path::Path;
@@ -19,9 +19,11 @@ use burn::prelude::*;
 use burn::tensor::TensorData;
 
 use crate::layers::lowrank_module::LowRankLinearModule;
-use crate::models::generation::{InferenceCheckpoint, InferenceRunConfig, load_inference_checkpoint};
+use crate::models::generation::{
+    InferenceCheckpoint, InferenceRunConfig, load_inference_checkpoint,
+};
 use crate::models::transformer::{
-    MatrixKernel, MatrixLinearModule, OctonionTransformer, OctonionTransformerConfig,
+    LowRankTransformer, LowRankTransformerConfig, MatrixLinearModule,
 };
 
 use super::adapter::{AdapterResult, load_lora_adapter};
@@ -85,8 +87,7 @@ fn merge_factor(
         if cursor + delta_rank > merged_rank {
             return Err("merged LowRank rank overflow".to_owned());
         }
-        if delta_a.len() != delta_rank * in_features || delta_b.len() != out_features * delta_rank
-        {
+        if delta_a.len() != delta_rank * in_features || delta_b.len() != out_features * delta_rank {
             return Err("LoRA delta factor shape mismatch".to_owned());
         }
         a[cursor * in_features..(cursor + delta_rank) * in_features].copy_from_slice(delta_a);
@@ -123,19 +124,14 @@ fn merge_simple_projection(
     merged_rank: usize,
     device: &Device,
 ) -> Result<MatrixLinearModule, String> {
-    let base_lowrank = base
-        .lowrank
-        .as_ref()
-        .ok_or("merged checkpoint requires a LowRank base model")?;
+    let base_lowrank = &base.lowrank;
     let deltas = match lora {
         Some(lora) => vec![lora_delta(lora)?],
         None => Vec::new(),
     };
     let merged = merge_factor(base_lowrank, &deltas, merged_rank, device)?;
     Ok(MatrixLinearModule {
-        octonion: None,
-        lowrank: Some(merged),
-        matrix_kernel: MatrixKernel::LowRank,
+        lowrank: merged,
         in_features: base.in_features,
         out_features: base.out_features,
     })
@@ -149,10 +145,7 @@ fn merge_qkv_projection(
     merged_rank: usize,
     device: &Device,
 ) -> Result<MatrixLinearModule, String> {
-    let base_lowrank = base
-        .lowrank
-        .as_ref()
-        .ok_or("merged checkpoint requires a LowRank base model")?;
+    let base_lowrank = &base.lowrank;
     let d_model = base.in_features;
     if base.out_features != 3 * d_model {
         return Err("fused QKV projection has an unexpected output dimension".to_owned());
@@ -176,15 +169,17 @@ fn merge_qkv_projection(
     }
     let merged = merge_factor(base_lowrank, &deltas, merged_rank, device)?;
     Ok(MatrixLinearModule {
-        octonion: None,
-        lowrank: Some(merged),
-        matrix_kernel: MatrixKernel::LowRank,
+        lowrank: merged,
         in_features: base.in_features,
         out_features: base.out_features,
     })
 }
 
-pub fn merged_rank_for(base_rank: usize, layer_lora: Option<&LayerLora>, lora_rank: usize) -> usize {
+pub fn merged_rank_for(
+    base_rank: usize,
+    layer_lora: Option<&LayerLora>,
+    lora_rank: usize,
+) -> usize {
     let qkv_count = layer_lora
         .map(|layer| {
             [&layer.q, &layer.k, &layer.v]
@@ -222,12 +217,12 @@ pub fn merge_adapter_checkpoint(
     let base = load_inference_checkpoint(base_checkpoint_dir.as_ref(), device)?;
     if base.run.matrix_kernel != "lowrank" {
         return Err(format!(
-            "LoRA merge is only supported for LowRank base checkpoints; base uses matrix kernel '{}'. Base+adapter inference remains supported for Octonion checkpoints.",
+            "LoRA merge requires a LowRank base checkpoint; base uses matrix kernel '{}'",
             base.run.matrix_kernel
         )
         .into());
     }
-    let model_config = OctonionTransformerConfig {
+    let model_config = LowRankTransformerConfig {
         vocab_size: base.run.vocab_size,
         d_model: base.run.d_model,
         n_heads: base.run.heads,
@@ -241,10 +236,7 @@ pub fn merge_adapter_checkpoint(
         moe_start_layer: base.run.moe_start_layer,
     };
     let (adapter, metadata) = load_lora_adapter(adapter_dir.as_ref(), Some(&model_config), device)?;
-    metadata.validate_base_identity(
-        &base.model_sha256,
-        base.run.tokenizer_sha256.as_deref(),
-    )?;
+    metadata.validate_base_identity(&base.model_sha256, base.run.tokenizer_sha256.as_deref())?;
 
     // Uniform merged rank across all projections is required by the model's
     // single lowrank_rank config. Unused delta slots are zero-padded.
@@ -258,12 +250,8 @@ pub fn merge_adapter_checkpoint(
     let merged_rank = base.run.lowrank_rank + delta_rank;
 
     let base_run = base.run.clone();
-    let mut merged_model = OctonionTransformer::new_with_matrix_kernel(
-        model_config,
-        device,
-        MatrixKernel::LowRank,
-        merged_rank,
-    )?;
+    let mut merged_model =
+        LowRankTransformer::new_with_lowrank_rank(model_config, device, merged_rank)?;
     let old_model = base.model;
     merged_model.token_embedding = old_model.token_embedding;
     merged_model.position_embedding = old_model.position_embedding;

@@ -10,16 +10,17 @@ use std::{
 
 use burn::{
     module::{Module, ModuleMapper, ModuleVisitor, Param, ParamGroup, ParamId},
-    optim::{AdamWConfig, GradientsParams, ModuleOptimizer},
+    optim::{
+        AdamWConfig, AdjustLrFn, GradientsAccumulator, GradientsParams, ModuleOptimizer, MuonConfig,
+    },
     prelude::*,
-    tensor::{Gradients, Int},
+    tensor::Int,
 };
 use octox::{
     data::wiki::{DatasetSplit, PAD_ID, SPLIT_SEED, load_dataset, load_manifest},
     lowrank_offload::{CpuAdamW, OffloadedLowRankModel, min_block_vram_budget_bytes},
     models::transformer::{
-        MatrixKernel, OctonionTransformer, OctonionTransformerConfig,
-        load_transformer_checkpoint_with_matrix_kernel,
+        LowRankTransformer, LowRankTransformerConfig, load_transformer_checkpoint,
     },
     training::TokenWeightedLoss,
 };

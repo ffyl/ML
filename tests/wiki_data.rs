@@ -10,7 +10,7 @@ use octox::data::wiki::{
     SPLIT_SEED, TokenizedDataset, UNK_ID, UNK_TOKEN, load_dataset, load_manifest, load_tokenizer,
     prepare_dataset,
 };
-use octox::models::transformer::{OctonionTransformer, OctonionTransformerConfig};
+use octox::models::transformer::{LowRankTransformer, LowRankTransformerConfig};
 use sha2::{Digest, Sha256};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -371,11 +371,11 @@ fn cuda_transformer_accepts_batches_from_the_real_tokenizer_loader() {
         assert!(row[start..].iter().all(|id| *id == PAD_ID as i32));
     }
 
-    let mut config = OctonionTransformerConfig::debug();
+    let mut config = LowRankTransformerConfig::debug();
     config.vocab_size = 300;
     config.seq_len = sequence_length;
     config.pad_token_id = PAD_ID as usize;
-    let model = OctonionTransformer::new(config, &device)
+    let model = LowRankTransformer::new(config, &device)
         .expect("build CUDA model")
         .train();
     let logits = model.forward(tokens.clone()).expect("CUDA forward");
@@ -448,7 +448,7 @@ fn cuda_real_wikipedia_batch_full_vocabulary_forward_backward_and_validation() {
         TensorData::new(padded_values, [BATCH_SIZE, SEQUENCE_LENGTH]),
         &device,
     );
-    let mut config = OctonionTransformerConfig::small();
+    let mut config = LowRankTransformerConfig::small();
     config.vocab_size = VOCABULARY_SIZE;
     config.d_model = 128;
     config.n_heads = 4;
@@ -459,7 +459,7 @@ fn cuda_real_wikipedia_batch_full_vocabulary_forward_backward_and_validation() {
     config
         .validate()
         .expect("full vocabulary pilot model config");
-    let model = OctonionTransformer::new(config, &device)
+    let model = LowRankTransformer::new(config, &device)
         .expect("build CUDA Transformer at full vocabulary")
         .train();
 
@@ -511,7 +511,9 @@ fn cuda_real_wikipedia_batch_full_vocabulary_forward_backward_and_validation() {
         all_finite: true,
     };
     model.visit(&mut gradient_check);
-    assert_eq!(gradient_check.parameter_count, 10);
+    // 2 embeddings + 1 block (2 norms + 4 LowRank A/B pairs = 10)
+    // + final norm + untied lm_head = 14 parameters.
+    assert_eq!(gradient_check.parameter_count, 14);
     assert_eq!(gradient_check.missing_count, 0);
     assert!(gradient_check.all_finite, "non-finite model gradient");
 

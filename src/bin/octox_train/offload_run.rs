@@ -11,7 +11,7 @@ fn run_offload_training(
     start_position: SamplerPosition,
     resume_metadata: Option<&CheckpointMetadata>,
     device: &Device,
-    model_config: OctonionTransformerConfig,
+    model_config: LowRankTransformerConfig,
 ) -> AppResult<()> {
     let run_id = config.run_id.clone();
     // Bounded GPU cache budget: default to one transformer block's LowRank factors
@@ -213,7 +213,11 @@ fn run_offload_training(
 
     for step in completed_updates + 1..=options.updates {
         let batch_started = Instant::now();
-        let (tokens, target_count) = next_train_batch(
+        let TrainingBatch {
+            tokens,
+            target_count,
+            ..
+        } = next_train_batch(
             train,
             config.sequence_length,
             device,

@@ -66,7 +66,7 @@ fn sampler_position(
 fn checkpoint(
     output_dir: &Path,
     step: usize,
-    model: &OctonionTransformer,
+    model: &LowRankTransformer,
     optimizer: &ModuleOptimizer,
     run_config: &RunConfig,
     dataset: &DatasetIdentity,
@@ -133,7 +133,7 @@ fn checkpoint(
 fn checkpoint_if_missing(
     output_dir: &Path,
     step: usize,
-    model: &OctonionTransformer,
+    model: &LowRankTransformer,
     optimizer: &ModuleOptimizer,
     run_config: &RunConfig,
     dataset: &DatasetIdentity,
@@ -345,6 +345,9 @@ fn validate_resume_config(
     comparable.start_timestamp_utc = current.start_timestamp_utc.clone();
     comparable.created_unix_seconds = current.created_unix_seconds;
     comparable.max_updates = current.max_updates;
+    // Micro-batch size is a memory/throughput execution knob; it does not change
+    // the effective batch or optimizer state, so changing it on resume is safe.
+    comparable.micro_batch_size = current.micro_batch_size;
     if allow_lr_change {
         comparable.learning_rate = current.learning_rate;
         comparable.warmup_steps = current.warmup_steps;

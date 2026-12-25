@@ -3,20 +3,23 @@ use core::fmt;
 use burn::module::{ModuleVisitor, Param};
 use burn::nn::{
     Embedding, EmbeddingConfig, Gelu, Initializer, Linear, LinearConfig, RmsNorm, RmsNormConfig,
-    attention::generate_autoregressive_mask, loss::CrossEntropyLoss,
+    loss::CrossEntropyLoss,
 };
 use burn::prelude::*;
-use burn::tensor::{IndexingUpdateOp, Int, TensorData, activation::softmax};
+use burn::tensor::{DType, IndexingUpdateOp, Int, TensorData, activation::softmax};
 use std::collections::HashSet;
 
 use crate::layers::{
     lowrank_module::{LowRankLinearError, LowRankLinearModule},
-    octonion_module::{OctonionLinearModule, OctonionLinearModuleError},
+    tiled_attention::{
+        TILED_ATTENTION_BLOCK_SIZE, tiled_causal_attention, tiled_causal_attention_blocks,
+    },
 };
+use crate::models::inference::KvCache;
 use crate::sft::lora::{LayerLora, LoraAdapter, LoraLinear, TargetModule};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OctonionTransformerConfig {
+pub struct LowRankTransformerConfig {
     pub vocab_size: usize,
     pub d_model: usize,
     pub n_heads: usize,
@@ -30,7 +33,7 @@ pub struct OctonionTransformerConfig {
     pub moe_start_layer: usize,
 }
 
-impl OctonionTransformerConfig {
+impl LowRankTransformerConfig {
     pub fn debug() -> Self {
         Self {
             vocab_size: 1024,
@@ -63,29 +66,29 @@ impl OctonionTransformerConfig {
         }
     }
 
-    pub fn validate(&self) -> Result<(), OctonionTransformerError> {
+    pub fn validate(&self) -> Result<(), LowRankTransformerError> {
         if self.vocab_size < 2 || self.pad_token_id >= self.vocab_size {
-            return Err(OctonionTransformerError::InvalidConfig(
+            return Err(LowRankTransformerError::InvalidConfig(
                 "vocabulary and padding token are invalid",
             ));
         }
         if self.d_model == 0 || self.d_model % 8 != 0 || self.d_ff == 0 || self.d_ff % 8 != 0 {
-            return Err(OctonionTransformerError::InvalidConfig(
+            return Err(LowRankTransformerError::InvalidConfig(
                 "d_model and d_ff must be positive multiples of 8",
             ));
         }
         if self.n_heads == 0 || self.d_model % self.n_heads != 0 {
-            return Err(OctonionTransformerError::InvalidConfig(
+            return Err(LowRankTransformerError::InvalidConfig(
                 "d_model must be divisible by a positive head count",
             ));
         }
         if self.seq_len < 2 || self.n_layers == 0 {
-            return Err(OctonionTransformerError::InvalidConfig(
+            return Err(LowRankTransformerError::InvalidConfig(
                 "seq_len must be at least 2 and n_layers must be positive",
             ));
         }
         if self.d_model.checked_mul(4) != Some(self.d_ff) {
-            return Err(OctonionTransformerError::InvalidConfig(
+            return Err(LowRankTransformerError::InvalidConfig(
                 "this prototype requires d_ff = 4 * d_model",
             ));
         }
@@ -94,41 +97,29 @@ impl OctonionTransformerConfig {
                 || self.moe_experts > 16
                 || self.moe_start_layer >= self.n_layers)
         {
-            return Err(OctonionTransformerError::InvalidConfig(
+            return Err(LowRankTransformerError::InvalidConfig(
                 "MoE requires 2..=16 experts and a valid first MoE layer",
             ));
         }
         if self.d_model.checked_mul(3).is_none() {
-            return Err(OctonionTransformerError::InvalidConfig(
+            return Err(LowRankTransformerError::InvalidConfig(
                 "fused QKV output dimension overflows",
             ));
         }
         Ok(())
     }
-}
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MatrixKernel {
-    #[default]
-    Octonion,
-    LowRank,
-}
-
-impl MatrixKernel {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Octonion => "octonion",
-            Self::LowRank => "lowrank",
-        }
+    /// Default low-rank factorization rank for this model: min(d_model, 64).
+    pub fn default_lowrank_rank(&self) -> usize {
+        self.d_model.clamp(1, 64)
     }
 }
 
+/// Matrix projection used everywhere in the Transformer. LowRank is the only
+/// matrix-kernel implementation; the dense weight matrix is never materialized.
 #[derive(Module, Debug)]
 pub struct MatrixLinearModule {
-    pub octonion: Option<OctonionLinearModule>,
-    pub lowrank: Option<LowRankLinearModule>,
-    #[module(skip)]
-    pub matrix_kernel: MatrixKernel,
+    pub lowrank: LowRankLinearModule,
     #[module(skip)]
     pub in_features: usize,
     #[module(skip)]
@@ -139,121 +130,97 @@ impl MatrixLinearModule {
     pub fn new(
         in_features: usize,
         out_features: usize,
-        matrix_kernel: MatrixKernel,
         lowrank_rank: usize,
         device: &Device,
-    ) -> Result<Self, OctonionTransformerError> {
-        let (octonion, lowrank) = match matrix_kernel {
-            MatrixKernel::Octonion => (
-                Some(OctonionLinearModule::new(
-                    in_features,
-                    out_features,
-                    device,
-                )?),
-                None,
-            ),
-            MatrixKernel::LowRank => (
-                None,
-                Some(LowRankLinearModule::new(
-                    in_features,
-                    out_features,
-                    lowrank_rank,
-                    device,
-                )?),
-            ),
-        };
+    ) -> Result<Self, LowRankTransformerError> {
         Ok(Self {
-            octonion,
-            lowrank,
-            matrix_kernel,
+            lowrank: LowRankLinearModule::new(in_features, out_features, lowrank_rank, device)?,
             in_features,
             out_features,
         })
     }
 
-    pub fn from_octonion(
-        module: OctonionLinearModule,
-        in_features: usize,
-        out_features: usize,
-    ) -> Self {
-        Self {
-            octonion: Some(module),
-            lowrank: None,
-            matrix_kernel: MatrixKernel::Octonion,
-            in_features,
-            out_features,
-        }
+    pub fn rank(&self) -> usize {
+        self.lowrank.rank
     }
 
-    pub fn forward(&self, input: Tensor<2>) -> Result<Tensor<2>, OctonionTransformerError> {
-        match (&self.octonion, &self.lowrank) {
-            (Some(module), None) => Ok(module.forward(input)?),
-            (None, Some(module)) => Ok(module.forward(input)?),
-            _ => Err(OctonionTransformerError::InvalidInput(
-                "matrix projection has an invalid implementation state",
-            )),
-        }
+    pub fn forward(&self, input: Tensor<2>) -> Result<Tensor<2>, LowRankTransformerError> {
+        Ok(self.lowrank.forward(input)?)
+    }
+
+    pub fn forward_three_parts(
+        &self,
+        input: Tensor<2>,
+    ) -> Result<[Tensor<2>; 3], LowRankTransformerError> {
+        Ok(self.lowrank.forward_three_parts(input)?)
+    }
+
+    pub fn forward_three_parts_blocks(
+        &self,
+        input: Tensor<2>,
+        batch: usize,
+        seq_len: usize,
+        block_size: usize,
+    ) -> Result<[Vec<Tensor<2>>; 3], LowRankTransformerError> {
+        Ok(self
+            .lowrank
+            .forward_three_parts_blocks(input, batch, seq_len, block_size)?)
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum OctonionTransformerError {
+pub enum LowRankTransformerError {
     InvalidConfig(&'static str),
     InvalidInput(&'static str),
-    Octonion(OctonionLinearModuleError),
+    Backend(String),
     LowRank(LowRankLinearError),
 }
 
-impl fmt::Display for OctonionTransformerError {
+impl fmt::Display for LowRankTransformerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidConfig(message) => write!(f, "invalid Transformer config: {message}"),
             Self::InvalidInput(message) => write!(f, "invalid Transformer input: {message}"),
-            Self::Octonion(error) => write!(f, "{error}"),
+            Self::Backend(message) => write!(f, "Transformer backend error: {message}"),
             Self::LowRank(error) => write!(f, "{error}"),
         }
     }
 }
 
-impl From<LowRankLinearError> for OctonionTransformerError {
+impl From<LowRankLinearError> for LowRankTransformerError {
     fn from(error: LowRankLinearError) -> Self {
         Self::LowRank(error)
     }
 }
 
-impl std::error::Error for OctonionTransformerError {}
+impl std::error::Error for LowRankTransformerError {}
 
-impl From<OctonionLinearModuleError> for OctonionTransformerError {
-    fn from(error: OctonionLinearModuleError) -> Self {
-        Self::Octonion(error)
-    }
-}
-
+/// Low-rank factorized Transformer with tiled causal attention and optional MoE.
 #[derive(Module, Debug)]
-pub struct OctonionTransformer {
+pub struct LowRankTransformer {
     pub token_embedding: Embedding,
     pub position_embedding: Embedding,
-    pub blocks: Vec<OctonionTransformerBlock>,
+    pub blocks: Vec<LowRankTransformerBlock>,
     pub final_norm: RmsNorm,
     pub lm_head: Option<Linear>,
     #[module(skip)]
-    config: OctonionTransformerConfig,
+    config: LowRankTransformerConfig,
 }
 
-impl OctonionTransformer {
+impl LowRankTransformer {
     pub fn new(
-        config: OctonionTransformerConfig,
+        config: LowRankTransformerConfig,
         device: &Device,
-    ) -> Result<Self, OctonionTransformerError> {
-        Self::new_with_matrix_kernel(config, device, MatrixKernel::Octonion, 64)
+    ) -> Result<Self, LowRankTransformerError> {
+        let rank = config.default_lowrank_rank();
+        Self::new_with_lowrank_rank(config, device, rank)
     }
 
-    pub fn new_with_matrix_kernel(
-        config: OctonionTransformerConfig,
+    pub fn new_with_lowrank_rank(
+        config: LowRankTransformerConfig,
         device: &Device,
-        matrix_kernel: MatrixKernel,
         lowrank_rank: usize,
-    ) -> Result<Self, OctonionTransformerError> {
+    ) -> Result<Self, LowRankTransformerError> {
         config.validate()?;
 
         let embedding_initializer = Initializer::Normal {
@@ -268,9 +235,7 @@ impl OctonionTransformer {
             .init(device);
         let norm_config = RmsNormConfig::new(config.d_model).with_epsilon(1e-6);
         let blocks = (0..config.n_layers)
-            .map(|layer| {
-                OctonionTransformerBlock::new(&config, layer, device, matrix_kernel, lowrank_rank)
-            })
+            .map(|layer| LowRankTransformerBlock::new(&config, layer, device, lowrank_rank))
             .collect::<Result<Vec<_>, _>>()?;
         let final_norm = norm_config.init(device);
         let lm_head = if config.tie_weights {
@@ -294,13 +259,21 @@ impl OctonionTransformer {
         })
     }
 
-    pub fn forward(
-        &self,
-        token_ids: Tensor<2, Int>,
-    ) -> Result<Tensor<3>, OctonionTransformerError> {
+    pub fn config(&self) -> &LowRankTransformerConfig {
+        &self.config
+    }
+
+    pub fn lowrank_rank(&self) -> usize {
+        self.blocks
+            .first()
+            .map(|block| block.qkv_projection.rank())
+            .unwrap_or_else(|| self.config.default_lowrank_rank())
+    }
+
+    pub fn forward(&self, token_ids: Tensor<2, Int>) -> Result<Tensor<3>, LowRankTransformerError> {
         let [batch, seq_len] = token_ids.dims();
         if batch == 0 || seq_len == 0 || seq_len > self.config.seq_len {
-            return Err(OctonionTransformerError::InvalidInput(
+            return Err(LowRankTransformerError::InvalidInput(
                 "batch must be nonempty and sequence length must be within the configured maximum",
             ));
         }
@@ -314,7 +287,7 @@ impl OctonionTransformer {
     pub fn forward_with_aux_loss(
         &self,
         token_ids: Tensor<2, Int>,
-    ) -> Result<(Tensor<3>, Tensor<1>), OctonionTransformerError> {
+    ) -> Result<(Tensor<3>, Tensor<1>), LowRankTransformerError> {
         let (logits, auxiliary_loss, _) = self.forward_with_aux_loss_and_routing(token_ids)?;
         Ok((logits, auxiliary_loss))
     }
@@ -323,7 +296,7 @@ impl OctonionTransformer {
     pub fn forward_with_aux_loss_and_routing(
         &self,
         token_ids: Tensor<2, Int>,
-    ) -> Result<(Tensor<3>, Tensor<1>, Vec<Vec<bool>>), OctonionTransformerError> {
+    ) -> Result<(Tensor<3>, Tensor<1>, Vec<Vec<bool>>), LowRankTransformerError> {
         self.forward_with_adapter_aux_loss_and_routing(token_ids, None)
     }
 
@@ -331,7 +304,7 @@ impl OctonionTransformer {
         &self,
         token_ids: Tensor<2, Int>,
         adapter: Option<&LoraAdapter>,
-    ) -> Result<Tensor<3>, OctonionTransformerError> {
+    ) -> Result<Tensor<3>, LowRankTransformerError> {
         let (logits, _) = self.forward_with_adapter_and_aux_loss(token_ids, adapter)?;
         Ok(logits)
     }
@@ -340,7 +313,7 @@ impl OctonionTransformer {
         &self,
         token_ids: Tensor<2, Int>,
         adapter: Option<&LoraAdapter>,
-    ) -> Result<(Tensor<3>, Tensor<1>), OctonionTransformerError> {
+    ) -> Result<(Tensor<3>, Tensor<1>), LowRankTransformerError> {
         let (logits, auxiliary_loss, _) =
             self.forward_with_adapter_aux_loss_and_routing(token_ids, adapter)?;
         Ok((logits, auxiliary_loss))
@@ -353,44 +326,145 @@ impl OctonionTransformer {
         &self,
         token_ids: Tensor<2, Int>,
         adapter: Option<&LoraAdapter>,
-    ) -> Result<(Tensor<3>, Tensor<1>, Vec<Vec<bool>>), OctonionTransformerError> {
+    ) -> Result<(Tensor<3>, Tensor<1>, Vec<Vec<bool>>), LowRankTransformerError> {
+        if adapter.is_none() {
+            return self.forward_uncached_blocks(token_ids);
+        }
+        let mut cache = KvCache::empty(self.blocks.len());
+        let (logits, _, auxiliary_loss, routing) =
+            self.forward_with_hidden_cached(token_ids, adapter, &mut cache)?;
+        Ok((logits, auxiliary_loss, routing))
+    }
+
+    /// Uncached base-model forward for training: projections emit Q/K/V blocks
+    /// directly and attention consumes those blocks without sequence slices.
+    fn forward_uncached_blocks(
+        &self,
+        token_ids: Tensor<2, Int>,
+    ) -> Result<(Tensor<3>, Tensor<1>, Vec<Vec<bool>>), LowRankTransformerError> {
         let [batch, seq_len] = token_ids.dims();
         if batch == 0 || seq_len == 0 || seq_len > self.config.seq_len {
-            return Err(OctonionTransformerError::InvalidInput(
+            return Err(LowRankTransformerError::InvalidInput(
                 "batch must be nonempty and sequence length must be within the configured maximum",
             ));
         }
         let device = token_ids.device();
-        let position_ids =
-            Tensor::<1, Int>::arange(0..seq_len as i64, &device).reshape([1, seq_len]);
-        let position_ids = position_ids.repeat_dim(0, batch);
+        let position_ids = Tensor::<1, Int>::arange(0..seq_len as i64, &device)
+            .reshape([1, seq_len])
+            .repeat_dim(0, batch);
         let mut hidden =
             self.token_embedding.forward(token_ids) + self.position_embedding.forward(position_ids);
-        let causal_mask = generate_autoregressive_mask(batch, seq_len, &device);
+        let mut auxiliary_loss = Tensor::<1>::zeros([1], &device);
+        let mut active_experts_by_layer = Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks {
+            let (next_hidden, block_auxiliary_loss, active_experts) =
+                block.forward_uncached_blocks(hidden)?;
+            hidden = next_hidden;
+            auxiliary_loss = auxiliary_loss + block_auxiliary_loss;
+            active_experts_by_layer.push(active_experts);
+        }
+        let norm_out = self.final_norm.forward(hidden);
+        let logits = self.output_logits(&norm_out);
+        Ok((logits, auxiliary_loss, active_experts_by_layer))
+    }
+
+    /// Cached incremental forward with KV cache. `cache.layers` must have one
+    /// slot per block; past keys/values are read and updated in place.
+    pub fn forward_cached_with_adapter(
+        &self,
+        token_ids: Tensor<2, Int>,
+        adapter: Option<&LoraAdapter>,
+        cache: &mut KvCache,
+    ) -> Result<(Tensor<3>, Tensor<1>, Vec<Vec<bool>>), LowRankTransformerError> {
+        let (logits, _, auxiliary_loss, routing) =
+            self.forward_with_hidden_cached(token_ids, adapter, cache)?;
+        Ok((logits, auxiliary_loss, routing))
+    }
+
+    /// Cached forward returning `(logits, normalized_hidden, aux_loss, routing)`.
+    /// The normalized hidden state `[batch, seq, d_model]` is used by MTP heads.
+    pub fn forward_with_hidden_cached(
+        &self,
+        token_ids: Tensor<2, Int>,
+        adapter: Option<&LoraAdapter>,
+        cache: &mut KvCache,
+    ) -> Result<(Tensor<3>, Tensor<3>, Tensor<1>, Vec<Vec<bool>>), LowRankTransformerError> {
+        let [batch, seq_len] = token_ids.dims();
+        if batch == 0 || seq_len == 0 {
+            return Err(LowRankTransformerError::InvalidInput(
+                "batch and sequence length must be nonempty",
+            ));
+        }
+        if cache.layers.len() != self.blocks.len() {
+            return Err(LowRankTransformerError::InvalidInput(
+                "KV cache layer count does not match the Transformer",
+            ));
+        }
+        let past_len = cache
+            .past_len()
+            .map_err(LowRankTransformerError::InvalidInput)?;
+        if past_len + seq_len > self.config.seq_len {
+            return Err(LowRankTransformerError::InvalidInput(
+                "cached sequence length exceeds the configured maximum",
+            ));
+        }
+
+        let device = token_ids.device();
+        let position_ids =
+            Tensor::<1, Int>::arange(past_len as i64..(past_len + seq_len) as i64, &device)
+                .reshape([1, seq_len])
+                .repeat_dim(0, batch);
+        let mut hidden =
+            self.token_embedding.forward(token_ids) + self.position_embedding.forward(position_ids);
         let mut auxiliary_loss = Tensor::<1>::zeros([1], &device);
         let mut active_experts_by_layer = Vec::with_capacity(self.blocks.len());
         for (layer_index, block) in self.blocks.iter().enumerate() {
             let layer_adapter = adapter.and_then(|adapter| adapter.layer(layer_index));
-            let (next_hidden, block_auxiliary_loss, active_experts) =
-                block.forward_with_layer_adapter(hidden, causal_mask.clone(), layer_adapter)?;
+            let past = cache.layers[layer_index].take();
+            let (next_hidden, new_keys, new_values, block_auxiliary_loss, active_experts) =
+                block.forward_cached(hidden, past, layer_adapter)?;
+            cache.layers[layer_index].keys = Some(new_keys);
+            cache.layers[layer_index].values = Some(new_values);
             hidden = next_hidden;
             auxiliary_loss = auxiliary_loss + block_auxiliary_loss;
             active_experts_by_layer.push(active_experts);
         }
 
         let norm_out = self.final_norm.forward(hidden);
-        let logits = if let Some(ref lm_head) = self.lm_head {
-            lm_head.forward(norm_out)
+        let logits = self.output_logits(&norm_out);
+        Ok((logits, norm_out, auxiliary_loss, active_experts_by_layer))
+    }
+
+    /// Vocabulary projection with BF16 operands and FP32 accumulation, matching
+    /// the LowRank projections. The output and parameter gradients stay in the
+    /// normalized hidden dtype (FP32) so loss computation remains stable.
+    fn output_logits(&self, norm_out: &Tensor<3>) -> Tensor<3> {
+        let [batch, seq_len, d_model] = norm_out.dims();
+        let output_dtype = norm_out.dtype();
+        let hidden_bf16 = norm_out
+            .clone()
+            .reshape([batch * seq_len, d_model])
+            .cast(DType::BF16);
+        // Burn's `Linear` stores its weight as `[d_model, vocab]`; a tied
+        // vocabulary projection reuses `token_embedding.weight` (`[vocab,
+        // d_model]`), so only that branch needs a transpose.
+        let logits = match &self.lm_head {
+            Some(lm_head) => hidden_bf16.matmul(lm_head.weight.val().cast(DType::BF16)),
+            None => hidden_bf16.matmul(
+                self.token_embedding
+                    .weight
+                    .val()
+                    .cast(DType::BF16)
+                    .transpose(),
+            ),
+        }
+        .cast(DType::F32);
+        let logits = if logits.dtype() == output_dtype {
+            logits
         } else {
-            // Model tensors and parameters are FP32. Keep this matmul in FP32:
-            // the tied projection must not use the Octonion dense_fp16 path.
-            let [batch, seq_len, d_model] = norm_out.dims();
-            norm_out
-                .reshape([batch * seq_len, d_model])
-                .matmul(self.token_embedding.weight.val().transpose())
-                .reshape([batch, seq_len, self.config.vocab_size])
+            logits.cast(output_dtype)
         };
-        Ok((logits, auxiliary_loss, active_experts_by_layer))
+        logits.reshape([batch, seq_len, self.config.vocab_size])
     }
 
     /// Parameter IDs belonging only to experts that were not selected in this forward pass.
@@ -398,9 +472,9 @@ impl OctonionTransformer {
     pub fn inactive_moe_parameter_ids(
         &self,
         active_experts_by_layer: &[Vec<bool>],
-    ) -> Result<HashSet<u64>, OctonionTransformerError> {
+    ) -> Result<HashSet<u64>, LowRankTransformerError> {
         if active_experts_by_layer.len() != self.blocks.len() {
-            return Err(OctonionTransformerError::InvalidInput(
+            return Err(LowRankTransformerError::InvalidInput(
                 "MoE activity metadata does not match the Transformer layer count",
             ));
         }
@@ -408,7 +482,7 @@ impl OctonionTransformer {
         for (block, active) in self.blocks.iter().zip(active_experts_by_layer) {
             if block.moe_router.is_none() {
                 if !active.is_empty() {
-                    return Err(OctonionTransformerError::InvalidInput(
+                    return Err(LowRankTransformerError::InvalidInput(
                         "dense layer unexpectedly reported MoE expert activity",
                     ));
                 }
@@ -416,7 +490,7 @@ impl OctonionTransformer {
             }
             let expert_count = block.moe_extra_experts.len() + 1;
             if active.len() != expert_count {
-                return Err(OctonionTransformerError::InvalidInput(
+                return Err(LowRankTransformerError::InvalidInput(
                     "MoE activity metadata has an invalid expert count",
                 ));
             }
@@ -441,7 +515,7 @@ impl OctonionTransformer {
         &self,
         logits: Tensor<3>,
         token_ids: Tensor<2, Int>,
-    ) -> Result<Tensor<1>, OctonionTransformerError> {
+    ) -> Result<Tensor<1>, LowRankTransformerError> {
         let [batch, seq_len, vocab_size] = logits.dims();
         if batch == 0
             || seq_len < 2
@@ -449,7 +523,7 @@ impl OctonionTransformer {
             || token_ids.dims() != [batch, seq_len]
             || vocab_size != self.config.vocab_size
         {
-            return Err(OctonionTransformerError::InvalidInput(
+            return Err(LowRankTransformerError::InvalidInput(
                 "logits and token IDs must have matching [batch, sequence] dimensions",
             ));
         }
@@ -471,7 +545,7 @@ fn apply_matrix_with_adapter(
     base: &MatrixLinearModule,
     adapter: Option<&LoraLinear>,
     input: Tensor<2>,
-) -> Result<Tensor<2>, OctonionTransformerError> {
+) -> Result<Tensor<2>, LowRankTransformerError> {
     let output = base.forward(input.clone())?;
     Ok(match adapter {
         Some(lora) => output + lora.forward(input),
@@ -480,7 +554,7 @@ fn apply_matrix_with_adapter(
 }
 
 #[derive(Module, Debug)]
-pub struct OctonionTransformerBlock {
+pub struct LowRankTransformerBlock {
     pub attention_norm: RmsNorm,
     pub qkv_projection: MatrixLinearModule,
     pub attention_output: MatrixLinearModule,
@@ -494,19 +568,17 @@ pub struct OctonionTransformerBlock {
     n_heads: usize,
     #[module(skip)]
     head_dim: usize,
-    // Appended after the original fields to preserve dense-checkpoint parameter ordering.
     pub moe_router: Option<Linear>,
-    pub moe_extra_experts: Vec<OctonionExpert>,
+    pub moe_extra_experts: Vec<LowRankExpert>,
 }
 
-impl OctonionTransformerBlock {
+impl LowRankTransformerBlock {
     fn new(
-        config: &OctonionTransformerConfig,
+        config: &LowRankTransformerConfig,
         layer_index: usize,
         device: &Device,
-        matrix_kernel: MatrixKernel,
         lowrank_rank: usize,
-    ) -> Result<Self, OctonionTransformerError> {
+    ) -> Result<Self, LowRankTransformerError> {
         let head_dim = config.d_model / config.n_heads;
         let use_moe = config.moe_enabled && layer_index >= config.moe_start_layer;
         let moe_router = if use_moe {
@@ -520,15 +592,7 @@ impl OctonionTransformerBlock {
         };
         let moe_extra_experts = if use_moe {
             (1..config.moe_experts)
-                .map(|_| {
-                    OctonionExpert::new(
-                        config.d_model,
-                        config.d_ff,
-                        device,
-                        matrix_kernel,
-                        lowrank_rank,
-                    )
-                })
+                .map(|_| LowRankExpert::new(config.d_model, config.d_ff, device, lowrank_rank))
                 .collect::<Result<Vec<_>, _>>()?
         } else {
             Vec::new()
@@ -540,31 +604,22 @@ impl OctonionTransformerBlock {
             qkv_projection: MatrixLinearModule::new(
                 config.d_model,
                 config.d_model * 3,
-                matrix_kernel,
                 lowrank_rank,
                 device,
             )?,
             attention_output: MatrixLinearModule::new(
                 config.d_model,
                 config.d_model,
-                matrix_kernel,
                 lowrank_rank,
                 device,
             )?,
             ffn_norm: RmsNormConfig::new(config.d_model)
                 .with_epsilon(1e-6)
                 .init(device),
-            ffn_expand: MatrixLinearModule::new(
-                config.d_model,
-                config.d_ff,
-                matrix_kernel,
-                lowrank_rank,
-                device,
-            )?,
+            ffn_expand: MatrixLinearModule::new(config.d_model, config.d_ff, lowrank_rank, device)?,
             ffn_contract: MatrixLinearModule::new(
                 config.d_ff,
                 config.d_model,
-                matrix_kernel,
                 lowrank_rank,
                 device,
             )?,
@@ -577,55 +632,147 @@ impl OctonionTransformerBlock {
         })
     }
 
-    fn forward_with_layer_adapter(
+    /// Uncached block forward for the base training path: Q/K/V are projected
+    /// as sequence blocks and passed straight to block attention, avoiding
+    /// autodiff sequence slices on full-size Q/K/V tensors.
+    pub(crate) fn forward_uncached_blocks(
         &self,
         hidden: Tensor<3>,
-        causal_mask: Tensor<3, burn::tensor::Bool>,
-        layer_lora: Option<&LayerLora>,
-    ) -> Result<(Tensor<3>, Tensor<1>, Vec<bool>), OctonionTransformerError> {
+    ) -> Result<(Tensor<3>, Tensor<1>, Vec<bool>), LowRankTransformerError> {
         let [batch, seq_len, d_model] = hidden.dims();
-        let device = hidden.device();
         let normalized = self.attention_norm.forward(hidden.clone());
-        let normalized_flat = normalized.reshape([batch * seq_len, d_model]);
-        let mut qkv_flat = self.qkv_projection.forward(normalized_flat.clone())?;
-        if let Some(layer_lora) = layer_lora {
-            let mut any_qkv_adapter = false;
-            let mut qkv_deltas = Vec::with_capacity(3);
-            for target in [TargetModule::Q, TargetModule::K, TargetModule::V] {
-                match layer_lora.get(target) {
-                    Some(lora) => {
-                        any_qkv_adapter = true;
-                        qkv_deltas.push(lora.forward(normalized_flat.clone()));
-                    }
-                    None => qkv_deltas.push(Tensor::<2>::zeros([batch * seq_len, d_model], &device)),
-                }
-            }
-            if any_qkv_adapter {
-                qkv_flat = qkv_flat + Tensor::cat(qkv_deltas, 1);
+        let [query_blocks, key_blocks, value_blocks] =
+            self.qkv_projection.forward_three_parts_blocks(
+                normalized.reshape([batch * seq_len, d_model]),
+                batch,
+                seq_len,
+                TILED_ATTENTION_BLOCK_SIZE,
+            )?;
+        let to_heads = |blocks: Vec<Tensor<2>>| -> Vec<Tensor<4>> {
+            blocks
+                .into_iter()
+                .map(|block| {
+                    let [rows, _] = block.dims();
+                    let block_len = rows / batch;
+                    block
+                        .reshape([batch, block_len, self.n_heads, self.head_dim])
+                        .swap_dims(1, 2)
+                })
+                .collect()
+        };
+        let attention = tiled_causal_attention_blocks(
+            to_heads(query_blocks),
+            to_heads(key_blocks),
+            to_heads(value_blocks),
+        );
+        let attention = attention
+            .swap_dims(1, 2)
+            .reshape([batch * seq_len, d_model]);
+        let attention = self
+            .attention_output
+            .forward(attention)?
+            .reshape([batch, seq_len, d_model]);
+        let hidden = hidden + attention;
+
+        let normalized = self.ffn_norm.forward(hidden.clone());
+        let flat = normalized.reshape([batch * seq_len, d_model]);
+        let (contracted, auxiliary_loss, active_experts) = if self.moe_router.is_some() {
+            self.forward_sparse_moe(flat, None)?
+        } else {
+            let expanded = self
+                .ffn_expand
+                .forward(flat)?
+                .reshape([batch * seq_len, 4 * d_model]);
+            let activated = self.activation.forward(expanded);
+            let contracted = self
+                .ffn_contract
+                .forward(activated.reshape([batch * seq_len, 4 * d_model]))?;
+            (
+                contracted,
+                Tensor::<1>::zeros([1], &hidden.device()),
+                Vec::new(),
+            )
+        };
+        Ok((
+            hidden + contracted.reshape([batch, seq_len, d_model]),
+            auxiliary_loss,
+            active_experts,
+        ))
+    }
+
+    /// Cached block forward: consumes optional past `(keys, values)` and returns
+    /// the updated full key/value tensors alongside the block output.
+    pub(crate) fn forward_cached(
+        &self,
+        hidden: Tensor<3>,
+        past: Option<(Tensor<4>, Tensor<4>)>,
+        layer_lora: Option<&LayerLora>,
+    ) -> Result<(Tensor<3>, Tensor<4>, Tensor<4>, Tensor<1>, Vec<bool>), LowRankTransformerError>
+    {
+        let [batch, seq_len, d_model] = hidden.dims();
+        let past_len = past.as_ref().map(|(keys, _)| keys.dims()[2]).unwrap_or(0);
+        if let Some((ref keys, ref values)) = past {
+            if keys.dims()[0] != batch
+                || keys.dims()[1] != self.n_heads
+                || keys.dims()[3] != self.head_dim
+                || values.dims() != keys.dims()
+            {
+                return Err(LowRankTransformerError::InvalidInput(
+                    "KV cache shape does not match the Transformer block",
+                ));
             }
         }
-        let qkv = qkv_flat.reshape([batch, seq_len, 3 * self.d_model]);
 
-        let query = qkv
-            .clone()
-            .slice([0..batch, 0..seq_len, 0..self.d_model])
+        let normalized = self.attention_norm.forward(hidden.clone());
+        let normalized_flat = normalized.reshape([batch * seq_len, d_model]);
+        // Project Q/K/V directly into separate outputs instead of materializing
+        // a wide [batch*seq, 3*d_model] tensor and slicing it: each slice's
+        // backward allocated a full-sized zeros buffer for the wide tensor.
+        let [mut query_flat, mut key_flat, mut value_flat] = self
+            .qkv_projection
+            .forward_three_parts(normalized_flat.clone())?;
+        if let Some(layer_lora) = layer_lora {
+            if let Some(lora) = layer_lora.get(TargetModule::Q) {
+                query_flat = query_flat + lora.forward(normalized_flat.clone());
+            }
+            if let Some(lora) = layer_lora.get(TargetModule::K) {
+                key_flat = key_flat + lora.forward(normalized_flat.clone());
+            }
+            if let Some(lora) = layer_lora.get(TargetModule::V) {
+                value_flat = value_flat + lora.forward(normalized_flat);
+            }
+        }
+
+        // Match the uncached block path: projection outputs already carry
+        // BF16 precision, so attention runs BF16 matmuls with FP32 softmax and
+        // the KV cache keeps those BF16 values.
+        let query = query_flat
+            .cast(DType::BF16)
             .reshape([batch, seq_len, self.n_heads, self.head_dim])
             .swap_dims(1, 2);
-        let key = qkv
-            .clone()
-            .slice([0..batch, 0..seq_len, self.d_model..2 * self.d_model])
+        let key = key_flat
+            .cast(DType::BF16)
             .reshape([batch, seq_len, self.n_heads, self.head_dim])
             .swap_dims(1, 2);
-        let value = qkv
-            .slice([0..batch, 0..seq_len, 2 * self.d_model..3 * self.d_model])
+        let value = value_flat
+            .cast(DType::BF16)
             .reshape([batch, seq_len, self.n_heads, self.head_dim])
             .swap_dims(1, 2);
 
-        let scores = query
-            .matmul(key.transpose())
-            .div_scalar((self.head_dim as f32).sqrt());
-        let mask = causal_mask.reshape([batch, 1, seq_len, seq_len]);
-        let attention = softmax(scores.mask_fill(mask, -1.0e4), 3).matmul(value);
+        let (full_key, full_value) = match past {
+            Some((past_key, past_value)) => (
+                Tensor::cat(vec![past_key, key], 2),
+                Tensor::cat(vec![past_value, value], 2),
+            ),
+            None => (key, value),
+        };
+        let attention = tiled_causal_attention(
+            query,
+            full_key.clone(),
+            full_value.clone(),
+            past_len,
+            TILED_ATTENTION_BLOCK_SIZE,
+        );
         let attention = attention
             .swap_dims(1, 2)
             .reshape([batch * seq_len, self.d_model]);
@@ -662,6 +809,8 @@ impl OctonionTransformerBlock {
         };
         Ok((
             hidden + contracted.reshape([batch, seq_len, self.d_model]),
+            full_key,
+            full_value,
             auxiliary_loss,
             active_experts,
         ))
@@ -671,7 +820,7 @@ impl OctonionTransformerBlock {
         &self,
         flat: Tensor<2>,
         layer_lora: Option<&LayerLora>,
-    ) -> Result<(Tensor<2>, Tensor<1>, Vec<bool>), OctonionTransformerError> {
+    ) -> Result<(Tensor<2>, Tensor<1>, Vec<bool>), LowRankTransformerError> {
         let [tokens, width] = flat.dims();
         let router = self
             .moe_router
@@ -682,19 +831,23 @@ impl OctonionTransformerBlock {
         let device = flat.device();
         let route_values = routes
             .try_into_data()
-            .map_err(|_| {
-                OctonionTransformerError::InvalidInput("could not read MoE routing decisions")
+            .map_err(|error| {
+                LowRankTransformerError::Backend(format!(
+                    "could not read MoE routing decisions: {error}"
+                ))
             })?
             .try_to_vec::<i32>()
-            .map_err(|_| {
-                OctonionTransformerError::InvalidInput("could not decode MoE routing decisions")
+            .map_err(|error| {
+                LowRankTransformerError::Backend(format!(
+                    "could not decode MoE routing decisions: {error}"
+                ))
             })?;
 
         let experts = self.moe_extra_experts.len() + 1;
         let mut expert_token_indices = vec![Vec::<i32>::new(); experts];
         for (token_index, route) in route_values.into_iter().enumerate() {
             if route < 0 || route as usize >= experts {
-                return Err(OctonionTransformerError::InvalidInput(
+                return Err(LowRankTransformerError::InvalidInput(
                     "router selected an invalid expert",
                 ));
             }
@@ -706,7 +859,6 @@ impl OctonionTransformerBlock {
             .collect();
         let mut output = Tensor::<2>::zeros([tokens, width], &device);
         let mut balance_loss = Tensor::<1>::zeros([1], &device);
-        // Compact all expert index lists after a single router readback.
         for (expert_index, token_ids) in expert_token_indices.into_iter().enumerate() {
             let count = token_ids.len();
             let mean_probability = probabilities
@@ -770,345 +922,57 @@ impl ModuleVisitor for ParameterIdCollector {
     }
 }
 
-/// Additional experts use the same compact Octonion FFN parameterization as expert zero.
+/// Additional experts use the same compact LowRank FFN parameterization as expert zero.
 #[derive(Module, Debug)]
-pub struct OctonionExpert {
+pub struct LowRankExpert {
     pub(crate) expand: MatrixLinearModule,
     pub(crate) contract: MatrixLinearModule,
     pub(crate) activation: Gelu,
 }
-impl OctonionExpert {
+impl LowRankExpert {
     fn new(
         d_model: usize,
         d_ff: usize,
         device: &Device,
-        matrix_kernel: MatrixKernel,
         lowrank_rank: usize,
-    ) -> Result<Self, OctonionTransformerError> {
+    ) -> Result<Self, LowRankTransformerError> {
         Ok(Self {
-            expand: MatrixLinearModule::new(d_model, d_ff, matrix_kernel, lowrank_rank, device)?,
-            contract: MatrixLinearModule::new(d_ff, d_model, matrix_kernel, lowrank_rank, device)?,
+            expand: MatrixLinearModule::new(d_model, d_ff, lowrank_rank, device)?,
+            contract: MatrixLinearModule::new(d_ff, d_model, lowrank_rank, device)?,
             activation: Gelu::new(),
         })
     }
 }
 
-/// Loads legacy Octonion checkpoints and the current matrix-kernel-aware record.
+/// Loads a current (record version 3) LowRank checkpoint. Legacy Octonion
+/// records v1/v2 and non-LowRank formats are intentionally rejected.
 pub fn load_transformer_checkpoint(
     path: impl AsRef<std::path::Path>,
-    config: OctonionTransformerConfig,
+    config: LowRankTransformerConfig,
     device: &Device,
     model_record_version: u32,
-) -> Result<OctonionTransformer, Box<dyn std::error::Error + Send + Sync>> {
-    load_transformer_checkpoint_with_matrix_kernel(
-        path,
-        config,
-        device,
-        model_record_version,
-        MatrixKernel::Octonion,
-        64,
-    )
-}
-
-pub fn load_transformer_checkpoint_with_matrix_kernel(
-    path: impl AsRef<std::path::Path>,
-    config: OctonionTransformerConfig,
-    device: &Device,
-    model_record_version: u32,
-    matrix_kernel: MatrixKernel,
     lowrank_rank: usize,
-) -> Result<OctonionTransformer, Box<dyn std::error::Error + Send + Sync>> {
-    if model_record_version == 3 {
-        return Ok(OctonionTransformer::new_with_matrix_kernel(
-            config,
-            device,
-            matrix_kernel,
-            lowrank_rank,
-        )?
-        .try_load_file(path)?
-        .valid());
+) -> Result<LowRankTransformer, Box<dyn std::error::Error + Send + Sync>> {
+    if model_record_version != 3 {
+        return Err(format!(
+            "unsupported model checkpoint record version {model_record_version}; only LowRank record version 3 is supported (legacy Octonion checkpoints cannot be loaded)"
+        )
+        .into());
     }
-    if matrix_kernel != MatrixKernel::Octonion {
-        return Err("legacy Octonion checkpoints cannot be resumed with the LowRank matrix kernel; start a new run".into());
-    }
-    if model_record_version != 1 && model_record_version != 2 {
-        return Err(
-            format!("unsupported model checkpoint record version {model_record_version}").into(),
-        );
-    }
-    if model_record_version == 1 && config.moe_enabled {
-        return Err("legacy checkpoint records cannot contain MoE experts".into());
-    }
-
-    let fresh = OctonionTransformer::new_with_matrix_kernel(
-        config.clone(),
-        device,
-        MatrixKernel::Octonion,
-        lowrank_rank,
-    )?;
-    let legacy = if model_record_version == 1 {
-        let legacy = LegacyOctonionTransformer {
-            token_embedding: fresh.token_embedding,
-            position_embedding: fresh.position_embedding,
-            blocks: fresh
-                .blocks
-                .into_iter()
-                .map(|block| LegacyOctonionTransformerBlock {
-                    attention_norm: block.attention_norm,
-                    qkv_projection: block
-                        .qkv_projection
-                        .octonion
-                        .expect("Octonion model has Octonion QKV"),
-                    attention_output: block
-                        .attention_output
-                        .octonion
-                        .expect("Octonion model has Octonion attention output"),
-                    ffn_norm: block.ffn_norm,
-                    ffn_expand: block
-                        .ffn_expand
-                        .octonion
-                        .expect("Octonion model has Octonion FFN expand"),
-                    ffn_contract: block
-                        .ffn_contract
-                        .octonion
-                        .expect("Octonion model has Octonion FFN contract"),
-                    activation: block.activation,
-                })
-                .collect(),
-            final_norm: fresh.final_norm,
-            lm_head: fresh.lm_head,
-        }
-        .try_load_file(path)?
-        .valid();
-        LegacyLoaded::V1(legacy)
-    } else {
-        let legacy = LegacyV2OctonionTransformer {
-            token_embedding: fresh.token_embedding,
-            position_embedding: fresh.position_embedding,
-            blocks: fresh
-                .blocks
-                .into_iter()
-                .map(|block| LegacyV2OctonionTransformerBlock {
-                    attention_norm: block.attention_norm,
-                    qkv_projection: block
-                        .qkv_projection
-                        .octonion
-                        .expect("Octonion model has Octonion QKV"),
-                    attention_output: block
-                        .attention_output
-                        .octonion
-                        .expect("Octonion model has Octonion attention output"),
-                    ffn_norm: block.ffn_norm,
-                    ffn_expand: block
-                        .ffn_expand
-                        .octonion
-                        .expect("Octonion model has Octonion FFN expand"),
-                    ffn_contract: block
-                        .ffn_contract
-                        .octonion
-                        .expect("Octonion model has Octonion FFN contract"),
-                    activation: block.activation,
-                    d_model: block.d_model,
-                    n_heads: block.n_heads,
-                    head_dim: block.head_dim,
-                    moe_router: block.moe_router,
-                    moe_extra_experts: block
-                        .moe_extra_experts
-                        .into_iter()
-                        .map(|expert| LegacyV2OctonionExpert {
-                            expand: expert
-                                .expand
-                                .octonion
-                                .expect("Octonion expert has Octonion expand"),
-                            contract: expert
-                                .contract
-                                .octonion
-                                .expect("Octonion expert has Octonion contract"),
-                            activation: expert.activation,
-                        })
-                        .collect(),
-                })
-                .collect(),
-            final_norm: fresh.final_norm,
-            lm_head: fresh.lm_head,
-        }
-        .try_load_file(path)?
-        .valid();
-        LegacyLoaded::V2(legacy)
-    };
-
-    let mut upgraded = OctonionTransformer::new_with_matrix_kernel(
-        config.clone(),
-        device,
-        MatrixKernel::Octonion,
-        lowrank_rank,
-    )?;
-    match legacy {
-        LegacyLoaded::V1(old) => {
-            upgraded.token_embedding = old.token_embedding;
-            upgraded.position_embedding = old.position_embedding;
-            upgraded.final_norm = old.final_norm;
-            upgraded.lm_head = old.lm_head;
-            upgraded.blocks = old
-                .blocks
-                .into_iter()
-                .zip(upgraded.blocks)
-                .map(|(old, current)| OctonionTransformerBlock {
-                    attention_norm: old.attention_norm,
-                    qkv_projection: MatrixLinearModule::from_octonion(
-                        old.qkv_projection,
-                        config.d_model,
-                        config.d_model * 3,
-                    ),
-                    attention_output: MatrixLinearModule::from_octonion(
-                        old.attention_output,
-                        config.d_model,
-                        config.d_model,
-                    ),
-                    ffn_norm: old.ffn_norm,
-                    ffn_expand: MatrixLinearModule::from_octonion(
-                        old.ffn_expand,
-                        config.d_model,
-                        config.d_ff,
-                    ),
-                    ffn_contract: MatrixLinearModule::from_octonion(
-                        old.ffn_contract,
-                        config.d_ff,
-                        config.d_model,
-                    ),
-                    activation: old.activation,
-                    d_model: current.d_model,
-                    n_heads: current.n_heads,
-                    head_dim: current.head_dim,
-                    moe_router: current.moe_router,
-                    moe_extra_experts: current.moe_extra_experts,
-                })
-                .collect();
-        }
-        LegacyLoaded::V2(old) => {
-            upgraded.token_embedding = old.token_embedding;
-            upgraded.position_embedding = old.position_embedding;
-            upgraded.final_norm = old.final_norm;
-            upgraded.lm_head = old.lm_head;
-            upgraded.blocks = old
-                .blocks
-                .into_iter()
-                .zip(upgraded.blocks)
-                .map(|(old, current)| OctonionTransformerBlock {
-                    attention_norm: old.attention_norm,
-                    qkv_projection: MatrixLinearModule::from_octonion(
-                        old.qkv_projection,
-                        config.d_model,
-                        config.d_model * 3,
-                    ),
-                    attention_output: MatrixLinearModule::from_octonion(
-                        old.attention_output,
-                        config.d_model,
-                        config.d_model,
-                    ),
-                    ffn_norm: old.ffn_norm,
-                    ffn_expand: MatrixLinearModule::from_octonion(
-                        old.ffn_expand,
-                        config.d_model,
-                        config.d_ff,
-                    ),
-                    ffn_contract: MatrixLinearModule::from_octonion(
-                        old.ffn_contract,
-                        config.d_ff,
-                        config.d_model,
-                    ),
-                    activation: old.activation,
-                    d_model: current.d_model,
-                    n_heads: current.n_heads,
-                    head_dim: current.head_dim,
-                    moe_router: old.moe_router,
-                    moe_extra_experts: old
-                        .moe_extra_experts
-                        .into_iter()
-                        .map(|expert| OctonionExpert {
-                            expand: MatrixLinearModule::from_octonion(
-                                expert.expand,
-                                config.d_model,
-                                config.d_ff,
-                            ),
-                            contract: MatrixLinearModule::from_octonion(
-                                expert.contract,
-                                config.d_ff,
-                                config.d_model,
-                            ),
-                            activation: expert.activation,
-                        })
-                        .collect(),
-                })
-                .collect();
-        }
-    }
-    Ok(upgraded.valid())
-}
-
-enum LegacyLoaded {
-    V1(LegacyOctonionTransformer),
-    V2(LegacyV2OctonionTransformer),
-}
-
-#[derive(Module, Debug)]
-struct LegacyOctonionTransformer {
-    token_embedding: Embedding,
-    position_embedding: Embedding,
-    blocks: Vec<LegacyOctonionTransformerBlock>,
-    final_norm: RmsNorm,
-    lm_head: Option<Linear>,
-}
-#[derive(Module, Debug)]
-struct LegacyOctonionTransformerBlock {
-    attention_norm: RmsNorm,
-    qkv_projection: OctonionLinearModule,
-    attention_output: OctonionLinearModule,
-    ffn_norm: RmsNorm,
-    ffn_expand: OctonionLinearModule,
-    ffn_contract: OctonionLinearModule,
-    activation: Gelu,
-}
-#[derive(Module, Debug)]
-struct LegacyV2OctonionTransformer {
-    token_embedding: Embedding,
-    position_embedding: Embedding,
-    blocks: Vec<LegacyV2OctonionTransformerBlock>,
-    final_norm: RmsNorm,
-    lm_head: Option<Linear>,
-}
-#[derive(Module, Debug)]
-struct LegacyV2OctonionTransformerBlock {
-    attention_norm: RmsNorm,
-    qkv_projection: OctonionLinearModule,
-    attention_output: OctonionLinearModule,
-    ffn_norm: RmsNorm,
-    ffn_expand: OctonionLinearModule,
-    ffn_contract: OctonionLinearModule,
-    activation: Gelu,
-    #[module(skip)]
-    d_model: usize,
-    #[module(skip)]
-    n_heads: usize,
-    #[module(skip)]
-    head_dim: usize,
-    moe_router: Option<Linear>,
-    moe_extra_experts: Vec<LegacyV2OctonionExpert>,
-}
-#[derive(Module, Debug)]
-struct LegacyV2OctonionExpert {
-    expand: OctonionLinearModule,
-    contract: OctonionLinearModule,
-    activation: Gelu,
+    Ok(
+        LowRankTransformer::new_with_lowrank_rank(config, device, lowrank_rank)?
+            .try_load_file(path)?
+            .valid(),
+    )
 }
 
 #[cfg(test)]
 mod moe_config_tests {
-    use super::OctonionTransformerConfig;
+    use super::LowRankTransformerConfig;
 
     #[test]
     fn accepts_sparse_moe_configuration() {
-        let mut config = OctonionTransformerConfig::debug();
+        let mut config = LowRankTransformerConfig::debug();
         config.moe_enabled = true;
         config.moe_experts = 4;
         config.moe_start_layer = 0;
@@ -1117,7 +981,7 @@ mod moe_config_tests {
 
     #[test]
     fn rejects_invalid_expert_count() {
-        let mut config = OctonionTransformerConfig::debug();
+        let mut config = LowRankTransformerConfig::debug();
         config.moe_enabled = true;
         config.moe_experts = 1;
         assert!(config.validate().is_err());
@@ -1127,7 +991,7 @@ mod moe_config_tests {
 
     #[test]
     fn rejects_moe_start_layer_outside_model() {
-        let mut config = OctonionTransformerConfig::debug();
+        let mut config = LowRankTransformerConfig::debug();
         config.moe_enabled = true;
         config.moe_start_layer = config.n_layers;
         assert!(config.validate().is_err());

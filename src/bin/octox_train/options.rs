@@ -9,6 +9,7 @@ struct Options {
     validation_batches: usize,
     validation_interval: usize,
     batch_size: usize,
+    micro_batch_size: usize,
     allow_resume_smoke_update: bool,
     learning_rate: f64,
     warmup_steps: usize,
@@ -24,6 +25,7 @@ struct Options {
     moe_experts: usize,
     moe_start_layer: usize,
     matrix_kernel: String,
+    optimizer: String,
     lowrank_rank: usize,
     lowrank_cpu_offload: bool,
     d_model: usize,
@@ -56,6 +58,8 @@ struct RunConfig {
     layers: usize,
     sequence_length: usize,
     batch_size: usize,
+    #[serde(default)]
+    micro_batch_size: usize,
     max_updates: usize,
     optimizer: String,
     learning_rate: f64,
@@ -90,10 +94,10 @@ struct RunConfig {
     architecture: String,
     #[serde(default = "default_model_record_version")]
     model_record_version: u32,
-    #[serde(default = "default_octonion_forward_kernel")]
-    octonion_forward_kernel: String,
-    #[serde(default = "default_octonion_dw_kernel")]
-    octonion_dw_kernel: String,
+    #[serde(default = "default_attention_kernel")]
+    attention_kernel: String,
+    #[serde(default = "default_lowrank_gemm_kernel")]
+    lowrank_gemm_kernel: String,
     #[serde(default = "default_matrix_kernel")]
     matrix_kernel: String,
     #[serde(default = "default_lowrank_rank")]
@@ -312,7 +316,7 @@ struct RuntimeVersions {
 }
 
 struct GradientNormVisitor<'a> {
-    gradients: &'a Gradients,
+    gradients: &'a GradientsParams,
     allowed_missing_parameter_ids: &'a HashSet<u64>,
     squared_norm: Option<Tensor<1>>,
     missing: usize,
@@ -320,7 +324,7 @@ struct GradientNormVisitor<'a> {
 
 impl ModuleVisitor for GradientNormVisitor<'_> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-        let Some(gradient) = param.val().grad(self.gradients) else {
+        let Some(gradient) = self.gradients.get::<D>(param.id) else {
             if !self.allowed_missing_parameter_ids.contains(&param.id.val()) {
                 self.missing += 1;
             }
@@ -335,23 +339,66 @@ impl ModuleVisitor for GradientNormVisitor<'_> {
 }
 
 struct GradientScaleVisitor<'a> {
-    gradients: &'a mut Gradients,
+    gradients: &'a mut GradientsParams,
     scale: Tensor<1>,
 }
 
 impl ModuleVisitor for GradientScaleVisitor<'_> {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-        if let Some(gradient) = param.val().grad(self.gradients) {
+        if let Some(gradient) = self.gradients.get::<D>(param.id) {
             // Reshape the one-element device scalar to a rank-D broadcast shape.
             let scale = self.scale.clone().reshape([1; D]);
-            param.val().grad_replace(self.gradients, gradient.mul(scale));
+            self.gradients
+                .register::<D>(param.id, gradient.mul(scale));
         }
     }
+}
+
+/// Estimated retained activation bytes for one sample through one transformer layer.
+/// Calibrated so the default 2 GiB micro-batch budget keeps an 8 GiB GPU from OOMing.
+fn estimated_activation_bytes_per_layer_sample(
+    d_model: usize,
+    d_ff: usize,
+    n_heads: usize,
+    seq_len: usize,
+) -> f64 {
+    let seq = seq_len as f64;
+    let d_model = d_model as f64;
+    let d_ff = d_ff as f64;
+    let n_heads = n_heads as f64;
+    // FFN/attention hidden temporaries plus retained causal attention tiles.
+    4.0 * seq * (d_ff + d_model) * 4.0 + 1.5 * seq * seq * n_heads * 4.0
+}
+
+const MICRO_BATCH_ACTIVATION_BUDGET_BYTES: f64 = 2.0 * 1024.0 * 1024.0 * 1024.0;
+
+fn resolve_micro_batch_size(
+    requested: usize,
+    batch_size: usize,
+    n_layers: usize,
+    d_model: usize,
+    d_ff: usize,
+    n_heads: usize,
+    seq_len: usize,
+) -> usize {
+    let batch_size = batch_size.max(1);
+    if requested > 0 {
+        return requested.min(batch_size);
+    }
+    let per_sample =
+        estimated_activation_bytes_per_layer_sample(d_model, d_ff, n_heads, seq_len)
+            * n_layers.max(1) as f64;
+    if !(per_sample.is_finite() && per_sample > 0.0) {
+        return 1;
+    }
+    (MICRO_BATCH_ACTIVATION_BUDGET_BYTES / per_sample)
+        .floor()
+        .clamp(1.0, batch_size as f64) as usize
 }
 
 
 fn default_moe_experts() -> usize { 4 }
 
-fn default_model_record_version() -> u32 { 1 }
-fn default_matrix_kernel() -> String { "octonion".to_owned() }
+fn default_model_record_version() -> u32 { 3 }
+fn default_matrix_kernel() -> String { "lowrank".to_owned() }
 fn default_lowrank_rank() -> usize { 64 }

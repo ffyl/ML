@@ -26,13 +26,14 @@ use burn::nn::{
 };
 use burn::prelude::*;
 use burn::tensor::{
-    IndexingUpdateOp, Int, TensorData, activation::softmax, module::embedding as tensor_embedding,
+    DType, IndexingUpdateOp, Int, TensorData, activation::softmax, module::embedding as tensor_embedding,
 };
 
 use crate::layers::lowrank_module::LowRankLinearModule;
-use crate::models::transformer::{
-    MatrixKernel, OctonionTransformer, OctonionTransformerConfig,
+use crate::layers::tiled_attention::{
+    TILED_ATTENTION_BLOCK_SIZE, tiled_causal_attention_blocks,
 };
+use crate::models::transformer::{LowRankTransformer, LowRankTransformerConfig};
 
 const OFFLOAD_MODEL_MAGIC: &[u8; 8] = b"OXOM\0\0\0\x01";
 const OFFLOAD_MODEL_MAGIC_V2: &[u8; 8] = b"OXOM\0\0\0\x02";
@@ -404,7 +405,7 @@ pub struct OffloadStepOutput {
 /// Only the currently active block's LowRank factors (bounded by `vram_budget_bytes`)
 /// and a single block's autograd graph exist in VRAM at any point in training.
 pub struct OffloadedLowRankModel {
-    pub config: OctonionTransformerConfig,
+    pub config: LowRankTransformerConfig,
     pub lowrank_rank: usize,
     pub token_embedding: CpuTensor,
     pub token_embedding_opt_idx: usize,
@@ -487,13 +488,90 @@ fn rms_norm_forward<const D: usize>(x: Tensor<D>, gamma: Tensor<1>, epsilon: f64
 }
 
 fn lowrank_forward(x: Tensor<2>, a: Tensor<2>, b: Tensor<2>) -> Tensor<2> {
-    x.matmul(a.transpose()).matmul(b.transpose())
+    let input_dtype = x.dtype();
+    let hidden = x
+        .cast(DType::BF16)
+        .matmul(a.cast(DType::BF16).transpose())
+        .cast(DType::F32);
+    let output = hidden
+        .cast(DType::BF16)
+        .matmul(b.cast(DType::BF16).transpose())
+        .cast(DType::F32);
+    output.cast(input_dtype)
+}
+
+/// Matches `LowRankLinearModule::forward_three_parts_blocks`: shared first
+/// GEMM and three row-block projections of B emitted in BF16 per sequence block.
+fn lowrank_forward_three_parts_blocks(
+    x: Tensor<2>,
+    a: Tensor<2>,
+    b: Tensor<2>,
+    batch: usize,
+    seq_len: usize,
+    block_size: usize,
+) -> [Vec<Tensor<2>>; 3] {
+    let rank = a.dims()[0];
+    let [out_features, _] = b.dims();
+    let input_bf16 = x.cast(DType::BF16);
+    let a_bf16 = a.cast(DType::BF16);
+    let b_bf16 = b.cast(DType::BF16);
+    let hidden = input_bf16
+        .matmul(a_bf16.transpose())
+        .cast(DType::F32)
+        .cast(DType::BF16)
+        .reshape([batch, seq_len, rank]);
+    let part_features = out_features / 3;
+    let b_parts = [0usize, 1, 2].map(|part| {
+        let start = part * part_features;
+        b_bf16
+            .clone()
+            .slice([start..start + part_features, 0..rank])
+            .transpose()
+    });
+    let mut parts: [Vec<Tensor<2>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut block_start = 0usize;
+    while block_start < seq_len {
+        let block_end = (block_start + block_size).min(seq_len);
+        let block_len = block_end - block_start;
+        let hidden_block = hidden
+            .clone()
+            .slice([0..batch, block_start..block_end, 0..rank])
+            .reshape([batch * block_len, rank]);
+        for (part, b_part) in b_parts.iter().enumerate() {
+            let output = hidden_block.clone().matmul(b_part.clone());
+            parts[part].push(output);
+        }
+        block_start = block_end;
+    }
+    parts
+}
+
+/// Vocabulary projection matching `LowRankTransformer::output_logits`:
+/// BF16 operands with FP32 output. Burn stores an untied LM head weight as
+/// `[d_model, vocab]` while the tied token embedding is `[vocab, d_model]`.
+fn vocab_projection_logits(
+    norm_out: Tensor<3>,
+    weight: Tensor<2>,
+    transpose_weight: bool,
+    vocab_size: usize,
+) -> Tensor<3> {
+    let [batch, seq_len, d_model] = norm_out.dims();
+    let hidden = norm_out
+        .reshape([batch * seq_len, d_model])
+        .cast(DType::BF16);
+    let projected = if transpose_weight {
+        hidden.matmul(weight.cast(DType::BF16).transpose())
+    } else {
+        hidden.matmul(weight.cast(DType::BF16))
+    }
+    .cast(DType::F32);
+    projected.reshape([batch, seq_len, vocab_size])
 }
 
 /// Computes the minimum VRAM budget (in bytes) required to run one Transformer block's
 /// LowRank projections simultaneously (needed during single-block recomputation/backward).
 pub fn min_block_vram_budget_bytes(
-    config: &OctonionTransformerConfig,
+    config: &LowRankTransformerConfig,
     lowrank_rank: usize,
 ) -> usize {
     let f32_bytes = std::mem::size_of::<f32>();
@@ -508,7 +586,7 @@ pub fn min_block_vram_budget_bytes(
 
 /// Computes total byte size of all LowRank factors in the model.
 pub fn total_lowrank_factor_bytes(
-    config: &OctonionTransformerConfig,
+    config: &LowRankTransformerConfig,
     lowrank_rank: usize,
 ) -> usize {
     let f32_bytes = std::mem::size_of::<f32>();
@@ -528,14 +606,14 @@ pub fn total_lowrank_factor_bytes(
 }
 
 impl OffloadedLowRankModel {
-    /// Converts a freshly-initialized LowRank `OctonionTransformer` into a CPU-resident
+    /// Converts a freshly-initialized LowRank `LowRankTransformer` into a CPU-resident
     /// `OffloadedLowRankModel` and initializes a matching `CpuAdamW` optimizer.
     ///
     /// Takes ownership of `model` and drops it before returning, so no GPU master copy
     /// remains alive.
     pub fn from_transformer(
-        model: crate::models::transformer::OctonionTransformer,
-        config: OctonionTransformerConfig,
+        model: crate::models::transformer::LowRankTransformer,
+        config: LowRankTransformerConfig,
         lowrank_rank: usize,
         vram_budget_bytes: usize,
         beta_2: f32,
@@ -615,9 +693,7 @@ impl OffloadedLowRankModel {
             let attention_norm_opt_idx =
                 optimizer.register_param(&an_name, attention_norm.shape.clone(), wd_for(&an_name));
 
-            let qkv_lr = block.qkv_projection.lowrank.as_ref().ok_or_else(|| {
-                OffloadError::InvalidConfig("model block qkv_projection is not LowRank".to_owned())
-            })?;
+            let qkv_lr = &block.qkv_projection.lowrank;
             let qkv_projection = insert_lr(
                 &format!("blocks.{layer}.qkv_projection"),
                 qkv_lr,
@@ -625,9 +701,7 @@ impl OffloadedLowRankModel {
                 &mut factors,
             )?;
 
-            let attn_lr = block.attention_output.lowrank.as_ref().ok_or_else(|| {
-                OffloadError::InvalidConfig("model block attention_output is not LowRank".to_owned())
-            })?;
+            let attn_lr = &block.attention_output.lowrank;
             let attention_output = insert_lr(
                 &format!("blocks.{layer}.attention_output"),
                 attn_lr,
@@ -640,9 +714,7 @@ impl OffloadedLowRankModel {
             let ffn_norm_opt_idx =
                 optimizer.register_param(&fn_name, ffn_norm.shape.clone(), wd_for(&fn_name));
 
-            let expand_lr = block.ffn_expand.lowrank.as_ref().ok_or_else(|| {
-                OffloadError::InvalidConfig("model block ffn_expand is not LowRank".to_owned())
-            })?;
+            let expand_lr = &block.ffn_expand.lowrank;
             let ffn_expand = insert_lr(
                 &format!("blocks.{layer}.ffn_expand"),
                 expand_lr,
@@ -650,9 +722,7 @@ impl OffloadedLowRankModel {
                 &mut factors,
             )?;
 
-            let contract_lr = block.ffn_contract.lowrank.as_ref().ok_or_else(|| {
-                OffloadError::InvalidConfig("model block ffn_contract is not LowRank".to_owned())
-            })?;
+            let contract_lr = &block.ffn_contract.lowrank;
             let ffn_contract = insert_lr(
                 &format!("blocks.{layer}.ffn_contract"),
                 contract_lr,
@@ -679,17 +749,8 @@ impl OffloadedLowRankModel {
 
             let mut moe_extra_experts = Vec::with_capacity(block.moe_extra_experts.len());
             for (extra_idx, expert) in block.moe_extra_experts.iter().enumerate() {
-                let expert_num = extra_idx + 1;
-                let exp_lr = expert.expand.lowrank.as_ref().ok_or_else(|| {
-                    OffloadError::InvalidConfig(format!(
-                        "model block {layer} expert {expert_num} expand is not LowRank"
-                    ))
-                })?;
-                let con_lr = expert.contract.lowrank.as_ref().ok_or_else(|| {
-                    OffloadError::InvalidConfig(format!(
-                        "model block {layer} expert {expert_num} contract is not LowRank"
-                    ))
-                })?;
+                let exp_lr = &expert.expand.lowrank;
+                let con_lr = &expert.contract.lowrank;
                 let exp_ids = insert_lr(
                     &format!("blocks.{layer}.moe_extra_experts.{extra_idx}.expand"),
                     exp_lr,
@@ -761,9 +822,9 @@ impl OffloadedLowRankModel {
 
     /// Initializes a LowRank Transformer **directly in CPU RAM** (never allocating
     /// the whole model on the GPU at once). Uses the CUDA device RNG only one tensor
-    /// at a time for deterministic parity with `OctonionTransformer::new_with_matrix_kernel`.
+    /// at a time for deterministic parity with `LowRankTransformer::new_with_lowrank_rank`.
     pub fn new_initialized(
-        config: OctonionTransformerConfig,
+        config: LowRankTransformerConfig,
         lowrank_rank: usize,
         device: &Device,
         vram_budget_bytes: usize,
@@ -1066,29 +1127,33 @@ impl OffloadedLowRankModel {
         let head_dim = d_model / n_heads;
 
         let normalized = rms_norm_forward(hidden.clone(), attn_gamma, 1e-6);
-        let qkv = lowrank_forward(normalized.reshape([batch * seq_len, d_model]), qkv_a, qkv_b)
-            .reshape([batch, seq_len, 3 * d_model]);
+        let [query_blocks, key_blocks, value_blocks] = lowrank_forward_three_parts_blocks(
+            normalized.reshape([batch * seq_len, d_model]),
+            qkv_a,
+            qkv_b,
+            batch,
+            seq_len,
+            TILED_ATTENTION_BLOCK_SIZE,
+        );
+        let to_heads = |blocks: Vec<Tensor<2>>| -> Vec<Tensor<4>> {
+            blocks
+                .into_iter()
+                .map(|block| {
+                    let [rows, _] = block.dims();
+                    let block_len = rows / batch;
+                    block
+                        .reshape([batch, block_len, n_heads, head_dim])
+                        .swap_dims(1, 2)
+                })
+                .collect()
+        };
 
-        let query = qkv
-            .clone()
-            .slice([0..batch, 0..seq_len, 0..d_model])
-            .reshape([batch, seq_len, n_heads, head_dim])
-            .swap_dims(1, 2);
-        let key = qkv
-            .clone()
-            .slice([0..batch, 0..seq_len, d_model..2 * d_model])
-            .reshape([batch, seq_len, n_heads, head_dim])
-            .swap_dims(1, 2);
-        let value = qkv
-            .slice([0..batch, 0..seq_len, 2 * d_model..3 * d_model])
-            .reshape([batch, seq_len, n_heads, head_dim])
-            .swap_dims(1, 2);
-
-        let scores = query
-            .matmul(key.transpose())
-            .div_scalar((head_dim as f32).sqrt());
-        let mask = causal_mask.clone().reshape([batch, 1, seq_len, seq_len]);
-        let attention = softmax(scores.mask_fill(mask, -1.0e4), 3).matmul(value);
+        let _ = causal_mask;
+        let attention = tiled_causal_attention_blocks(
+            to_heads(query_blocks),
+            to_heads(key_blocks),
+            to_heads(value_blocks),
+        );
         let attention = attention
             .swap_dims(1, 2)
             .reshape([batch * seq_len, d_model]);
@@ -1447,16 +1512,10 @@ impl OffloadedLowRankModel {
         let norm_out = rms_norm_forward(hidden, final_g, 1e-6);
         let logits = if let Some((head, _)) = &self.lm_head {
             let w = head.to_tensor_2d(device)?;
-            norm_out
-                .reshape([batch * seq_len, self.config.d_model])
-                .matmul(w)
-                .reshape([batch, seq_len, self.config.vocab_size])
+            vocab_projection_logits(norm_out, w, false, self.config.vocab_size)
         } else {
             let tok_w = self.token_embedding.to_tensor_2d(device)?;
-            norm_out
-                .reshape([batch * seq_len, self.config.d_model])
-                .matmul(tok_w.transpose())
-                .reshape([batch, seq_len, self.config.vocab_size])
+            vocab_projection_logits(norm_out, tok_w, true, self.config.vocab_size)
         };
         Ok(logits.detach())
     }
@@ -1828,18 +1887,22 @@ impl OffloadedLowRankModel {
                 cuda.upload_f32_async(&head.values, [head.shape[0], head.shape[1]], device)?
                     .require_grad()
             };
-            let l = norm_out
-                .reshape([batch * seq_len, d_model])
-                .matmul(w_var.clone())
-                .reshape([batch, seq_len, self.config.vocab_size]);
+            let l = vocab_projection_logits(
+                norm_out,
+                w_var.clone(),
+                false,
+                self.config.vocab_size,
+            );
             (l, Some(w_var), None)
         } else {
             // Reuse step-scoped `tok_w_detached` — saves 64 MiB clone + H2D upload!
             let tok_var = tok_w_detached.clone().require_grad();
-            let l = norm_out
-                .reshape([batch * seq_len, d_model])
-                .matmul(tok_var.clone().transpose())
-                .reshape([batch, seq_len, self.config.vocab_size]);
+            let l = vocab_projection_logits(
+                norm_out,
+                tok_var.clone(),
+                true,
+                self.config.vocab_size,
+            );
             (l, None, Some(tok_var))
         };
 
@@ -2745,7 +2808,7 @@ impl OffloadedLowRankModel {
     /// Supports both V1 (dense) and V2 (demand-paged MoE) checkpoints.
     pub fn load_checkpoint(
         path: impl AsRef<Path>,
-        config: OctonionTransformerConfig,
+        config: LowRankTransformerConfig,
         lowrank_rank: usize,
         vram_budget_bytes: usize,
         optimizer: &CpuAdamW,
@@ -2950,13 +3013,13 @@ impl OffloadedLowRankModel {
 }
 
 /// Loads an offloaded LowRank checkpoint (`model.bin`, V1 dense or V2 MoE) directly
-/// into a standard `OctonionTransformer` for inference.
+/// into a standard `LowRankTransformer` for inference.
 pub fn load_offload_checkpoint_into_transformer(
     path: impl AsRef<Path>,
-    config: OctonionTransformerConfig,
+    config: LowRankTransformerConfig,
     lowrank_rank: usize,
     device: &Device,
-) -> Result<OctonionTransformer, OffloadError> {
+) -> Result<LowRankTransformer, OffloadError> {
     config
         .validate()
         .map_err(|e| OffloadError::InvalidConfig(e.to_string()))?;
@@ -3065,13 +3128,8 @@ pub fn load_offload_checkpoint_into_transformer(
         })
     };
 
-    let mut model = OctonionTransformer::new_with_matrix_kernel(
-        config.clone(),
-        device,
-        MatrixKernel::LowRank,
-        lowrank_rank,
-    )
-    .map_err(|e| OffloadError::InvalidConfig(e.to_string()))?;
+    let mut model = LowRankTransformer::new_with_lowrank_rank(config.clone(), device, lowrank_rank)
+        .map_err(|e| OffloadError::InvalidConfig(e.to_string()))?;
 
     let tok = read_cpu_tensor(&mut r)?;
     model.token_embedding.weight = Param::from_tensor(to_t2(tok, "token_embedding.weight")?);
@@ -3094,30 +3152,30 @@ pub fn load_offload_checkpoint_into_transformer(
         block.ffn_norm.gamma =
             Param::from_tensor(to_t1(ffn_norm, &format!("blocks.{layer}.ffn_norm.gamma"))?);
 
-        block.qkv_projection.lowrank = Some(read_lr_module(
+        block.qkv_projection.lowrank = read_lr_module(
             &mut r,
             &format!("blocks.{layer}.qkv_projection"),
             config.d_model,
             config.d_model * 3,
-        )?);
-        block.attention_output.lowrank = Some(read_lr_module(
+        )?;
+        block.attention_output.lowrank = read_lr_module(
             &mut r,
             &format!("blocks.{layer}.attention_output"),
             config.d_model,
             config.d_model,
-        )?);
-        block.ffn_expand.lowrank = Some(read_lr_module(
+        )?;
+        block.ffn_expand.lowrank = read_lr_module(
             &mut r,
             &format!("blocks.{layer}.ffn_expand"),
             config.d_model,
             config.d_ff,
-        )?);
-        block.ffn_contract.lowrank = Some(read_lr_module(
+        )?;
+        block.ffn_contract.lowrank = read_lr_module(
             &mut r,
             &format!("blocks.{layer}.ffn_contract"),
             config.d_ff,
             config.d_model,
-        )?);
+        )?;
 
         if is_v2 {
             let mut has_moe_buf = [0u8; 1];
@@ -3144,18 +3202,18 @@ pub fn load_offload_checkpoint_into_transformer(
                     )));
                 }
                 for (extra_idx, expert) in block.moe_extra_experts.iter_mut().enumerate() {
-                    expert.expand.lowrank = Some(read_lr_module(
+                    expert.expand.lowrank = read_lr_module(
                         &mut r,
                         &format!("blocks.{layer}.moe_extra_experts.{extra_idx}.expand"),
                         config.d_model,
                         config.d_ff,
-                    )?);
-                    expert.contract.lowrank = Some(read_lr_module(
+                    )?;
+                    expert.contract.lowrank = read_lr_module(
                         &mut r,
                         &format!("blocks.{layer}.moe_extra_experts.{extra_idx}.contract"),
                         config.d_ff,
                         config.d_model,
-                    )?);
+                    )?;
                 }
             }
         }

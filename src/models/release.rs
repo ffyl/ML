@@ -19,7 +19,7 @@ use crate::data::wiki::{BOS_ID, EOS_ID, PAD_ID};
 
 use super::{
     generation::InferenceRunConfig,
-    transformer::{OctonionTransformer, OctonionTransformerConfig},
+    transformer::{LowRankTransformer, LowRankTransformerConfig},
 };
 
 const RELEASE_FORMAT_VERSION: u32 = 1;
@@ -45,7 +45,7 @@ pub struct ReleaseManifest {
 }
 
 pub struct LoadedRelease {
-    pub model: OctonionTransformer,
+    pub model: LowRankTransformer,
     pub tokenizer: Tokenizer,
     pub manifest: ReleaseManifest,
     pub artifact_dir: PathBuf,
@@ -166,7 +166,7 @@ pub fn load_release_package(
     let tokenizer = verified.tokenizer;
     let artifact_dir = verified.artifact_dir;
     let model_path = artifact_dir.join(MODEL_FILE);
-    let model_config = OctonionTransformerConfig {
+    let model_config = LowRankTransformerConfig {
         vocab_size: manifest.run.vocab_size,
         d_model: manifest.run.d_model,
         n_heads: manifest.run.heads,
@@ -180,11 +180,19 @@ pub fn load_release_package(
         moe_start_layer: manifest.run.moe_start_layer,
     };
     model_config.validate()?;
+    if manifest.run.matrix_kernel != "lowrank" {
+        return Err(format!(
+            "release uses unsupported matrix kernel '{}'; only LowRank is supported",
+            manifest.run.matrix_kernel
+        )
+        .into());
+    }
     let model = super::transformer::load_transformer_checkpoint(
         &model_path,
         model_config,
         device,
         manifest.run.model_record_version,
+        manifest.run.lowrank_rank,
     )?;
     let model_parameter_tensor_count = validate_finite_parameters(&model)?;
     Ok(LoadedRelease {
@@ -234,7 +242,7 @@ pub fn verify_release_package(artifact_dir: impl AsRef<Path>) -> ReleaseResult<V
     {
         return Err("release tokenizer checksum does not match run metadata".into());
     }
-    let model_config = OctonionTransformerConfig {
+    let model_config = LowRankTransformerConfig {
         vocab_size: manifest.run.vocab_size,
         d_model: manifest.run.d_model,
         n_heads: manifest.run.heads,
@@ -264,7 +272,7 @@ pub fn verify_release_package(artifact_dir: impl AsRef<Path>) -> ReleaseResult<V
     })
 }
 
-fn validate_finite_parameters(model: &OctonionTransformer) -> ReleaseResult<usize> {
+fn validate_finite_parameters(model: &LowRankTransformer) -> ReleaseResult<usize> {
     #[derive(Default)]
     struct FiniteVisitor {
         all_finite: Option<Tensor<1, Bool>>,

@@ -1,0 +1,4 @@
+[compilation]
+# Persist compiled CUDA kernels in target/environment so subsequent
+# processes skip the costly first-step JIT compilation.
+cache = true

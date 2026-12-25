@@ -1,21 +1,51 @@
 use burn::prelude::*;
 use octox::{
-    data::wiki::{load_manifest, load_tokenizer},
+    data::wiki::{PrepareOptions, load_manifest, load_tokenizer, prepare_dataset},
     models::{
         generation::{compare_fixed_prompts, decode_human_readable},
-        transformer::{OctonionTransformer, OctonionTransformerConfig},
+        transformer::{LowRankTransformer, LowRankTransformerConfig},
     },
 };
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
-// Use the small, versioned pilot fixture committed to the repository. The old
-// wiki_en path is not part of the checked-in dataset and made this test fail
-// on clean CI checkouts.
-const DATA_DIR: &str = "data/octox_rust_pilot_v2/processed";
+static TEST_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn test_data_dir() -> &'static PathBuf {
+    TEST_DATA_DIR.get_or_init(|| {
+        let root = std::env::temp_dir().join(format!(
+            "octox-stage8a-fixture-{}",
+            std::process::id()
+        ));
+        let output_dir = root.join("processed");
+        std::fs::create_dir_all(&root).expect("create Stage 8a fixture directory");
+        let source_path = root.join("fixture.txt");
+        let mut source = String::new();
+        for index in 0..16 {
+            source.push_str(&format!(
+                "Document {index}: The history of the Roman Empire and photosynthesis in alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu.\n"
+            ));
+        }
+        std::fs::write(&source_path, source).expect("write Stage 8a fixture source");
+        prepare_dataset(PrepareOptions {
+            source_path,
+            output_dir: output_dir.clone(),
+            sequence_length: 32,
+            validation_documents: 4,
+            split_seed: 20_260_326,
+            vocabulary_size: 260,
+            expected_document_count: Some(16),
+        })
+        .expect("prepare deterministic Stage 8a fixture");
+        output_dir
+    })
+}
 
 #[test]
 fn byte_level_decode_preserves_ids_and_checkpoint_comparison_reuses_prompts() {
-    let manifest = load_manifest(DATA_DIR).expect("load verified manifest");
-    let tokenizer = load_tokenizer(DATA_DIR, &manifest).expect("load exact tokenizer");
+    let data_dir = test_data_dir();
+    let manifest = load_manifest(data_dir).expect("load verified manifest");
+    let tokenizer = load_tokenizer(data_dir, &manifest).expect("load exact tokenizer");
     assert!(tokenizer.get_decoder().is_none());
     let prompt = "The history of the Roman Empire";
     let encoded = tokenizer
@@ -37,12 +67,12 @@ fn byte_level_decode_preserves_ids_and_checkpoint_comparison_reuses_prompts() {
 
     let device = Device::cuda(0);
     device.seed(8_018);
-    let model = OctonionTransformer::new(
-        OctonionTransformerConfig {
+    let model = LowRankTransformer::new(
+        LowRankTransformerConfig {
             vocab_size: manifest.vocabulary_size,
             d_model: 16,
             n_heads: 2,
-            seq_len: 32,
+            seq_len: 64,
             d_ff: 64,
             n_layers: 1,
             pad_token_id: manifest.special_tokens.pad as usize,
@@ -56,8 +86,8 @@ fn byte_level_decode_preserves_ids_and_checkpoint_comparison_reuses_prompts() {
     .expect("create inference model");
     let prompts = vec![prompt.to_owned(), "Photosynthesis".to_owned()];
     let checkpoints = [
-        ("checkpoint-A", &model, 32, "model-sha-a"),
-        ("checkpoint-B", &model, 32, "model-sha-b"),
+        ("checkpoint-A", &model, 64, "model-sha-a"),
+        ("checkpoint-B", &model, 64, "model-sha-b"),
     ];
     let comparisons = compare_fixed_prompts(
         &checkpoints,

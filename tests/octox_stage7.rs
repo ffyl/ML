@@ -5,7 +5,7 @@ use octox::{
     },
     models::{
         generation::greedy_generate,
-        transformer::{OctonionTransformer, OctonionTransformerConfig},
+        transformer::{LowRankTransformer, LowRankTransformerConfig},
     },
 };
 use sha2::{Digest, Sha256};
@@ -150,7 +150,7 @@ fn greedy_generation_is_repeatable_and_never_emits_pad_or_eos() {
         load_tokenizer(test_data_dir(), &manifest).expect("load exact dataset tokenizer");
     let device = Device::cuda(0);
     device.seed(87);
-    let config = OctonionTransformerConfig {
+    let config = LowRankTransformerConfig {
         vocab_size: manifest.vocabulary_size,
         d_model: 16,
         n_heads: 2,
@@ -163,7 +163,7 @@ fn greedy_generation_is_repeatable_and_never_emits_pad_or_eos() {
         moe_experts: 4,
         moe_start_layer: 0,
     };
-    let model = OctonionTransformer::new(config, &device).expect("create inference model");
+    let model = LowRankTransformer::new(config, &device).expect("create inference model");
     let first = greedy_generate(
         &model,
         &tokenizer,

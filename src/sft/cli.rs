@@ -15,6 +15,7 @@ use crate::models::generation::{
 };
 use crate::models::release::load_release_package;
 
+use super::dpo::{DpoOptions, train_dpo};
 use super::lora::{LoraConfig, TargetModule};
 use super::merge::merge_adapter_checkpoint;
 use super::trainer::{
@@ -31,6 +32,7 @@ fn usage_sft() -> String {
     format!(
         "Usage:
   octox_sft --base-checkpoint DIR --tokenizer FILE --data FILE.jsonl --output DIR [options]
+  octox_sft dpo --base-checkpoint DIR --tokenizer FILE --data PREF.jsonl --output DIR [options]
   octox_sft merge --base-checkpoint DIR --adapter DIR --output DIR
 
 Training options:
@@ -59,10 +61,10 @@ Training options:
 Notes:
   - The base checkpoint is never modified; adapters use independent checkpoints.
   - CPU-offload paged SFT is not implemented; use standard Burn CUDA training.
-  - LoRA merge supports LowRank base checkpoints; Octonion merge is unsupported
-    (base+adapter inference still works).
+  - LoRA merge supports LowRank base checkpoints only.
   - JSONL records contain instruction and output; optional input and context.
     Prompt format is Alpaca-style (### Context/Instruction/Input/Response).
+  - The latest two adapter-NNNNNN checkpoints are kept; older ones are removed.
 
 Example JSONL record:
   {SFT_EXAMPLE_JSONL}"
@@ -216,6 +218,184 @@ fn parse_sft_options(args: Vec<String>) -> AppResult<Option<SftOptions>> {
     }))
 }
 
+fn usage_dpo() -> String {
+    r#"Usage:
+  octox_sft dpo --base-checkpoint DIR --tokenizer FILE --data PREF.jsonl --output DIR [options]
+  octox dpo --base-checkpoint DIR --tokenizer FILE --data PREF.jsonl --output DIR [options]
+
+DPO options:
+  --resume DPO_DIR               Resume from a dpo-NNNNNN checkpoint
+  --max-steps N                  Optimizer steps (default 100)
+  --batch-size N                 Preference pairs per step (default 4)
+  --max-seq-len N                Max tokens <= model seq_len (default model seq_len)
+  --learning-rate F              AdamW learning rate (default 0.00005)
+  --weight-decay F               AdamW weight decay (default 0.0)
+  --beta-2 F                     AdamW beta2 (default 0.999)
+  --grad-clip F                  Global gradient norm clip (default 1.0)
+  --dpo-beta F                   DPO temperature beta (default 0.1)
+  --seed U64                     Sampling/shuffle seed (default 42)
+  --save-every N                 Checkpoint interval in steps (default 50)
+  --log-every N                  Log interval in steps (default 1)
+  --lora-rank N                  LoRA rank (default 8)
+  --lora-alpha F                 LoRA alpha (default 16.0)
+  --lora-dropout F               LoRA dropout (default 0.05)
+  --lora-targets LIST            q,k,v,o,ffn_expand,ffn_contract or aliases
+  --lora-layers LIST             Layer indices/ranges e.g. 0,2-3 (default all)
+
+Preference JSONL record:
+  {"prompt":"...","chosen":"...","rejected":"..."}
+
+Notes:
+  - Base checkpoint is frozen as reference (no adapter); LoRA is the policy.
+  - Loss is -log sigmoid(beta * ((policy_chosen - policy_rejected)
+    - (ref_chosen - ref_rejected))) over masked response-token log-probs.
+  - Latest two dpo-NNNNNN checkpoints under OUTPUT/dpo are kept."#
+        .to_owned()
+}
+
+fn parse_dpo_options(args: Vec<String>) -> AppResult<Option<DpoOptions>> {
+    let mut base_checkpoint = None;
+    let mut tokenizer = None;
+    let mut data = None;
+    let mut output = None;
+    let mut resume = None;
+    let mut max_steps = 100usize;
+    let mut batch_size = 4usize;
+    let mut max_seq_len = 0usize;
+    let mut learning_rate = 0.00005f64;
+    let mut weight_decay = 0.0f32;
+    let mut beta_2 = 0.999f32;
+    let mut grad_clip = 1.0f32;
+    let mut seed = 42u64;
+    let mut save_every = 50usize;
+    let mut log_every = 1usize;
+    let mut dpo_beta = 0.1f32;
+    let mut lora = LoraConfig::default_config();
+    let mut targets_override: Vec<String> = Vec::new();
+    let mut layers_override: Option<String> = None;
+
+    let mut iter = args.into_iter();
+    while let Some(option) = iter.next() {
+        if option == "--help" || option == "-h" {
+            println!("{}", usage_dpo());
+            return Ok(None);
+        }
+        if option == "--lowrank-cpu-offload" {
+            return Err(
+                "CPU-offload paged DPO is not implemented; use standard Burn CUDA DPO".into(),
+            );
+        }
+        let value = iter
+            .next()
+            .ok_or_else(|| format!("missing value for {option}"))?;
+        let parse_usize = |v: &str| -> AppResult<usize> {
+            v.parse::<usize>()
+                .map_err(|_| format!("invalid integer for {option}: {v}").into())
+        };
+        match option.as_str() {
+            "--base-checkpoint" => base_checkpoint = Some(PathBuf::from(value)),
+            "--tokenizer" => tokenizer = Some(PathBuf::from(value)),
+            "--data" => data = Some(PathBuf::from(value)),
+            "--output" => output = Some(PathBuf::from(value)),
+            "--resume" => resume = Some(PathBuf::from(value)),
+            "--max-steps" => max_steps = parse_usize(&value)?,
+            "--batch-size" => batch_size = parse_usize(&value)?,
+            "--max-seq-len" => max_seq_len = parse_usize(&value)?,
+            "--learning-rate" | "--lr" => {
+                learning_rate = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid learning rate: {value}"))?
+            }
+            "--weight-decay" => {
+                weight_decay = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid weight decay: {value}"))?
+            }
+            "--beta-2" => {
+                beta_2 = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid beta2: {value}"))?
+            }
+            "--grad-clip" => {
+                grad_clip = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid grad clip: {value}"))?
+            }
+            "--dpo-beta" => {
+                dpo_beta = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid dpo beta: {value}"))?
+            }
+            "--seed" => {
+                seed = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid seed: {value}"))?
+            }
+            "--save-every" => save_every = parse_usize(&value)?,
+            "--log-every" => log_every = parse_usize(&value)?,
+            "--lora-rank" => lora.rank = parse_usize(&value)?,
+            "--lora-alpha" => {
+                lora.alpha = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid LoRA alpha: {value}"))?
+            }
+            "--lora-dropout" => {
+                lora.dropout = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid LoRA dropout: {value}"))?
+            }
+            "--lora-targets" => targets_override.push(value),
+            "--lora-layers" => layers_override = Some(value),
+            other => return Err(format!("unknown DPO option: {other}").into()),
+        }
+    }
+    if !targets_override.is_empty() {
+        lora.target_modules = LoraConfig::parse_targets(&targets_override)?;
+    }
+    if let Some(layers) = layers_override {
+        if layers.trim() != "all" {
+            lora.target_layers = Some(LoraConfig::parse_layers(&layers)?);
+        }
+    }
+    let base_checkpoint = base_checkpoint.ok_or("missing --base-checkpoint")?;
+    let tokenizer = tokenizer.ok_or("missing --tokenizer")?;
+    let data = data.ok_or("missing --data")?;
+    let output = output.ok_or("missing --output")?;
+    Ok(Some(DpoOptions {
+        base_checkpoint,
+        tokenizer,
+        data,
+        output,
+        resume,
+        max_steps,
+        batch_size,
+        max_seq_len,
+        learning_rate,
+        weight_decay,
+        beta_2,
+        grad_clip,
+        seed,
+        save_every,
+        log_every,
+        dpo_beta,
+        lora,
+    }))
+}
+
+fn run_dpo(args: Vec<String>) -> AppResult<()> {
+    let Some(options) = parse_dpo_options(args)? else {
+        return Ok(());
+    };
+    let summary = train_dpo(options)?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+/// Entry point for `octox dpo ...` and `octox_sft dpo ...`.
+pub fn run_dpo_args(args: Vec<String>) -> AppResult<()> {
+    run_dpo(args)
+}
+
 fn run_merge(args: Vec<String>) -> AppResult<()> {
     let mut base_checkpoint = None;
     let mut adapter = None;
@@ -257,6 +437,9 @@ fn run_merge(args: Vec<String>) -> AppResult<()> {
 pub fn run_sft_args(args: Vec<String>) -> AppResult<()> {
     if args.first().map(String::as_str) == Some("merge") {
         return run_merge(args.into_iter().skip(1).collect());
+    }
+    if args.first().map(String::as_str) == Some("dpo") {
+        return run_dpo(args.into_iter().skip(1).collect());
     }
     let Some(options) = parse_sft_options(args)? else {
         return Ok(());
@@ -332,10 +515,7 @@ fn parse_generate_options(args: Vec<String>) -> AppResult<Option<GenerateOptions
     Ok(Some(options))
 }
 
-fn resolve_tokenizer_path(
-    checkpoint_dir: &Path,
-    explicit: Option<&Path>,
-) -> AppResult<PathBuf> {
+fn resolve_tokenizer_path(checkpoint_dir: &Path, explicit: Option<&Path>) -> AppResult<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
     }
@@ -413,10 +593,8 @@ fn run_generate(args: Vec<String>) -> AppResult<()> {
         let checkpoint_path = options.checkpoint.as_ref().expect("checkpoint required");
         let checkpoint_dir = resolve_checkpoint_dir(checkpoint_path)?;
         let checkpoint = load_inference_checkpoint(&checkpoint_dir, &device)?;
-        let tokenizer_path =
-            resolve_tokenizer_path(&checkpoint_dir, options.tokenizer.as_deref())?;
-        let (tokenizer, tokenizer_sha256) =
-            load_sft_tokenizer(&tokenizer_path, &checkpoint.run)?;
+        let tokenizer_path = resolve_tokenizer_path(&checkpoint_dir, options.tokenizer.as_deref())?;
+        let (tokenizer, tokenizer_sha256) = load_sft_tokenizer(&tokenizer_path, &checkpoint.run)?;
         let mut adapter_identity = None;
         let loaded_adapter = if let Some(adapter_dir) = options.adapter.as_deref() {
             let (adapter, metadata) =
@@ -489,4 +667,81 @@ pub fn run_generate_args(args: Vec<String>) -> AppResult<()> {
 /// Parses LoRA targets for external callers/tests.
 pub fn parse_lora_targets(raw: &[String]) -> Result<Vec<TargetModule>, String> {
     LoraConfig::parse_targets(raw)
+}
+
+#[cfg(test)]
+mod dpo_cli_tests {
+    use super::parse_dpo_options;
+    use std::path::PathBuf;
+
+    fn args() -> Vec<String> {
+        vec![
+            "--base-checkpoint".into(),
+            "base".into(),
+            "--tokenizer".into(),
+            "tokenizer.json".into(),
+            "--data".into(),
+            "preferences.jsonl".into(),
+            "--output".into(),
+            "out".into(),
+        ]
+    }
+
+    #[test]
+    fn parses_dpo_options_with_defaults_and_overrides() {
+        let options = parse_dpo_options(args()).unwrap().unwrap();
+        assert_eq!(options.base_checkpoint, PathBuf::from("base"));
+        assert_eq!(options.max_steps, 100);
+        assert_eq!(options.batch_size, 4);
+        assert_eq!(options.learning_rate, 0.00005);
+        assert_eq!(options.save_every, 50);
+        assert_eq!(options.dpo_beta, 0.1);
+        assert_eq!(options.lora.rank, 8);
+
+        let mut overrides = args();
+        overrides.extend([
+            "--max-steps".into(),
+            "7".into(),
+            "--batch-size".into(),
+            "2".into(),
+            "--learning-rate".into(),
+            "0.001".into(),
+            "--dpo-beta".into(),
+            "0.25".into(),
+            "--save-every".into(),
+            "3".into(),
+            "--lora-rank".into(),
+            "4".into(),
+            "--lora-targets".into(),
+            "q,k".into(),
+            "--lora-layers".into(),
+            "0".into(),
+        ]);
+        let options = parse_dpo_options(overrides).unwrap().unwrap();
+        assert_eq!(options.max_steps, 7);
+        assert_eq!(options.batch_size, 2);
+        assert_eq!(options.learning_rate, 0.001);
+        assert_eq!(options.dpo_beta, 0.25);
+        assert_eq!(options.save_every, 3);
+        assert_eq!(options.lora.rank, 4);
+        assert_eq!(options.lora.target_modules.len(), 2);
+        assert_eq!(options.lora.target_layers, Some(vec![0]));
+    }
+
+    #[test]
+    fn dpo_cli_rejects_missing_required_and_cpu_offload() {
+        let mut missing = args();
+        missing.truncate(2);
+        let error = parse_dpo_options(missing).unwrap_err().to_string();
+        assert!(error.contains("--tokenizer"), "{error}");
+
+        let mut unknown = args();
+        unknown.extend(["--unknown".into(), "1".into()]);
+        assert!(parse_dpo_options(unknown).is_err());
+
+        let mut offload = args();
+        offload.push("--lowrank-cpu-offload".into());
+        let error = parse_dpo_options(offload).unwrap_err().to_string();
+        assert!(error.contains("CPU-offload"), "{error}");
+    }
 }

@@ -19,16 +19,15 @@ use crate::data::wiki::{
 use crate::models::generation::{
     InferenceRunConfig, load_inference_checkpoint, model_config_from_run,
 };
-use crate::models::transformer::OctonionTransformer;
+use crate::models::transformer::LowRankTransformer;
 use crate::training::TokenWeightedLoss;
 
 use super::adapter::{
     AdapterMetadata, AdapterResult, AdapterTrainingState, ModelConfigRecord, load_lora_adapter,
-    new_adapter_metadata, save_lora_adapter, sha256_file, update_adapter_metadata,
+    new_adapter_metadata, retain_latest_checkpoints, save_lora_adapter, sha256_file,
+    update_adapter_metadata,
 };
-use super::dataset::{
-    EncodedExample, SftDataset, SftRecordReader, collate_batch, encode_record,
-};
+use super::dataset::{EncodedExample, SftDataset, SftRecordReader, collate_batch, encode_record};
 use super::lora::{LoraAdapter, LoraConfig};
 use super::masked_loss::masked_next_token_loss;
 
@@ -157,7 +156,12 @@ pub fn resolve_checkpoint_dir(path: impl AsRef<Path>) -> Result<PathBuf, String>
         return Ok(path.to_path_buf());
     }
     let mut checkpoints: Vec<PathBuf> = fs::read_dir(path)
-        .map_err(|error| format!("could not read checkpoint directory {}: {error}", path.display()))?
+        .map_err(|error| {
+            format!(
+                "could not read checkpoint directory {}: {error}",
+                path.display()
+            )
+        })?
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
         .filter(|candidate| {
@@ -217,7 +221,7 @@ pub fn load_sft_tokenizer(
     Ok((tokenizer, hash))
 }
 
-fn parameter_ids<M: Module>(model: &M) -> Vec<u64> {
+pub(super) fn parameter_ids<M: Module>(model: &M) -> Vec<u64> {
     #[derive(Default)]
     struct Collector {
         ids: Vec<u64>,
@@ -232,7 +236,7 @@ fn parameter_ids<M: Module>(model: &M) -> Vec<u64> {
     collector.ids
 }
 
-fn restore_parameter_ids<M: Module>(model: M, ids: &[u64]) -> Result<M, String> {
+pub(super) fn restore_parameter_ids<M: Module>(model: M, ids: &[u64]) -> Result<M, String> {
     struct Restorer<'a> {
         ids: &'a [u64],
         next: usize,
@@ -294,10 +298,7 @@ impl ModuleVisitor for ParamGradientNormVisitor<'_> {
     }
 }
 
-fn adapter_gradient_norm(
-    adapter: &LoraAdapter,
-    grads: &GradientsParams,
-) -> Result<f32, String> {
+fn adapter_gradient_norm(adapter: &LoraAdapter, grads: &GradientsParams) -> Result<f32, String> {
     let mut visitor = ParamGradientNormVisitor {
         grads,
         squared_norm: None,
@@ -338,7 +339,7 @@ impl ModuleVisitor for ParamGradientScaleVisitor<'_> {
     }
 }
 
-fn clip_adapter_gradients(
+pub(super) fn clip_adapter_gradients(
     adapter: &LoraAdapter,
     grads: &mut GradientsParams,
     max_norm: f32,
@@ -367,9 +368,7 @@ fn load_encoded_batch(
     max_seq_len: usize,
     vocab_size: usize,
 ) -> AdapterResult<super::dataset::SftBatch> {
-    let end = start
-        .checked_add(count)
-        .ok_or("batch range overflow")?;
+    let end = start.checked_add(count).ok_or("batch range overflow")?;
     if end > order.len() {
         return Err(format!(
             "batch range {start}..{end} exceeds dataset order length {}",
@@ -414,7 +413,7 @@ struct SftEvaluation {
 }
 
 fn evaluate_adapter(
-    model: &OctonionTransformer,
+    model: &LowRankTransformer,
     adapter: &LoraAdapter,
     dataset: &SftDataset,
     tokenizer: &Tokenizer,
@@ -500,7 +499,7 @@ fn evaluate_adapter(
     })
 }
 
-fn write_metrics_line(path: &Path, value: &serde_json::Value) -> AdapterResult<()> {
+pub(super) fn write_metrics_line(path: &Path, value: &serde_json::Value) -> AdapterResult<()> {
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     serde_json::to_writer(&mut file, value)?;
     file.write_all(b"\n")?;
@@ -577,10 +576,10 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         options.max_seq_len
     };
     if max_seq_len < 3 || max_seq_len > max_model_seq_len {
-        return Err(format!(
-            "max_seq_len {max_seq_len} must be in 3..={max_model_seq_len}"
-        )
-        .into());
+        return Err(format!("max_seq_len {max_seq_len} must be in 3..={max_model_seq_len}").into());
+    }
+    if !options.moe_aux_loss_coefficient.is_finite() || options.moe_aux_loss_coefficient < 0.0 {
+        return Err("moe_aux_loss_coefficient must be finite and nonnegative".into());
     }
     let lora_config = options.lora.clone();
     lora_config.validate_for_model(&model_config)?;
@@ -644,11 +643,9 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
             )
             .into());
         }
-        fs::write(
-            &run_config_path,
-            serde_json::to_vec_pretty(&run_config)?,
-        )?;
-        if !resume_dir.join("adapter.json").is_file() || !resume_dir.join("optimizer.bpk").is_file() {
+        fs::write(&run_config_path, serde_json::to_vec_pretty(&run_config)?)?;
+        if !resume_dir.join("adapter.json").is_file() || !resume_dir.join("optimizer.bpk").is_file()
+        {
             return Err(format!(
                 "resume adapter directory {} must contain adapter.json, adapter.bin, and optimizer.bpk",
                 resume_dir.display()
@@ -676,10 +673,7 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         if let Some(resume_dir) = options.resume.as_deref() {
             let (loaded, loaded_metadata) =
                 load_lora_adapter(resume_dir, Some(&model_config), &device)?;
-            loaded_metadata.validate_base_identity(
-                &base_model_sha256,
-                Some(&tokenizer_sha256),
-            )?;
+            loaded_metadata.validate_base_identity(&base_model_sha256, Some(&tokenizer_sha256))?;
             let training = loaded_metadata
                 .training
                 .clone()
@@ -787,10 +781,8 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
                 model_config.vocab_size,
             )?);
         }
-        let total_valid_targets: usize = micro_batches
-            .iter()
-            .map(|batch| batch.valid_targets)
-            .sum();
+        let total_valid_targets: usize =
+            micro_batches.iter().map(|batch| batch.valid_targets).sum();
         if total_valid_targets == 0 {
             return Err(format!(
                 "SFT batch at step {} has no supervised targets",
@@ -822,8 +814,8 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
                     TensorData::new(batch.labels.clone(), batch.shape()),
                     &device,
                 );
-                let (logits, auxiliary_loss) = base_model
-                    .forward_with_adapter_and_aux_loss(input, Some(&adapter))?;
+                let (logits, auxiliary_loss) =
+                    base_model.forward_with_adapter_and_aux_loss(input, Some(&adapter))?;
                 let loss = masked_next_token_loss(logits, labels)?
                     + auxiliary_loss.mul_scalar(options.moe_aux_loss_coefficient);
                 let loss_value = loss
@@ -832,11 +824,9 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
                     .try_to_vec::<f32>()
                     .map_err(|_| "training loss is not FP32".to_owned())?[0];
                 if !loss_value.is_finite() {
-                    return Err(format!(
-                        "non-finite SFT loss at step {}",
-                        completed_steps + 1
-                    )
-                    .into());
+                    return Err(
+                        format!("non-finite SFT loss at step {}", completed_steps + 1).into(),
+                    );
                 }
                 (loss_value, loss)
             };
@@ -936,8 +926,7 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
             "validation_duration_seconds": validation_record.as_ref().map(|record| record.duration_seconds),
         });
         write_metrics_line(&metrics_path, &metric)?;
-        if completed_steps % options.log_every.max(1) == 0 || completed_steps == options.max_steps
-        {
+        if completed_steps % options.log_every.max(1) == 0 || completed_steps == options.max_steps {
             println!(
                 "step {}/{} loss={:.6} grad_norm={:.4} targets={} seq={} {:.3}s",
                 completed_steps,
@@ -976,6 +965,7 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
             metadata = saved_metadata;
             last_checkpoint = dir.display().to_string();
             last_saved_step = completed_steps;
+            retain_latest_checkpoints(options.output.join("adapters"), "adapter-", 2)?;
         }
     }
     let _ = last_saved_step;
@@ -1051,6 +1041,7 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
             training,
         )?;
         last_checkpoint = dir.display().to_string();
+        retain_latest_checkpoints(options.output.join("adapters"), "adapter-", 2)?;
     }
 
     Ok(SftSummary {
@@ -1068,5 +1059,3 @@ pub fn train_sft(options: SftOptions) -> AdapterResult<SftSummary> {
         lora_config,
     })
 }
-
-

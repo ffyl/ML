@@ -17,7 +17,7 @@ use burn::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::models::transformer::OctonionTransformerConfig;
+use crate::models::transformer::LowRankTransformerConfig;
 
 use super::lora::{LoraAdapter, LoraConfig};
 
@@ -43,7 +43,7 @@ pub struct ModelConfigRecord {
 }
 
 impl ModelConfigRecord {
-    pub fn from_config(config: &OctonionTransformerConfig) -> Self {
+    pub fn from_config(config: &LowRankTransformerConfig) -> Self {
         Self {
             vocab_size: config.vocab_size,
             d_model: config.d_model,
@@ -59,8 +59,8 @@ impl ModelConfigRecord {
         }
     }
 
-    pub fn to_config(&self) -> OctonionTransformerConfig {
-        OctonionTransformerConfig {
+    pub fn to_config(&self) -> LowRankTransformerConfig {
+        LowRankTransformerConfig {
             vocab_size: self.vocab_size,
             d_model: self.d_model,
             n_heads: self.n_heads,
@@ -119,8 +119,7 @@ impl AdapterMetadata {
                 self.base_model_sha256
             ));
         }
-        if let (Some(expected), Some(actual)) =
-            (self.tokenizer_sha256.as_deref(), tokenizer_sha256)
+        if let (Some(expected), Some(actual)) = (self.tokenizer_sha256.as_deref(), tokenizer_sha256)
         {
             if expected != actual {
                 return Err(format!(
@@ -148,7 +147,7 @@ pub fn new_adapter_metadata(
     base_model_sha256: String,
     base_checkpoint_identity: Option<String>,
     tokenizer_sha256: Option<String>,
-    model_config: &OctonionTransformerConfig,
+    model_config: &LowRankTransformerConfig,
     lora: LoraConfig,
     adapter: &LoraAdapter,
 ) -> AdapterMetadata {
@@ -202,7 +201,11 @@ fn decode_adapter_weights(bytes: &[u8]) -> Result<Vec<f32>, String> {
     }
     let count = u64::from_le_bytes(bytes[12..20].try_into().expect("8 bytes")) as usize;
     let expected_len = 20usize
-        .checked_add(count.checked_mul(4).ok_or("adapter weight count overflow")?)
+        .checked_add(
+            count
+                .checked_mul(4)
+                .ok_or("adapter weight count overflow")?,
+        )
         .ok_or("adapter weight size overflow")?;
     if bytes.len() != expected_len {
         return Err(format!(
@@ -305,7 +308,7 @@ pub fn save_lora_adapter(
 /// shapes and, when supplied, model-config compatibility.
 pub fn load_lora_adapter(
     directory: impl AsRef<Path>,
-    expected_model_config: Option<&OctonionTransformerConfig>,
+    expected_model_config: Option<&LowRankTransformerConfig>,
     device: &Device,
 ) -> AdapterResult<(LoraAdapter, AdapterMetadata)> {
     let directory = directory.as_ref();
@@ -355,7 +358,9 @@ pub fn load_lora_adapter(
         )
         .into());
     }
-    adapter.set_values(&values, device).map_err(|message| message)?;
+    adapter
+        .set_values(&values, device)
+        .map_err(|message| message)?;
     Ok((adapter, metadata))
 }
 
@@ -378,21 +383,68 @@ pub fn update_adapter_metadata(
     Ok(())
 }
 
+fn numbered_checkpoint_dirs(
+    directory: &Path,
+    prefix: &str,
+) -> AdapterResult<Vec<(usize, PathBuf)>> {
+    let mut checkpoints = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(prefix) else {
+            continue;
+        };
+        let digits = suffix
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect::<String>();
+        if digits.is_empty() {
+            continue;
+        }
+        let remainder = &suffix[digits.len()..];
+        if !remainder.is_empty() && !remainder.starts_with('_') {
+            continue;
+        }
+        if let Ok(step) = digits.parse::<usize>() {
+            checkpoints.push((step, path));
+        }
+    }
+    checkpoints.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(checkpoints)
+}
+
+/// Removes old numbered checkpoints under `directory`, keeping the `keep`
+/// highest-step directories. Returns the removed paths. Directories with
+/// unrelated names or non-numeric suffixes are left untouched.
+pub fn retain_latest_checkpoints(
+    directory: impl AsRef<Path>,
+    prefix: &str,
+    keep: usize,
+) -> AdapterResult<Vec<PathBuf>> {
+    let directory = directory.as_ref();
+    if !directory.is_dir() {
+        return Ok(Vec::new());
+    }
+    let checkpoints = numbered_checkpoint_dirs(directory, prefix)?;
+    let remove_count = checkpoints.len().saturating_sub(keep);
+    let mut removed = Vec::with_capacity(remove_count);
+    for (_, path) in checkpoints.into_iter().take(remove_count) {
+        fs::remove_dir_all(&path)?;
+        removed.push(path);
+    }
+    Ok(removed)
+}
+
 pub fn latest_adapter_checkpoint(output_dir: impl AsRef<Path>) -> AdapterResult<PathBuf> {
     let adapters_dir = output_dir.as_ref().join("adapters");
-    let mut checkpoints: Vec<PathBuf> = fs::read_dir(&adapters_dir)?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("adapter-"))
-        })
-        .collect();
-    checkpoints.sort();
-    checkpoints
+    numbered_checkpoint_dirs(&adapters_dir, "adapter-")?
         .pop()
+        .map(|(_, path)| path)
         .ok_or_else(|| format!("no adapter checkpoints found in {}", adapters_dir.display()).into())
 }

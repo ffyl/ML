@@ -1,82 +1,180 @@
-# OctoX architecture and mathematical notes
+# OctoX architecture
 
-## Octonion convention
+## LowRank projections
 
-The project uses the Cayley–Dickson product
-
-```text
-(a,b)(c,d) = (ac - conjugate(d)b, da + b conjugate(c))
-```
-
-with the reference implementation in `src/octonion.rs` and the matching Python reference
-in `reference/python/lm_octonion.py`. For basis elements `e_a`, `e_b`, the structure
-coefficient `C[a,b,c]` is in `{−1, 0, +1}` and each pair `(a,b)` has exactly one nonzero
-output component.
-
-For a compact mathematical label, the equivalent matrix can be written as
-`W = [w_ij]`. Here `W` denotes the dense-equivalent linear operator, not the raw
-trainable storage. The trainable weight tensor is laid out as
-`[8, out_groups, in_groups]`. Each pair of input/output groups has one 8-component
-octonion weight rather than a free 8×8 block.
-For input `x[n,i,b]` and weights `w[a,j,i]`, the output is
+Every transformer matrix projection is a factorized LowRank layer. The dense weight
+matrix is never materialized:
 
 ```text
-y[n,j,c] = Σ_i Σ_a Σ_b C[a,b,c] w[a,j,i] x[n,i,b]
+A ∈ R[rank, in_features]
+B ∈ R[out_features, rank]
+y = (x A^T) B^T
 ```
 
-Equivalently, a conventional dense layer is `y = W x`, while this layer applies the
-structured block operator represented by the Cayley–Dickson coefficients. With feature
-dimensions divisible by eight:
+The trainable parameter count for one projection is
+`rank × (in_features + out_features)`. Initialization uses `Var(A) = 1 / in_features`
+and `Var(B) = std_scale² / rank`, so `Var(B A) = std_scale² / in_features`. The default
+rank is `min(d_model, 64)`; a run can override it explicitly.
 
-```text
-dense parameters     = D_in × D_out
-Octonion parameters  = 8 × (D_in / 8) × (D_out / 8)
-                     = D_in × D_out / 8
-```
+`src/layers/lowrank_module.rs` implements the forward path:
 
-This count describes parameterization only. The dense equivalent is not materialized in
-the direct CUDA forward, but the parameter ratio does not imply an 8× speedup.
+1. Cast input, `A`, and `B` to BF16.
+2. Multiply in two GEMMs with FP32 accumulation (`x A^T`, then `(x A^T) B^T`).
+3. Cast the result back to the input dtype so surrounding norms, residuals, and losses
+   remain FP32 and numerically stable.
 
-## CUDA and autodiff
+Shape, rank, scale, and parameter-shape validation returns typed errors. The module is
+used for fused QKV, attention output, and both FFN projections. Embeddings, RMSNorm
+parameters, MoE routers, and the LM head remain conventional dense/scalar parameters.
 
-`src/layers/octonion_cubecl.rs` contains FP32 CUDA CubeCL forward, `dX`, and `dW`
-operations. The forward kernel indexes inputs and weights using Burn-provided strides,
-uses the fixed Cayley–Dickson sign masks, and guards output indices at kernel boundaries.
-It rejects unsupported dtypes, devices, shapes, and tiled storage layouts. Backward is
-registered as a Burn Autodiff operation, which dispatches the custom `dX` and structured
-`dW` kernels. The training module therefore uses the structured parameters and does not
-construct a dense Octonion weight matrix.
+## Tiled causal attention
 
-## Transformer
+`src/layers/tiled_attention.rs` implements a FlashAttention-style tiled causal kernel
+with online softmax and no materialized `[batch, heads, seq, seq]` score matrix:
 
-The Stage 8B checkpoint configuration is one decoder-only block:
+- Query and key/value sequences are processed in tiles (`TILED_ATTENTION_BLOCK_SIZE = 64`
+  by default; tests cover tile sizes 1, 2, 3, and 64).
+- Each query tile maintains running row max, row sum, and output accumulator across key
+  tiles.
+- Causal masking uses absolute positions: query row `i` represents position
+  `query_start + i` and attends to keys `0..=query_start + i`.
+- Scores are scaled by `1 / sqrt(head_dim)` using multiplication, and an optional
+  additive attention bias is supported.
+- `query_start` lets cached incremental decoding reuse the same kernel: cached steps pass
+  the current KV-cache length as the query offset.
 
-1. Learned token and positional embeddings (`d_model=128`).
-2. Pre-RMSNorm with epsilon `1e-6`.
-3. Fused Octonion QKV projection (`128 → 384`), reshaped to four 32-wide heads.
-4. Scaled dot-product attention with an autoregressive causal mask.
-5. Octonion attention output projection and residual connection.
-6. Second pre-RMSNorm, Octonion expansion (`128 → 512`), GELU, Octonion contraction
-   (`512 → 128`), and residual connection.
-7. Final RMSNorm and an independent, bias-free dense LM head (`128 → 8192`).
+A unit test compares tiled attention against a dense causal softmax reference for
+multiple tile sizes and both `query_start = 0` and a non-zero offset.
 
-The model predicts the next token by shifting logits and targets by one position.
-`PAD=0` is excluded from cross-entropy. Validation aggregates the cross-entropy sum over
-all valid targets and divides by the total valid-target count; perplexity is the
-exponential of this global mean.
+## Transformer and checkpoints
+
+`src/models/transformer.rs` builds a decoder-only model:
+
+1. Learned token and positional embeddings.
+2. Pre-RMSNorm blocks with fused LowRank QKV, causal tiled attention, LowRank output
+   projection, and residual connection.
+3. Second pre-RMSNorm, LowRank expansion, GELU, LowRank contraction, and residual.
+4. Final RMSNorm and a bias-free dense LM head; weights may be tied to token embeddings.
+5. Optional sparse Top-1 MoE from a chosen layer: a router selects one of several
+   LowRank FFN experts per token, with an auxiliary load-balancing loss. Expert 0 reuses
+   the dense FFN path; additional experts are independent. The fresh LayerNorm weights
+   are initialized to zero so a newly enabled MoE branch starts neutral.
+6. Optional gradient checkpointing recomputes block activations during backward.
+
+Checkpoint records include model dimensions, vocab/sequence length, tied-embedding and
+MoE flags, LowRank rank, `matrix_kernel: "lowrank"`, attention metadata
+(`tiled_causal_online_softmax`), and BF16/FP32 GEMM metadata. Inference and resume
+validate these fields and reject unsupported matrix kernels. Training uses masked
+next-token cross-entropy with PAD excluded; validation aggregates cross-entropy over all
+valid targets and reports perplexity as the exponential of the global mean.
+
+## Pretraining optimizers
+
+`src/bin/octox_train/optimizer.rs` builds optimizer groups:
+
+- **AdamW** (default): base optimizer for all groups, with weight-decay exclusions for
+  embeddings, norms, and `lm_head` when enabled.
+- **Muon** (`--optimizer muon`): Burn's `MuonConfig` with `AdjustLrFn::MatchRmsAdamW`
+  updates the LowRank `A`/`B` parameters (selected by parameter-name predicates
+  `.lowrank.a` and `.lowrank.b`). Embeddings, norms, routers, and `lm_head` remain on
+  AdamW. A focused test verifies a Muon step produces finite loss/gradients/parameters
+  and changes parameters.
+
+## CPU offload and residency
+
+`src/lowrank_offload.rs` and `src/lowrank_offload_runtime.rs` implement experimental
+LowRank CPU-offload training:
+
+- All FP32 master parameters (LowRank `A`/`B` factors, embeddings, norms, optional
+  `lm_head`, MoE routers/experts) live in CPU RAM.
+- `LowRankResidencyManager` plus `GpuFactorCache` keep a bounded LRU working set of
+  LowRank factors in VRAM. Active factors are pinned while a block's autograd graph
+  depends on them; eviction never removes pinned factors.
+- A dedicated CUDA transfer stream and pinned double-buffered host memory perform
+  asynchronous H2D/D2H transfers and prefetching.
+- Training uses a checkpointed two-phase schedule: a no-grad forward pass saves only
+  block input activations in CPU RAM; backward recomputes one block at a time with
+  autograd, accumulates parameter gradients into CPU memory, and unpins that block's
+  factors. `CpuAdamW` updates CPU master weights and invalidates cached GPU copies.
+- Optional MoE experts are demand-paged within the same VRAM budget.
+- The offloaded runtime uses the same LowRank factors, BF16 GEMM/FP32 accumulation, and
+  tiled attention as the standard CUDA model.
+
+Offload requires AdamW (`CpuAdamW`); CLI parsing rejects `--optimizer muon` with
+`--lowrank-cpu-offload`, and SFT rejects CPU-offload flags. Checkpoints store CPU master
+weights and optimizer state independently of GPU residency metadata.
+
+## SFT and LoRA
+
+`src/sft/` implements supervised fine-tuning of LoRA adapters over a frozen LowRank base:
+
+- `lora.rs`: `LoraConfig` (default rank 8, alpha 16, dropout 0.05, all six targets and
+  all layers). Each adapted projection adds `(alpha / rank) * dropout(x) A^T B^T`; `A`
+  is random and `B` starts at zero, so the initial adapter delta is exactly zero. Base
+  parameters are never updated.
+- `dataset.rs`: JSONL records with `instruction`, `output`, optional `input`/`context`;
+  Alpaca-style prompt with a response boundary; targets before the boundary are masked
+  with `IGNORE_INDEX`; causal shifting is applied before loss.
+- `masked_loss.rs`: token-weighted masked cross-entropy over valid response targets.
+- `trainer.rs`: optimizer-step batching with micro-batch size 1, gradient accumulation,
+  validation on interval/epoch end/final step, deterministic shuffling, resume from
+  adapter checkpoints, and checkpoint retention.
+- `adapter.rs`: adapter metadata (base identity/hash, tokenizer hash, model config,
+  LoRA config, step), save/load validation, numbered checkpoint discovery, and
+  `retain_latest_checkpoints`.
+- `merge.rs`: folds an adapter into a LowRank base checkpoint without changing the
+  LowRank representation. MoE shared-FFN merge is covered by tests.
+
+Adapter checkpoints are written to `OUTPUT/adapters/adapter-NNNNNN`. After each save, the
+two latest numbered adapter directories are retained and older numbered checkpoints are
+removed. Resume accepts `adapter-NNNNNN` paths and validates compatibility with the base
+and tokenizer.
+
+## DPO post-training
+
+`src/sft/dpo.rs` implements DPO on top of the same frozen base and trainable LoRA policy:
+
+- Input JSONL records contain `prompt`, `chosen`, and `rejected`.
+- The base model without an adapter is the frozen reference; the LoRA adapter is the
+  policy.
+- `masked_response_logprob` computes shifted response-token log-probabilities, excluding
+  `IGNORE_INDEX` positions.
+- Loss is exact DPO:
+  `-log sigmoid(beta * ((policy_chosen - policy_rejected) - (ref_chosen - ref_rejected)))`
+  evaluated with `log_sigmoid` for numerical stability.
+- Because the LoRA `B` factor starts at zero, the first-step policy equals the reference
+  and the loss is `ln(2)` (verified by a unit test against the exact softmax formula).
+- Checkpoints are written to `OUTPUT/dpo/dpo-NNNNNN`; resume and latest-two retention
+  mirror SFT. CLI entry points are `octox dpo ...` and `octox_sft dpo ...`; `octox_sft`
+  and `octox_sft merge` handle SFT/merge.
+
+## Inference: KV cache, MTP, and SpeCache
+
+`src/models/inference.rs` implements the inference-time acceleration stack:
+
+- **KV cache**: per-layer key/value tensors stored after forward; `past_len`,
+  `truncate`, and `reset` manage absolute positions. Cached single-token steps match
+  full-sequence forward within test tolerance.
+- **MTP head**: a small multi-token prediction head built from the transformer's hidden
+  size and vocabulary, reusing the model's output projection and final RMSNorm. It drafts
+  future tokens cheaply.
+- **SpeCache**: drafts up to `max_draft_tokens` with the MTP head, verifies the entire
+  draft with one cached target forward pass, and accepts the longest matching prefix;
+  mismatches fall back to the target model's greedy token. Tests verify identical token
+  IDs, text, and EOS behavior against greedy generation for draft lengths 1..=5, both
+  with and without a LoRA adapter.
+
+`src/models/generation.rs` loads checkpoints and adapters, validates tokenizer/model
+identity and finite parameters, and runs adapter-aware greedy generation. The Model
+Studio inference screen searches fine-tuned checkpoints newest-first, supports adapter
+step suffixes such as `adapter-000123_resume`, validates that resumed runs use
+`lowrank`, and launches generation without Octonion environment variables.
 
 ## Dataset flow
 
 Each physical source line is a document. Documents remain separate, carry BOS/EOS
-boundaries, and are windowed locally with sequence length 128 and stride 127. Training
-windows are shuffled by the recorded deterministic SplitMix64/Fisher–Yates sampler;
-validation order remains fixed. Token IDs are held in host memory by the data loader and
-only the active batch is uploaded to CUDA.
-
-## Inference flow
-
-The inference CLI loads the Burn model record into a plain CUDA model. It does not create
-Autodiff or optimizer state. Before generation, it verifies all model parameters are
-finite and checks the checkpoint's dataset/tokenizer identity against the manifest.
-Greedy decoding suppresses PAD, stops on EOS or the configured generation limit, and
-decodes with a runtime ByteLevel decoder without changing the tokenizer artifact.
+boundaries, and are windowed locally with sequence length `L` and stride `L - 1`.
+Training windows are shuffled by the recorded deterministic SplitMix64/Fisher–Yates
+sampler; validation order remains fixed. Token IDs stay in host memory by the data
+loader and only the active batch is uploaded to CUDA. Dataset artifacts are checksummed
+and the tokenizer/vocabulary identity is recorded in the manifest and model run config.

@@ -13,7 +13,7 @@ use burn::nn::{Dropout, DropoutConfig, Initializer};
 use burn::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::models::transformer::OctonionTransformerConfig;
+use crate::models::transformer::LowRankTransformerConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,7 +93,10 @@ impl LoraConfig {
         let mut seen = HashSet::new();
         for target in &self.target_modules {
             if !seen.insert(*target) {
-                return Err(format!("duplicate LoRA target module '{}'", target.as_str()));
+                return Err(format!(
+                    "duplicate LoRA target module '{}'",
+                    target.as_str()
+                ));
             }
         }
         if let Some(layers) = &self.target_layers {
@@ -124,7 +127,7 @@ impl LoraConfig {
         self.target_modules.contains(&target)
     }
 
-    pub fn validate_for_model(&self, config: &OctonionTransformerConfig) -> Result<(), String> {
+    pub fn validate_for_model(&self, config: &LowRankTransformerConfig) -> Result<(), String> {
         self.validate()?;
         if let Some(layers) = &self.target_layers {
             for layer in layers {
@@ -136,10 +139,7 @@ impl LoraConfig {
                 }
             }
         }
-        let max_rank = config
-            .d_model
-            .min(config.d_ff)
-            .min(config.d_model);
+        let max_rank = config.d_model.min(config.d_ff).min(config.d_model);
         if self.rank > max_rank {
             return Err(format!(
                 "LoRA rank {} exceeds the projection dimension limit {max_rank}",
@@ -197,7 +197,11 @@ impl LoraConfig {
 
     pub fn parse_layers(raw: &str) -> Result<Vec<usize>, String> {
         let mut layers = Vec::new();
-        for token in raw.split(',').map(str::trim).filter(|value| !value.is_empty()) {
+        for token in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             if let Some((start, end)) = token.split_once('-') {
                 let start: usize = start
                     .parse()
@@ -289,7 +293,9 @@ impl LoraLinear {
     pub fn forward(&self, input: Tensor<2>) -> Tensor<2> {
         let dropped = self.dropout.forward(input);
         let hidden = dropped.matmul(self.a.val().transpose());
-        hidden.matmul(self.b.val().transpose()).mul_scalar(self.scale)
+        hidden
+            .matmul(self.b.val().transpose())
+            .mul_scalar(self.scale)
     }
 
     pub fn values(&self) -> Result<Vec<f32>, String> {
@@ -386,20 +392,20 @@ impl LayerLora {
 }
 
 /// Complete LoRA adapter for an OctoX Transformer. All base model parameters
-/// remain in `OctonionTransformer`; this module contains only adapter weights.
+/// remain in `LowRankTransformer`; this module contains only adapter weights.
 #[derive(Module, Debug)]
 pub struct LoraAdapter {
     pub layers: Vec<LayerLora>,
     #[module(skip)]
     pub config: LoraConfig,
     #[module(skip)]
-    pub model_config: OctonionTransformerConfig,
+    pub model_config: LowRankTransformerConfig,
 }
 
 impl LoraAdapter {
     pub fn new(
         config: LoraConfig,
-        model_config: OctonionTransformerConfig,
+        model_config: LowRankTransformerConfig,
         device: &Device,
     ) -> Result<Self, String> {
         config.validate_for_model(&model_config)?;
@@ -507,8 +513,8 @@ impl LoraAdapter {
 mod tests {
     use super::*;
 
-    fn model_config() -> OctonionTransformerConfig {
-        OctonionTransformerConfig {
+    fn model_config() -> LowRankTransformerConfig {
+        LowRankTransformerConfig {
             vocab_size: 128,
             d_model: 32,
             n_heads: 4,
@@ -537,15 +543,15 @@ mod tests {
             ]
         );
         assert!(LoraConfig::parse_targets(&["bogus".to_owned()]).is_err());
-        assert_eq!(
-            LoraConfig::parse_layers("0,2-3").unwrap(),
-            vec![0, 2, 3]
-        );
+        assert_eq!(LoraConfig::parse_layers("0,2-3").unwrap(), vec![0, 2, 3]);
         assert!(LoraConfig::parse_layers("3-1").is_err());
     }
 
     #[test]
     fn a_is_random_b_is_zero_and_initial_forward_delta_is_zero() {
+        let _guard = crate::test_support::cuda_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let device = Device::cuda(0).autodiff();
         let cfg = LoraConfig {
             rank: 4,
@@ -566,6 +572,9 @@ mod tests {
 
     #[test]
     fn parameter_values_roundtrip_in_deterministic_order() {
+        let _guard = crate::test_support::cuda_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let device = Device::cuda(0).autodiff();
         let cfg = LoraConfig {
             rank: 2,

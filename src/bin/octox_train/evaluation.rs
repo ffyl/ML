@@ -1,5 +1,5 @@
 fn evaluate_epoch_batches(
-    model: &OctonionTransformer,
+    model: &LowRankTransformer,
     mut batches: octox::data::wiki::EpochBatchIterator<'_>,
 ) -> AppResult<(f64, u64, usize)> {
     let validation_model = model.valid();
@@ -20,7 +20,7 @@ fn evaluate_epoch_batches(
 
 #[allow(dead_code)]
 fn evaluate_batches(
-    model: &OctonionTransformer,
+    model: &LowRankTransformer,
     batches: impl IntoIterator<Item = Tensor<2, Int>>,
 ) -> AppResult<(f64, u64, usize)> {
     let validation_model = model.valid();
@@ -93,7 +93,7 @@ fn evaluate_offload(
 }
 
 fn evaluate(
-    model: &OctonionTransformer,
+    model: &LowRankTransformer,
     validation: &octox::data::wiki::TokenizedDataset,
     sequence_length: usize,
     device: &Device,

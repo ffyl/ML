@@ -185,11 +185,20 @@ pub fn encode_record(
         .encode(record.output.as_str(), false)
         .map_err(|error| format!("response tokenization failed: {error}"))?;
     if prompt.get_ids().iter().any(|id| *id as usize >= vocab_size)
-        || response.get_ids().iter().any(|id| *id as usize >= vocab_size)
+        || response
+            .get_ids()
+            .iter()
+            .any(|id| *id as usize >= vocab_size)
     {
         return Err("tokenizer emitted tokens outside the model vocabulary".to_owned());
     }
-    build_example(prompt.get_ids(), response.get_ids(), max_len, bos_id, eos_id)
+    build_example(
+        prompt.get_ids(),
+        response.get_ids(),
+        max_len,
+        bos_id,
+        eos_id,
+    )
 }
 
 /// A padded batch ready to upload to the compute device.
@@ -225,7 +234,10 @@ pub fn collate_batch(examples: &[EncodedExample], pad_id: u32) -> Result<SftBatc
             return Err("example input_ids/labels length mismatch".to_owned());
         }
         input_ids.extend_from_slice(&example.input_ids);
-        input_ids.extend(std::iter::repeat_n(pad_id as i32, seq_len - example.input_ids.len()));
+        input_ids.extend(std::iter::repeat_n(
+            pad_id as i32,
+            seq_len - example.input_ids.len(),
+        ));
         labels.extend_from_slice(&example.labels);
         labels.extend(std::iter::repeat_n(
             IGNORE_INDEX as i32,
@@ -307,8 +319,8 @@ impl SftDataset {
     }
 
     pub fn open_reader(&self) -> Result<SftRecordReader, String> {
-        let mut file = File::open(&self.path)
-            .map_err(|error| format!("could not open SFT JSONL: {error}"))?;
+        let mut file =
+            File::open(&self.path).map_err(|error| format!("could not open SFT JSONL: {error}"))?;
         file.seek(SeekFrom::Start(0))
             .map_err(|error| format!("could not seek SFT JSONL: {error}"))?;
         Ok(SftRecordReader {
@@ -411,7 +423,10 @@ mod tests {
         assert_eq!(reader.read(0).unwrap().output, "hi world");
         let second = reader.read(1).unwrap();
         assert_eq!(second.context.as_deref(), Some("ctx"));
-        assert_eq!(second.prompt_text(), "### Context:\nctx\n\n### Instruction:\nDo it\n\n### Response:\n");
+        assert_eq!(
+            second.prompt_text(),
+            "### Context:\nctx\n\n### Instruction:\nDo it\n\n### Response:\n"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -430,10 +445,7 @@ mod tests {
     fn masks_prompt_and_padding_but_supervises_response_and_eos() {
         let example = build_example(&[10, 11, 12], &[20, 21], 16, 2, 3).unwrap();
         assert_eq!(example.input_ids, vec![2, 10, 11, 12, 20, 21, 3]);
-        assert_eq!(
-            example.labels,
-            vec![-100, -100, -100, -100, 20, 21, 3]
-        );
+        assert_eq!(example.labels, vec![-100, -100, -100, -100, 20, 21, 3]);
         assert_eq!(example.prompt_tokens, 3);
         assert_eq!(example.response_tokens, 2);
         assert_eq!(example.valid_targets(), 3);
@@ -442,14 +454,8 @@ mod tests {
         let batch = collate_batch(&[example, padded], 0).unwrap();
         assert_eq!(batch.shape(), [2, 7]);
         // Second row: [BOS, prompt, response, EOS, PAD, PAD, PAD]
-        assert_eq!(
-            &batch.input_ids[7..],
-            &[2, 10, 20, 3, 0, 0, 0]
-        );
-        assert_eq!(
-            &batch.labels[7..],
-            &[-100, -100, 20, 3, -100, -100, -100]
-        );
+        assert_eq!(&batch.input_ids[7..], &[2, 10, 20, 3, 0, 0, 0]);
+        assert_eq!(&batch.labels[7..], &[-100, -100, 20, 3, -100, -100, -100]);
         assert_eq!(batch.valid_targets, 5);
     }
 

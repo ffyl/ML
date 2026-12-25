@@ -5,8 +5,8 @@
 //! supervised response tokens, not a mean diluted by masked positions.
 
 use burn::prelude::*;
-use burn::tensor::activation::log_softmax;
 use burn::tensor::Int;
+use burn::tensor::activation::log_softmax;
 
 /// Label value used for positions that must not contribute to the loss.
 pub const IGNORE_INDEX: i64 = -100;
@@ -41,9 +41,7 @@ pub fn masked_next_token_loss(
     let predictions = logits
         .slice([0..batch, 0..seq_len - 1, 0..vocab])
         .reshape([positions, vocab]);
-    let targets = labels
-        .slice([0..batch, 1..seq_len])
-        .reshape([positions]);
+    let targets = labels.slice([0..batch, 1..seq_len]).reshape([positions]);
     let valid = targets.clone().not_equal_elem(IGNORE_INDEX as i32);
     let safe_targets = targets.mask_where(
         valid.clone().bool_not(),
@@ -87,10 +85,8 @@ mod tests {
         );
         // labels[:, 1..] = [2, 1]. Position 0 (prompt) is ignored. EOS/final
         // position contributes as usual if it is not ignored.
-        let labels = Tensor::<2, Int>::from_data(
-            TensorData::new(vec![-100i32, 2, 1], [1, 3]),
-            &device,
-        );
+        let labels =
+            Tensor::<2, Int>::from_data(TensorData::new(vec![-100i32, 2, 1], [1, 3]), &device);
         let loss = masked_next_token_loss(logits.clone(), labels)
             .unwrap()
             .into_data()
@@ -112,13 +108,14 @@ mod tests {
                 .unwrap()[0];
             (-(p0 + p1)) / 2.0
         };
-        assert!((loss - expected).abs() < 1e-5, "loss={loss} expected={expected}");
+        assert!(
+            (loss - expected).abs() < 1e-5,
+            "loss={loss} expected={expected}"
+        );
 
         // Changing an ignored target position must not change the loss.
-        let labels_shifted = Tensor::<2, Int>::from_data(
-            TensorData::new(vec![-100i32, 2, 1], [1, 3]),
-            &device,
-        );
+        let labels_shifted =
+            Tensor::<2, Int>::from_data(TensorData::new(vec![-100i32, 2, 1], [1, 3]), &device);
         let loss_again = masked_next_token_loss(logits, labels_shifted)
             .unwrap()
             .into_data()
@@ -141,10 +138,8 @@ mod tests {
             ),
             &device,
         );
-        let labels = Tensor::<2, Int>::from_data(
-            TensorData::new(vec![-100i32, 2, -100], [1, 3]),
-            &device,
-        );
+        let labels =
+            Tensor::<2, Int>::from_data(TensorData::new(vec![-100i32, 2, -100], [1, 3]), &device);
         let loss = masked_next_token_loss(logits.clone(), labels)
             .unwrap()
             .into_data()
@@ -156,6 +151,9 @@ mod tests {
             .into_data()
             .try_to_vec::<f32>()
             .unwrap()[0];
-        assert!((loss - expected).abs() < 1e-5, "loss={loss} expected={expected}");
+        assert!(
+            (loss - expected).abs() < 1e-5,
+            "loss={loss} expected={expected}"
+        );
     }
 }

@@ -1,5 +1,4 @@
 /target
-/data/processed/
 .lm_cache/
 *.npz
 wiki_en_*.txt.lm_cache/
@@ -15,3 +14,4 @@ perf/
 *.bpk
 /reports
 /actions-runner
+/data
