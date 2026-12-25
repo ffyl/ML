@@ -26,7 +26,7 @@ mod stage7_tests {
         }
     }
 
-    fn snapshot(model: &OctonionTransformer) -> Vec<Vec<f32>> {
+    fn snapshot(model: &LowRankTransformer) -> Vec<Vec<f32>> {
         let mut snapshot = ParameterSnapshot { values: Vec::new() };
         model.visit(&mut snapshot);
         snapshot.values
@@ -49,8 +49,8 @@ mod stage7_tests {
         }
     }
 
-    fn small_config() -> OctonionTransformerConfig {
-        OctonionTransformerConfig {
+    fn small_config() -> LowRankTransformerConfig {
+        LowRankTransformerConfig {
             vocab_size: 32,
             d_model: 16,
             n_heads: 2,
@@ -86,6 +86,7 @@ mod stage7_tests {
             layers: 1,
             sequence_length: 8,
             batch_size: 2,
+            micro_batch_size: 2,
             max_updates,
             optimizer: "Burn AdamW".to_owned(),
             learning_rate: 0.001,
@@ -106,10 +107,10 @@ mod stage7_tests {
             resumed_from: None,
             precision: "FP32".to_owned(),
             architecture: "test".to_owned(),
-            model_record_version: 2,
-            octonion_forward_kernel: "baseline".to_owned(),
-            octonion_dw_kernel: "baseline".to_owned(),
-            matrix_kernel: "octonion".to_owned(),
+            model_record_version: 3,
+            attention_kernel: "tiled_causal_online_softmax".to_owned(),
+            lowrank_gemm_kernel: "bf16_operands_f32_accumulation".to_owned(),
+            matrix_kernel: "lowrank".to_owned(),
             lowrank_rank: 64,
             lowrank_cpu_offload: false,
             adamw_beta_1: 0.9,
@@ -164,23 +165,23 @@ mod stage7_tests {
     }
 
     fn one_update(
-        model: OctonionTransformer,
+        model: LowRankTransformer,
         optimizer: &mut ModuleOptimizer,
         batch: Tensor<2, Int>,
-    ) -> AppResult<(OctonionTransformer, f32, f32)> {
+    ) -> AppResult<(LowRankTransformer, f32, f32)> {
         let logits = model.forward(batch.clone())?;
         let loss = model.next_token_loss(logits, batch)?;
-        let loss_for_value = loss.clone();
+        let loss_for_value = loss.clone().detach();
         let gradients = loss.backward();
+        let gradients = GradientsParams::from_grads(gradients, &model);
         let norm = gradient_norm(&model, &gradients, &HashSet::new())?;
         // The norm read synchronizes the device, so fetch the loss afterward.
         let loss_value = read_float_scalar(loss_for_value)?;
-        let gradients = GradientsParams::from_grads(gradients, &model);
         let model = optimizer.step(0.001, model, gradients);
         Ok((model, loss_value, norm))
     }
 
-    fn final_loss(model: &OctonionTransformer, batch: Tensor<2, Int>) -> AppResult<f32> {
+    fn final_loss(model: &LowRankTransformer, batch: Tensor<2, Int>) -> AppResult<f32> {
         let model = model.valid();
         let logits = model.forward(batch.clone())?;
         Ok(read_float_scalar(model.next_token_loss(logits, batch)?)?)
@@ -378,13 +379,13 @@ mod stage7_tests {
         let mut untied_config = small_config();
         untied_config.tie_weights = false;
         device.seed(731);
-        let untied = OctonionTransformer::new(untied_config.clone(), &device)?;
+        let untied = LowRankTransformer::new(untied_config.clone(), &device)?;
         let untied_parameters = snapshot(&untied).iter().map(Vec::len).sum::<usize>();
 
         let mut tied_config = untied_config;
         tied_config.tie_weights = true;
         device.seed(731);
-        let tied = OctonionTransformer::new(tied_config, &device)?;
+        let tied = LowRankTransformer::new(tied_config, &device)?;
         let tied_parameters = snapshot(&tied).iter().map(Vec::len).sum::<usize>();
 
         assert_eq!(
@@ -475,7 +476,7 @@ mod stage7_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let device = Device::cuda(0).autodiff();
         device.seed(44_044);
-        let model_config = OctonionTransformerConfig {
+        let model_config = LowRankTransformerConfig {
             n_layers: 2,
             ..small_config()
         };
@@ -520,7 +521,7 @@ mod stage7_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let device = Device::cuda(0).autodiff();
         device.seed(88_081);
-        let model = OctonionTransformer::new(small_config(), &device)?.train();
+        let model = LowRankTransformer::new(small_config(), &device)?.train();
         assert!(parameters_are_finite(&model)?);
         Ok(())
     }
@@ -532,10 +533,10 @@ mod stage7_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let device = Device::cuda(0).autodiff();
         device.seed(88_082);
-        let model = OctonionTransformer::new(small_config(), &device)?.train();
+        let model = LowRankTransformer::new(small_config(), &device)?.train();
         let batch = test_batch(&device, 1);
         let loss = model.next_token_loss(model.forward(batch.clone())?, batch)?;
-        let mut gradients = loss.backward();
+        let mut gradients = GradientsParams::from_grads(loss.backward(), &model);
 
         let (norm_before, norm_after) =
             clip_global_gradient_norm(&model, &mut gradients, 0.01, &HashSet::new())?;
@@ -568,7 +569,7 @@ mod stage7_tests {
 
         let device = Device::cuda(0).autodiff();
         device.seed(run_config.seed);
-        let mut uninterrupted = OctonionTransformer::new(config.clone(), &device)?.train();
+        let mut uninterrupted = LowRankTransformer::new(config.clone(), &device)?.train();
         let initial_parameters = snapshot(&uninterrupted);
         let initial_ids = parameter_ids(&uninterrupted);
         let mut uninterrupted_optimizer = AdamWConfig::new().with_weight_decay(0.1).init();
@@ -606,7 +607,7 @@ mod stage7_tests {
         let expected_loss = final_loss(&uninterrupted, test_batch(&device, 5))?;
 
         device.seed(run_config.seed);
-        let mut repeated = OctonionTransformer::new(config.clone(), &device)?.train();
+        let mut repeated = LowRankTransformer::new(config.clone(), &device)?.train();
         assert_snapshots_close(&initial_parameters, &snapshot(&repeated), 0.0);
         repeated = restore_parameter_ids(repeated, &initial_ids)?;
         let mut repeated_optimizer = AdamWConfig::new().with_weight_decay(0.1).init();
@@ -661,7 +662,7 @@ mod stage7_tests {
 
         let fresh_device = Device::cuda(0).autodiff();
         fresh_device.seed(999);
-        let resumed = OctonionTransformer::new(config.clone(), &fresh_device)?
+        let resumed = LowRankTransformer::new(config.clone(), &fresh_device)?
             .try_load_file(checkpoint_root.join("checkpoint-000002/model.bpk"))?
             .train();
         let mut resumed = restore_parameter_ids(resumed, &metadata.parameter_ids)?;
@@ -712,7 +713,7 @@ mod stage7_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let device = Device::cuda(0).autodiff();
         device.seed(119);
-        let model = OctonionTransformer::new(small_config(), &device)?.train();
+        let model = LowRankTransformer::new(small_config(), &device)?.train();
         let optimizer = AdamWConfig::new().with_weight_decay(0.1).init();
         let before_parameters = snapshot(&model);
         let before_optimizer = optimizer.into_bytes()?;
@@ -744,6 +745,34 @@ mod stage7_tests {
         assert_eq!(before_optimizer, optimizer.into_bytes()?);
         Ok(())
     }
+    #[test]
+    fn muon_optimizer_steps_lowrank_factors_and_keeps_base_finite() -> AppResult<()> {
+        let _guard = CUDA_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = Device::cuda(0).autodiff();
+        device.seed(0x6d_75_6f_6e);
+        let options = parse_options_from(
+            ["--updates", "1", "--optimizer", "muon", "--weight-decay", "0.01"]
+                .into_iter()
+                .map(str::to_owned),
+        )?;
+        let mut optimizer = build_optimizer(&options);
+        let model = LowRankTransformer::new(small_config(), &device)?.train();
+        let before = snapshot(&model);
+        let (updated, loss, norm) = one_update(model, &mut optimizer, test_batch(&device, 0))?;
+        assert!(loss.is_finite(), "Muon step produced non-finite loss: {loss}");
+        assert!(norm.is_finite() && norm > 0.0, "invalid gradient norm {norm}");
+        let after = snapshot(&updated);
+        assert_ne!(before, after, "Muon step did not update any parameter");
+        assert!(
+            after
+                .iter()
+                .all(|values| values.iter().all(|value| value.is_finite())),
+            "Muon step produced non-finite parameters"
+        );
+        Ok(())
+    }
 }
 
 
@@ -752,13 +781,10 @@ mod default_kernel_selection_tests {
     use super::*;
 
     #[test]
-    fn default_kernel_selection_matches_compiled_features() {
-        let expected = if cfg!(feature = "cublas-gemm") {
-            "dense_fp16_cublas"
-        } else {
-            "dense_fp16"
-        };
-        assert_eq!(default_octonion_forward_kernel(), expected);
-        assert_eq!(default_octonion_dw_kernel(), "dense_fp16");
+    fn default_kernel_selection_matches_lowrank_stack() {
+        assert_eq!(default_attention_kernel(), "tiled_causal_online_softmax");
+        assert_eq!(default_lowrank_gemm_kernel(), "bf16_operands_f32_accumulation");
+        assert_eq!(default_matrix_kernel(), "lowrank");
+        assert_eq!(default_model_record_version(), 3);
     }
 }

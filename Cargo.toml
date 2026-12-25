@@ -3,7 +3,7 @@ name = "octox"
 version = "1.0.0"
 edition = "2024"
 default-run = "octox"
-description = "OctoX: experimental octonion/XOR language model"
+description = "OctoX: LowRank decoder-only language model with Muon, LoRA SFT/DPO, and cached speculative inference"
 license = "MIT"
 
 [dependencies]
@@ -14,7 +14,7 @@ burn = { version = "0.22.1", default-features = false, features = ["std", "autod
 burn-autodiff = { version = "=0.22.1" }
 burn-cubecl = { version = "=0.22.1" }
 # Only enabled by the experimental same-stream cuBLAS path.
-cubecl-cuda = { version = "=0.11.4", default-features = false, features = ["std"], optional = true }
+cubecl-cuda = { version = "=0.11.4", default-features = false, features = ["std", "persistence"], optional = true }
 cudarc = { version = "=0.19.10", default-features = false, features = ["std", "cublas", "f16", "cuda-version-from-build-system"] }
 half = "=2.7.1"
 serde = { version = "=1.0.230", features = ["derive"] }

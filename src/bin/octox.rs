@@ -14,10 +14,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use burn::module::Module;
 use burn::prelude::Device;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseButton, MouseEventKind,
+    },
     execute,
     terminal::{
         Clear as TerminalClear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
@@ -26,17 +30,257 @@ use crossterm::{
 };
 use octox::{
     data::wiki::{BOS_ID, EOS_ID, PAD_ID},
-    models::generation::{greedy_generate, load_inference_checkpoint},
+    models::generation::{
+        greedy_generate_with_adapter, load_adapter_for_checkpoint, load_inference_checkpoint,
+    },
+    sft::adapter::AdapterMetadata,
+    sft::lora::{LoraConfig, TargetModule},
+    sft::trainer::resolve_sft_micro_batch_size,
 };
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use tokenizers::Tokenizer;
+
+// Keep the terminal's own background (transparent in transparent terminals).
+const BG_DARK: Color = Color::Reset;
+const BG_PANEL: Color = Color::Reset;
+const BG_SELECTED: Color = Color::Rgb(168, 28, 36);
+const FG_WHITE: Color = Color::Rgb(242, 242, 245);
+const FG_GRAY: Color = Color::Rgb(168, 168, 178);
+const FG_MUTED: Color = Color::Rgb(110, 110, 122);
+const ACCENT_RED: Color = Color::Rgb(224, 52, 60);
+const ACCENT_RED_BRIGHT: Color = Color::Rgb(255, 92, 100);
+const BORDER_GRAY: Color = Color::Rgb(78, 78, 90);
+
+fn themed_block<'a>(title: impl Into<ratatui::text::Line<'a>>) -> Block<'a> {
+    Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER_GRAY))
+        .style(Style::default().bg(BG_PANEL).fg(FG_WHITE))
+}
+
+fn brand_header(subtitle: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            " OCTOX ",
+            Style::default()
+                .bg(ACCENT_RED)
+                .fg(FG_WHITE)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            subtitle.to_owned(),
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
+#[derive(Clone, Debug)]
+struct ButtonHit {
+    action: &'static str,
+    area: Rect,
+}
+
+#[derive(Clone, Debug)]
+struct ListHit {
+    area: Rect,
+    offset: usize,
+    len: usize,
+}
+
+#[derive(Default, Clone, Debug)]
+struct ScreenHits {
+    buttons: Vec<ButtonHit>,
+    list: Option<ListHit>,
+}
+
+impl ScreenHits {
+    fn button_at(&self, column: u16, row: u16) -> Option<&'static str> {
+        self.button_hit_at(column, row).map(|(_, action)| action)
+    }
+
+    fn button_hit_at(&self, column: u16, row: u16) -> Option<(usize, &'static str)> {
+        self.buttons
+            .iter()
+            .enumerate()
+            .find(|(_, hit)| point_in_rect(hit.area, column, row))
+            .map(|(index, hit)| (index, hit.action))
+    }
+
+    fn row_at(&self, column: u16, row: u16) -> Option<(usize, usize)> {
+        let list = self.list.as_ref()?;
+        let inner = Rect::new(
+            list.area.x.saturating_add(1),
+            list.area.y.saturating_add(1),
+            list.area.width.saturating_sub(2),
+            list.area.height.saturating_sub(2),
+        );
+        if !point_in_rect(inner, column, row) {
+            return None;
+        }
+        let visible_row = row.saturating_sub(inner.y) as usize;
+        let index = list.offset.saturating_add(visible_row);
+        (index < list.len).then_some((index, visible_row))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    Content,
+    Button(usize),
+}
+
+fn focus_index(focus: Focus) -> Option<usize> {
+    match focus {
+        Focus::Content => None,
+        Focus::Button(index) => Some(index),
+    }
+}
+
+fn focus_next(focus: Focus, button_count: usize, has_content: bool) -> Focus {
+    if button_count == 0 {
+        return Focus::Content;
+    }
+    match focus {
+        Focus::Content => Focus::Button(0),
+        Focus::Button(index) if index + 1 < button_count => Focus::Button(index + 1),
+        Focus::Button(_) if has_content => Focus::Content,
+        Focus::Button(_) => Focus::Button(0),
+    }
+}
+
+fn focus_prev(focus: Focus, button_count: usize, has_content: bool) -> Focus {
+    if button_count == 0 {
+        return Focus::Content;
+    }
+    match focus {
+        Focus::Content => Focus::Button(button_count - 1),
+        Focus::Button(0) if has_content => Focus::Content,
+        Focus::Button(0) => Focus::Button(button_count - 1),
+        Focus::Button(index) => Focus::Button(index - 1),
+    }
+}
+
+fn focus_step_button(focus: Focus, button_count: usize, delta: i32) -> Focus {
+    match focus {
+        Focus::Button(index) if button_count > 0 => {
+            let count = button_count as i32;
+            Focus::Button((index as i32 + delta).rem_euclid(count) as usize)
+        }
+        other => other,
+    }
+}
+
+fn focus_block<'a>(title: impl Into<ratatui::text::Line<'a>>, focused: bool) -> Block<'a> {
+    Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if focused {
+            ACCENT_RED_BRIGHT
+        } else {
+            BORDER_GRAY
+        }))
+        .style(Style::default().bg(BG_PANEL).fg(FG_WHITE))
+}
+
+fn point_in_rect(area: Rect, column: u16, row: u16) -> bool {
+    column >= area.x
+        && column < area.x.saturating_add(area.width)
+        && row >= area.y
+        && row < area.y.saturating_add(area.height)
+}
+
+fn list_highlight_style() -> Style {
+    Style::default()
+        .bg(BG_SELECTED)
+        .fg(FG_WHITE)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn render_button_bar(
+    frame: &mut Frame,
+    area: Rect,
+    buttons: &[(&'static str, &'static str)],
+    focused: Option<usize>,
+) -> Vec<ButtonHit> {
+    if buttons.is_empty() || area.height == 0 || area.width == 0 {
+        return Vec::new();
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(vec![Constraint::Fill(1); buttons.len()])
+        .spacing(1)
+        .split(area);
+    let mut hits = Vec::new();
+    for (index, ((action, label), chunk)) in buttons.iter().zip(chunks.iter().copied()).enumerate()
+    {
+        let is_focused = focused == Some(index);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(if is_focused {
+                ACCENT_RED_BRIGHT
+            } else {
+                ACCENT_RED
+            }))
+            .style(if is_focused {
+                Style::default()
+                    .bg(BG_SELECTED)
+                    .fg(FG_WHITE)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().bg(BG_PANEL).fg(FG_WHITE)
+            });
+        let text = Paragraph::new(Line::from(Span::styled(
+            label.to_string(),
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        )))
+        .alignment(Alignment::Center)
+        .block(block)
+        .style(if is_focused {
+            Style::default()
+                .bg(BG_SELECTED)
+                .fg(FG_WHITE)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(BG_PANEL).fg(FG_WHITE)
+        });
+        frame.render_widget(text, chunk);
+        hits.push(ButtonHit {
+            action,
+            area: chunk,
+        });
+    }
+    hits
+}
+
+fn mouse_left_click(event: &Event) -> Option<(u16, u16)> {
+    match event {
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+            Some((mouse.column, mouse.row))
+        }
+        _ => None,
+    }
+}
+
+fn mouse_wheel_delta(event: &Event) -> Option<i8> {
+    match event {
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => Some(-1),
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => Some(1),
+        _ => None,
+    }
+}
+
+fn list_state_offset(state: &ListState) -> usize {
+    state.offset()
+}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -52,13 +296,78 @@ struct Settings {
     seed: u64,
     tied: bool,
     checkpoint: bool,
-    kernel: String,
-    matrix_kernel: String,
     #[serde(default)]
     lowrank_cpu_offload: bool,
+    #[serde(default = "default_offload_vram_budget_mib")]
+    offload_vram_budget_mib: usize,
+    #[serde(default = "default_true")]
+    offload_gpu_ckpt: bool,
     moe: bool,
     moe_experts: usize,
     moe_start_layer: usize,
+    #[serde(default = "default_d_model")]
+    d_model: usize,
+    #[serde(default = "default_n_heads")]
+    n_heads: usize,
+    #[serde(default = "default_d_ff")]
+    d_ff: usize,
+    #[serde(default = "default_n_layers")]
+    n_layers: usize,
+    #[serde(default = "default_lowrank_rank")]
+    lowrank_rank: usize,
+    #[serde(default = "default_optimizer")]
+    optimizer: String,
+    #[serde(default = "default_min_lr_ratio")]
+    min_lr_ratio: f64,
+    #[serde(default = "default_grad_clip")]
+    grad_clip: f32,
+    #[serde(default = "default_beta_2")]
+    beta_2: f32,
+    #[serde(default = "default_weight_decay")]
+    weight_decay: f64,
+    #[serde(default = "default_true")]
+    weight_decay_exclusions: bool,
+    #[serde(default = "default_stage")]
+    stage: String,
+}
+fn default_offload_vram_budget_mib() -> usize {
+    64
+}
+fn default_true() -> bool {
+    true
+}
+fn default_d_model() -> usize {
+    trainer::D_MODEL
+}
+fn default_n_heads() -> usize {
+    trainer::HEADS
+}
+fn default_d_ff() -> usize {
+    trainer::D_FF
+}
+fn default_n_layers() -> usize {
+    trainer::LAYERS
+}
+fn default_lowrank_rank() -> usize {
+    64
+}
+fn default_optimizer() -> String {
+    "adamw".to_owned()
+}
+fn default_min_lr_ratio() -> f64 {
+    0.1
+}
+fn default_grad_clip() -> f32 {
+    1.0
+}
+fn default_beta_2() -> f32 {
+    0.95
+}
+fn default_weight_decay() -> f64 {
+    0.1
+}
+fn default_stage() -> String {
+    "OctoX Stage 8B controlled language-model training".to_owned()
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -74,12 +383,110 @@ impl Default for Settings {
             seed: 12345,
             tied: true,
             checkpoint: true,
-            kernel: "dense_fp16_cublas".into(),
-            matrix_kernel: "octonion".into(),
             lowrank_cpu_offload: false,
+            offload_vram_budget_mib: default_offload_vram_budget_mib(),
+            offload_gpu_ckpt: true,
             moe: false,
             moe_experts: 4,
             moe_start_layer: 2,
+            d_model: default_d_model(),
+            n_heads: default_n_heads(),
+            d_ff: default_d_ff(),
+            n_layers: default_n_layers(),
+            lowrank_rank: default_lowrank_rank(),
+            optimizer: default_optimizer(),
+            min_lr_ratio: default_min_lr_ratio(),
+            grad_clip: default_grad_clip(),
+            beta_2: default_beta_2(),
+            weight_decay: default_weight_decay(),
+            weight_decay_exclusions: true,
+            stage: default_stage(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SftSettings {
+    base_checkpoint: String,
+    tokenizer: String,
+    data: String,
+    validation_data: String,
+    validation_interval: usize,
+    validation_batches: usize,
+    output: String,
+    resume: String,
+    max_steps: usize,
+    batch_size: usize,
+    micro_batch_size: usize,
+    gradient_checkpointing: bool,
+    max_seq_len: usize,
+    learning_rate: f64,
+    weight_decay: f32,
+    beta_2: f32,
+    grad_clip: f32,
+    seed: u64,
+    save_every: usize,
+    log_every: usize,
+    lora_rank: usize,
+    lora_alpha: f32,
+    lora_dropout: f64,
+    lora_targets: String,
+    lora_layers: String,
+    moe_aux_loss: f32,
+    dpo_data: String,
+    dpo_output: String,
+    dpo_init_adapter: String,
+    dpo_resume: String,
+    dpo_max_steps: usize,
+    dpo_batch_size: usize,
+    dpo_max_seq_len: usize,
+    dpo_learning_rate: f64,
+    dpo_beta: f32,
+    dpo_save_every: usize,
+    dpo_log_every: usize,
+}
+
+impl Default for SftSettings {
+    fn default() -> Self {
+        Self {
+            base_checkpoint: "target/octox_run".into(),
+            tokenizer: "data/processed/wiki_en/tokenizer.json".into(),
+            data: "data/sft_train.jsonl".into(),
+            validation_data: String::new(),
+            validation_interval: octox::sft::trainer::SFT_DEFAULT_VALIDATION_INTERVAL,
+            validation_batches: 0,
+            output: "target/octox_sft".into(),
+            resume: String::new(),
+            max_steps: 100,
+            batch_size: 4,
+            micro_batch_size: 0,
+            gradient_checkpointing: false,
+            max_seq_len: 0,
+            learning_rate: 0.0002,
+            weight_decay: 0.0,
+            beta_2: 0.999,
+            grad_clip: 1.0,
+            seed: 42,
+            save_every: 100,
+            log_every: 10,
+            lora_rank: 8,
+            lora_alpha: 16.0,
+            lora_dropout: 0.05,
+            lora_targets: "all".into(),
+            lora_layers: "all".into(),
+            moe_aux_loss: 0.0,
+            dpo_data: "data/dpo_preferences.jsonl".into(),
+            dpo_output: "target/octox_sft_dpo".into(),
+            dpo_init_adapter: String::new(),
+            dpo_resume: String::new(),
+            dpo_max_steps: 100,
+            dpo_batch_size: 4,
+            dpo_max_seq_len: 0,
+            dpo_learning_rate: 0.00005,
+            dpo_beta: 0.1,
+            dpo_save_every: 50,
+            dpo_log_every: 1,
         }
     }
 }
@@ -122,25 +529,20 @@ fn data_info(path: &str) -> Result<DataInfo, String> {
     }
     Ok(d)
 }
-fn settings_lowrank_parameter_count(input: u64, output: u64) -> u64 {
-    64 * (input + output)
+fn settings_lowrank_parameter_count(input: u64, output: u64, rank: u64) -> u64 {
+    rank * (input + output)
 }
 
 fn model_parameter_count(data: &DataInfo, tied_embeddings: bool, settings: &Settings) -> u64 {
-    let d_model = trainer::D_MODEL as u64;
-    let d_ff = trainer::D_FF as u64;
-    let layers = trainer::LAYERS as u64;
+    let d_model = settings.d_model as u64;
+    let d_ff = settings.d_ff as u64;
+    let layers = settings.n_layers as u64;
+    let rank = settings.lowrank_rank as u64;
     let vocab = data.vocab;
     let sequence = data.seq;
 
-    // Matrix-kernel parameter counts reflect the implementation selected for every projection.
-    let matrix_linear = |input: u64, output: u64| {
-        if settings.matrix_kernel == "lowrank" {
-            settings_lowrank_parameter_count(input, output)
-        } else {
-            8 * (output / 8) * (input / 8)
-        }
-    };
+    let matrix_linear =
+        |input: u64, output: u64| settings_lowrank_parameter_count(input, output, rank);
     let qkv = matrix_linear(d_model, 3 * d_model);
     let attention_output = matrix_linear(d_model, d_model);
     let ffn_expand = matrix_linear(d_model, d_ff);
@@ -156,7 +558,7 @@ fn model_parameter_count(data: &DataInfo, tied_embeddings: bool, settings: &Sett
     let dense_total =
         token_embeddings + position_embeddings + lm_head + layers * block_parameters + final_norm;
     if settings.moe {
-        let moe_layers = trainer::LAYERS.saturating_sub(settings.moe_start_layer) as u64;
+        let moe_layers = settings.n_layers.saturating_sub(settings.moe_start_layer) as u64;
         let extra_experts = settings.moe_experts.saturating_sub(1) as u64;
         let router = d_model * settings.moe_experts as u64 + settings.moe_experts as u64;
         dense_total + moe_layers * (extra_experts * (ffn_expand + ffn_contract) + router)
@@ -179,8 +581,8 @@ fn model_active_parameter_count(
         return base;
     }
     let router_per_layer =
-        trainer::D_MODEL as u64 * settings.moe_experts as u64 + settings.moe_experts as u64;
-    base + trainer::LAYERS.saturating_sub(settings.moe_start_layer) as u64 * router_per_layer
+        settings.d_model as u64 * settings.moe_experts as u64 + settings.moe_experts as u64;
+    base + settings.n_layers.saturating_sub(settings.moe_start_layer) as u64 * router_per_layer
 }
 
 fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> {
@@ -217,10 +619,15 @@ fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> 
                 == Some(data.train_sha256.as_str())
                 && config.get("batch_size").and_then(|v| v.as_u64()) == Some(settings.batch as u64)
                 && config.get("sequence_length").and_then(|v| v.as_u64()) == Some(data.seq)
-                && config.get("d_model").and_then(|v| v.as_u64()) == Some(trainer::D_MODEL as u64)
-                && config.get("d_ff").and_then(|v| v.as_u64()) == Some(trainer::D_FF as u64)
-                && config.get("layers").and_then(|v| v.as_u64()) == Some(trainer::LAYERS as u64)
-                && config.get("heads").and_then(|v| v.as_u64()) == Some(trainer::HEADS as u64)
+                && config.get("d_model").and_then(|v| v.as_u64()) == Some(settings.d_model as u64)
+                && config.get("d_ff").and_then(|v| v.as_u64()) == Some(settings.d_ff as u64)
+                && config.get("layers").and_then(|v| v.as_u64()) == Some(settings.n_layers as u64)
+                && config.get("heads").and_then(|v| v.as_u64()) == Some(settings.n_heads as u64)
+                && config
+                    .get("lowrank_rank")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(64)
+                    == settings.lowrank_rank as u64
                 && config.get("tie_weights").and_then(|v| v.as_bool()) == Some(settings.tied)
                 && config
                     .get("gradient_checkpointing")
@@ -229,17 +636,13 @@ fn matching_training_speed(data: &DataInfo, settings: &Settings) -> Option<f64> 
                 && config
                     .get("matrix_kernel")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("octonion")
-                    == settings.matrix_kernel.as_str()
+                    .map(|kernel| kernel == "lowrank")
+                    .unwrap_or(true)
                 && config
                     .get("lowrank_cpu_offload")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                     == settings.lowrank_cpu_offload
-                && config
-                    .get("octonion_forward_kernel")
-                    .and_then(|v| v.as_str())
-                    == Some(settings.kernel.as_str())
                 && config
                     .get("moe_enabled")
                     .and_then(|v| v.as_bool())
@@ -335,35 +738,230 @@ fn save(settings: &Settings) {
         let _ = fs::write("target/octox_tui.json", bytes);
     }
 }
+fn is_toggle_setting(index: usize) -> bool {
+    matches!(index, 9 | 10 | 11 | 12 | 16 | 27)
+}
 fn toggle(settings: &mut Settings, selected: usize) {
     match selected {
-        9 => {
-            settings.kernel = match settings.kernel.as_str() {
-                "dense_fp16_cublas" => "dense_fp16".into(),
-                "dense_fp16" => "dense_bf16_cublas".into(),
-                "dense_bf16_cublas" => "dense_bf16".into(),
-                "dense_bf16" => "baseline".into(),
-                _ => "dense_fp16_cublas".into(),
-            }
-        }
-        10 => {
-            if settings.matrix_kernel == "octonion" {
-                settings.matrix_kernel = "lowrank".into();
-            } else {
-                settings.matrix_kernel = "octonion".into();
-                settings.lowrank_cpu_offload = false;
-            }
-        }
-        11 => {
-            if settings.matrix_kernel == "lowrank" {
-                settings.lowrank_cpu_offload = !settings.lowrank_cpu_offload;
-            }
-        }
-        12 => settings.tied = !settings.tied,
-        13 => settings.checkpoint = !settings.checkpoint,
-        14 => settings.moe = !settings.moe,
+        9 => settings.lowrank_cpu_offload = !settings.lowrank_cpu_offload,
+        10 => settings.tied = !settings.tied,
+        11 => settings.checkpoint = !settings.checkpoint,
+        12 => settings.moe = !settings.moe,
+        16 => settings.offload_gpu_ckpt = !settings.offload_gpu_ckpt,
+        27 => settings.weight_decay_exclusions = !settings.weight_decay_exclusions,
         _ => {}
     }
+}
+fn validate_settings(s: &Settings) -> Result<(), String> {
+    if s.data.trim().is_empty() {
+        return Err("Dataset directory cannot be empty.".into());
+    }
+    if s.output.trim().is_empty() {
+        return Err("Output directory cannot be empty.".into());
+    }
+    if s.stage.trim().is_empty() {
+        return Err("Stage label cannot be empty.".into());
+    }
+    if !(1..=64).contains(&s.batch) {
+        return Err(format!("Batch size must be in 1..=64, got {}.", s.batch));
+    }
+    if !(1..=100).contains(&s.epochs) {
+        return Err(format!("Epochs must be in 1..=100, got {}.", s.epochs));
+    }
+    if !s.lr.is_finite() || s.lr <= 0.0 {
+        return Err("Learning rate must be finite and positive.".into());
+    }
+    if !s.min_lr_ratio.is_finite() || !(0.0..=1.0).contains(&s.min_lr_ratio) {
+        return Err("Min LR ratio must be finite and in 0..=1.".into());
+    }
+    if !s.grad_clip.is_finite() || s.grad_clip <= 0.0 {
+        return Err("Gradient clip must be finite and positive.".into());
+    }
+    if !s.beta_2.is_finite() || !(0.0..1.0).contains(&s.beta_2) {
+        return Err("AdamW beta2 must be finite and in 0..1.".into());
+    }
+    if !s.weight_decay.is_finite() || s.weight_decay < 0.0 {
+        return Err("Weight decay must be finite and nonnegative.".into());
+    }
+    if s.val_interval == 0 {
+        return Err("Validation interval must be positive.".into());
+    }
+    if s.d_model == 0 || s.n_heads == 0 || s.d_ff == 0 || s.n_layers == 0 {
+        return Err("Model d_model, attention heads, d_ff and layers must be positive.".into());
+    }
+    if s.d_model % 8 != 0 {
+        return Err(format!(
+            "Conflict: d_model must be a multiple of 8, got {}.",
+            s.d_model
+        ));
+    }
+    if s.d_model % s.n_heads != 0 {
+        return Err(format!(
+            "Conflict: d_model ({}) must be divisible by attention heads ({}).",
+            s.d_model, s.n_heads
+        ));
+    }
+    let expected_d_ff = s
+        .d_model
+        .checked_mul(4)
+        .ok_or_else(|| "d_model is too large to compute d_ff = 4 * d_model.".to_owned())?;
+    if s.d_ff != expected_d_ff {
+        return Err(format!(
+            "Conflict: FFN d_ff must equal 4 * d_model ({expected_d_ff}); currently {}. Edit d_model to auto-sync d_ff or set d_ff to {expected_d_ff}.",
+            s.d_ff
+        ));
+    }
+    let max_rank = s.d_model.min(s.d_ff);
+    if s.lowrank_rank == 0 || s.lowrank_rank > max_rank {
+        return Err(format!(
+            "Conflict: LowRank rank must be in 1..={max_rank}, got {}.",
+            s.lowrank_rank
+        ));
+    }
+    if !(2..=16).contains(&s.moe_experts) {
+        return Err(format!(
+            "MoE experts must be in 2..=16, got {}.",
+            s.moe_experts
+        ));
+    }
+    if s.moe && s.moe_start_layer >= s.n_layers {
+        return Err(format!(
+            "Conflict: MoE first layer ({}) must be less than Transformer layers ({}). Lower the first MoE layer or disable Sparse MoE.",
+            s.moe_start_layer, s.n_layers
+        ));
+    }
+    let optimizer = s.optimizer.to_ascii_lowercase();
+    if optimizer != "adamw" && optimizer != "muon" {
+        return Err(format!(
+            "Optimizer must be adamw or muon, got '{}'.",
+            s.optimizer
+        ));
+    }
+    if s.lowrank_cpu_offload && optimizer == "muon" {
+        return Err(
+            "Conflict: LowRank CPU offload supports only AdamW (CpuAdamW). Set optimizer to adamw or turn LowRank CPU offload OFF."
+                .into(),
+        );
+    }
+    Ok(())
+}
+fn parse_usize_setting(input: &str, name: &str) -> Result<usize, String> {
+    input
+        .parse::<usize>()
+        .map_err(|_| format!("{name} must be a non-negative integer, got '{input}'."))
+}
+fn parse_f64_setting(input: &str, name: &str) -> Result<f64, String> {
+    input
+        .parse::<f64>()
+        .map_err(|_| format!("{name} must be a decimal number, got '{input}'."))
+}
+fn parse_f32_setting(input: &str, name: &str) -> Result<f32, String> {
+    input
+        .parse::<f32>()
+        .map_err(|_| format!("{name} must be a decimal number, got '{input}'."))
+}
+fn apply_setting_value(settings: &mut Settings, index: usize, trimmed: &str) -> Result<(), String> {
+    let mut candidate = settings.clone();
+    match index {
+        0 => {
+            if trimmed.is_empty() {
+                return Err("Dataset directory cannot be empty.".into());
+            }
+            candidate.data = trimmed.to_owned();
+        }
+        1 => {
+            if trimmed.is_empty() {
+                return Err("Output directory cannot be empty.".into());
+            }
+            candidate.output = trimmed.to_owned();
+        }
+        2 => candidate.batch = parse_usize_setting(trimmed, "Batch size")?,
+        3 => candidate.epochs = parse_usize_setting(trimmed, "Epochs")?,
+        4 => candidate.lr = parse_f64_setting(trimmed, "Learning rate")?,
+        5 => candidate.warmup = parse_usize_setting(trimmed, "Warmup steps")?,
+        6 => {
+            candidate.val_interval = parse_usize_setting(trimmed, "Validation interval")?;
+        }
+        7 => {
+            candidate.val_batches = parse_usize_setting(trimmed, "Validation batches")?;
+        }
+        8 => candidate.seed = parse_usize_setting(trimmed, "Random seed")? as u64,
+        13 => {
+            candidate.moe_experts = parse_usize_setting(trimmed, "MoE experts")?;
+        }
+        14 => {
+            candidate.moe_start_layer = parse_usize_setting(trimmed, "First MoE layer")?;
+        }
+        15 => {
+            if trimmed.eq_ignore_ascii_case("auto") {
+                candidate.offload_vram_budget_mib = 0;
+            } else {
+                candidate.offload_vram_budget_mib =
+                    parse_usize_setting(trimmed, "Offload VRAM cache")?;
+            }
+        }
+        17 => {
+            let next_d_model = parse_usize_setting(trimmed, "Model d_model")?;
+            if candidate.d_ff == settings.d_model.saturating_mul(4) {
+                candidate.d_ff = next_d_model.saturating_mul(4);
+            }
+            candidate.d_model = next_d_model;
+        }
+        18 => {
+            candidate.n_heads = parse_usize_setting(trimmed, "Attention heads")?;
+        }
+        19 => {
+            candidate.d_ff = parse_usize_setting(trimmed, "FFN d_ff")?;
+        }
+        20 => {
+            candidate.n_layers = parse_usize_setting(trimmed, "Transformer layers")?;
+        }
+        21 => {
+            candidate.lowrank_rank = parse_usize_setting(trimmed, "LowRank rank")?;
+        }
+        22 => {
+            let optimizer = trimmed.to_ascii_lowercase();
+            if optimizer != "adamw" && optimizer != "muon" {
+                return Err(format!("Optimizer must be adamw or muon, got '{trimmed}'."));
+            }
+            candidate.optimizer = optimizer;
+        }
+        23 => {
+            candidate.min_lr_ratio = parse_f64_setting(trimmed, "Min LR ratio")?;
+        }
+        24 => {
+            candidate.grad_clip = parse_f32_setting(trimmed, "Gradient clip")?;
+        }
+        25 => {
+            candidate.beta_2 = parse_f32_setting(trimmed, "AdamW beta2")?;
+        }
+        26 => {
+            candidate.weight_decay = parse_f64_setting(trimmed, "Weight decay")?;
+        }
+        28 => {
+            if trimmed.is_empty() {
+                return Err("Stage label cannot be empty.".into());
+            }
+            candidate.stage = trimmed.to_owned();
+        }
+        _ if is_toggle_setting(index) => {
+            return Err("This setting is a toggle; press Enter or Space instead.".into());
+        }
+        _ => return Err("This setting is not editable.".into()),
+    }
+    validate_settings(&candidate)?;
+    *settings = candidate;
+    Ok(())
+}
+fn toggle_setting(settings: &mut Settings, index: usize) -> Result<(), String> {
+    if !is_toggle_setting(index) {
+        return Err("This setting is not a toggle.".into());
+    }
+    let mut candidate = settings.clone();
+    toggle(&mut candidate, index);
+    validate_settings(&candidate)?;
+    *settings = candidate;
+    Ok(())
 }
 fn setting_rows(s: &Settings) -> Vec<(&'static str, String)> {
     vec![
@@ -383,16 +981,14 @@ fn setting_rows(s: &Settings) -> Vec<(&'static str, String)> {
             },
         ),
         ("Random seed", s.seed.to_string()),
-        ("Octonion forward kernel / precision", s.kernel.clone()),
-        ("Matrix kernel", s.matrix_kernel.clone()),
         (
-            "LowRank CPU offload (exp)",
-            if s.lowrank_cpu_offload {
+            "LowRank CPU offload",
+            if s.lowrank_cpu_offload && s.moe {
+                "ON (Demand-Paged MoE)".into()
+            } else if s.lowrank_cpu_offload {
                 "ON".into()
-            } else if s.matrix_kernel == "lowrank" {
-                "OFF".into()
             } else {
-                "OFF (requires lowrank)".into()
+                "OFF".into()
             },
         ),
         ("Tied embeddings", if s.tied { "ON" } else { "OFF" }.into()),
@@ -403,114 +999,248 @@ fn setting_rows(s: &Settings) -> Vec<(&'static str, String)> {
         ("Sparse MoE", if s.moe { "TOP-1 ON" } else { "OFF" }.into()),
         ("MoE experts", s.moe_experts.to_string()),
         ("First MoE layer (0-based)", s.moe_start_layer.to_string()),
+        (
+            "Offload VRAM cache (MiB)",
+            if s.offload_vram_budget_mib == 0 {
+                "Auto".into()
+            } else {
+                s.offload_vram_budget_mib.to_string()
+            },
+        ),
+        (
+            "Offload GPU ckpt",
+            if s.offload_gpu_ckpt { "ON" } else { "OFF" }.into(),
+        ),
+        ("Model d_model", s.d_model.to_string()),
+        ("Attention heads", s.n_heads.to_string()),
+        ("FFN d_ff", s.d_ff.to_string()),
+        ("Transformer layers", s.n_layers.to_string()),
+        ("LowRank rank", s.lowrank_rank.to_string()),
+        (
+            "Optimizer",
+            match s.optimizer.to_ascii_lowercase().as_str() {
+                "muon" => "Muon".into(),
+                _ => "AdamW".into(),
+            },
+        ),
+        ("Min LR ratio", s.min_lr_ratio.to_string()),
+        ("Gradient clip", s.grad_clip.to_string()),
+        ("AdamW beta2", s.beta_2.to_string()),
+        ("Weight decay", s.weight_decay.to_string()),
+        (
+            "Weight-decay exclusions",
+            if s.weight_decay_exclusions {
+                "ON"
+            } else {
+                "OFF"
+            }
+            .into(),
+        ),
+        ("Stage label", s.stage.clone()),
     ]
 }
+#[derive(Clone, Copy, Debug)]
+struct SettingsGroup {
+    title: &'static str,
+    summary: &'static str,
+    indices: &'static [usize],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SettingHelp {
+    description: &'static str,
+    expected: &'static str,
+}
+
+fn setting_groups() -> [SettingsGroup; 6] {
+    [
+        SettingsGroup {
+            title: "Data & Output",
+            summary: "Dataset directory, output directory, stage label",
+            indices: &[0, 1, 28],
+        },
+        SettingsGroup {
+            title: "Training",
+            summary: "Batch, epochs, learning rate, validation, seed",
+            indices: &[2, 3, 4, 5, 6, 7, 8],
+        },
+        SettingsGroup {
+            title: "Optimizer & Schedule",
+            summary: "AdamW/Muon, LR decay, clipping, beta2, weight decay",
+            indices: &[22, 23, 24, 25, 26, 27],
+        },
+        SettingsGroup {
+            title: "Model",
+            summary: "d_model, heads, d_ff, layers, embeddings, LowRank rank",
+            indices: &[17, 18, 19, 20, 10, 21],
+        },
+        SettingsGroup {
+            title: "Memory & Offload",
+            summary: "CPU offload, activation checkpointing, VRAM cache",
+            indices: &[9, 11, 15, 16],
+        },
+        SettingsGroup {
+            title: "Mixture of Experts",
+            summary: "Sparse MoE switch, experts, first MoE layer",
+            indices: &[12, 13, 14],
+        },
+    ]
+}
+
+fn setting_help(index: usize) -> SettingHelp {
+    let (description, expected) = match index {
+        0 => (
+            "Folder with the processed dataset (manifest.json and tokenizer.json).",
+            "Directory path, e.g. data/processed/wiki_en",
+        ),
+        1 => (
+            "Folder where training runs and checkpoints are written.",
+            "Directory path, e.g. target/octox_run",
+        ),
+        2 => (
+            "Number of training examples in one optimizer step.",
+            "Integer 1..=64, e.g. 16",
+        ),
+        3 => (
+            "How many full passes over the dataset to run.",
+            "Integer 1..=100, e.g. 1",
+        ),
+        4 => (
+            "Peak learning rate used by AdamW or Muon.",
+            "Positive decimal, e.g. 0.001",
+        ),
+        5 => (
+            "Linear warmup optimizer steps before the learning rate schedule decays.",
+            "Non-negative integer, e.g. 500",
+        ),
+        6 => (
+            "Run validation every N optimizer steps.",
+            "Positive integer steps, e.g. 1000",
+        ),
+        7 => (
+            "How many validation batches to evaluate; 0 evaluates the full split.",
+            "Integer >= 0 (0 = full split), e.g. 32",
+        ),
+        8 => (
+            "Seed for data ordering and model initialization.",
+            "Unsigned integer, e.g. 12345",
+        ),
+        9 => (
+            "Offload LowRank factor weights to CPU RAM with a GPU cache (AdamW only; conflicts with Muon are blocked).",
+            "Toggle: press Enter or Space (ON / OFF)",
+        ),
+        10 => (
+            "Share the token embedding matrix and LM head weights.",
+            "Toggle: press Enter or Space (ON / OFF)",
+        ),
+        11 => (
+            "Recompute activations in backward to reduce VRAM use.",
+            "Toggle: press Enter or Space (BALANCED / OFF)",
+        ),
+        12 => (
+            "Enable top-1 sparse mixture-of-experts routing.",
+            "Toggle: press Enter or Space (TOP-1 ON / OFF)",
+        ),
+        13 => (
+            "Number of experts in every MoE layer.",
+            "Integer 2..=16, e.g. 4",
+        ),
+        14 => (
+            "0-based layer index where MoE routing starts (must be < layers when MoE is ON).",
+            "Integer 0..=n_layers-1, e.g. 2",
+        ),
+        15 => (
+            "GPU cache budget for CPU offload; Auto lets the runtime choose.",
+            "Integer MiB or 'auto', e.g. 64 or auto",
+        ),
+        16 => (
+            "Keep checkpoint tensors on the GPU while CPU offload is enabled.",
+            "Toggle: press Enter or Space (ON / OFF)",
+        ),
+        17 => (
+            "Transformer hidden size (multiple of 8, divisible by heads); changing it auto-syncs d_ff = 4 * d_model.",
+            "Positive multiple of 8, e.g. 2048",
+        ),
+        18 => (
+            "Number of attention heads; d_model must divide by this value.",
+            "Positive integer, e.g. 32",
+        ),
+        19 => (
+            "Hidden size of the feed-forward blocks; must equal 4 * d_model.",
+            "Positive integer equal to 4 * d_model, e.g. 8192",
+        ),
+        20 => (
+            "Number of Transformer decoder layers.",
+            "Positive integer, e.g. 4",
+        ),
+        21 => (
+            "Rank of LowRank factorized projections (W = B * A).",
+            "Integer 1..=min(d_model, d_ff), e.g. 64",
+        ),
+        22 => (
+            "Optimizer: AdamW updates all parameters; Muon updates LowRank A/B factors while embeddings, norms, routers and lm_head stay on AdamW. Muon + CPU offload is blocked.",
+            "Text: adamw or muon",
+        ),
+        23 => (
+            "Cosine schedule floor as a fraction of the peak learning rate.",
+            "Decimal 0..=1, e.g. 0.1",
+        ),
+        24 => (
+            "Global gradient norm clipping threshold.",
+            "Positive decimal, e.g. 1.0",
+        ),
+        25 => (
+            "AdamW second-moment decay (beta2); also used for Muon's AdamW parameters.",
+            "Decimal 0..=0.999..., e.g. 0.95",
+        ),
+        26 => (
+            "Decoupled weight decay applied by the optimizer.",
+            "Non-negative decimal, e.g. 0.1",
+        ),
+        27 => (
+            "Skip weight decay for embeddings, norms, routers and lm_head.",
+            "Toggle: press Enter or Space (ON / OFF)",
+        ),
+        28 => (
+            "Human-readable stage label stored in run.json for this training run.",
+            "Text, e.g. OctoX Stage 8B controlled language-model training",
+        ),
+        _ => ("No description available.", "Enter a valid value"),
+    };
+    SettingHelp {
+        description,
+        expected,
+    }
+}
+
 fn edit_setting(
     settings: &mut Settings,
     index: usize,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-) -> io::Result<()> {
+) -> Result<Option<String>, String> {
+    if is_toggle_setting(index) {
+        toggle_setting(settings, index)?;
+        return Ok(Some("Setting toggled.".into()));
+    }
     let rows = setting_rows(settings);
     let Some((label, current)) = rows.get(index) else {
-        return Ok(());
+        return Ok(None);
     };
-    if index >= 9 && index != 15 && index != 16 {
-        toggle(settings, index);
-        return Ok(());
-    }
-    let mut value = current.clone();
-    loop {
-        terminal.draw(|frame| {
-            let area = centered_rect(70, 7, frame.area());
-            frame.render_widget(Clear, area);
-            let block = Block::default()
-                .title(format!(" Edit {label} "))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan));
-            let paragraph = Paragraph::new(vec![
-                Line::from(value.as_str()),
-                Line::from(Span::styled(
-                    "Enter: apply   Esc: cancel",
-                    Style::default().fg(Color::DarkGray),
-                )),
-            ])
-            .block(block);
-            frame.render_widget(paragraph, area);
-            frame.set_cursor_position((area.x + 1 + value.chars().count() as u16, area.y + 2));
-        })?;
-        if let Event::Key(key) = event::read()? {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            match key.code {
-                KeyCode::Esc => break,
-                KeyCode::Enter => {
-                    match index {
-                        0 => settings.data = value,
-                        1 => settings.output = value,
-                        2 => {
-                            if let Ok(v) = value.parse() {
-                                settings.batch = v;
-                            }
-                        }
-                        3 => {
-                            if let Ok(v) = value.parse() {
-                                settings.epochs = v;
-                            }
-                        }
-                        4 => {
-                            if let Ok(v) = value.parse() {
-                                settings.lr = v;
-                            }
-                        }
-                        5 => {
-                            if let Ok(v) = value.parse() {
-                                settings.warmup = v;
-                            }
-                        }
-                        6 => {
-                            if let Ok(v) = value.parse() {
-                                settings.val_interval = v;
-                            }
-                        }
-                        7 => {
-                            if let Ok(v) = value.parse() {
-                                settings.val_batches = v;
-                            }
-                        }
-                        8 => {
-                            if let Ok(v) = value.parse() {
-                                settings.seed = v;
-                            }
-                        }
-                        15 => {
-                            if let Ok(v) = value.parse::<usize>() {
-                                if (2..=16).contains(&v) {
-                                    settings.moe_experts = v;
-                                }
-                            }
-                        }
-                        16 => {
-                            if let Ok(v) = value.parse::<usize>() {
-                                settings.moe_start_layer = v;
-                            }
-                        }
-                        _ => {}
-                    }
-                    break;
-                }
-                KeyCode::Backspace => {
-                    value.pop();
-                }
-                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    value.push(ch)
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
+    let current = if index == 7 && settings.val_batches == 0 {
+        "0".to_owned()
+    } else {
+        current.clone()
+    };
+    let help = setting_help(index);
+    let Some(value) = edit_value_modal(terminal, label, &current, help.expected)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    apply_setting_value(settings, index, value.trim())?;
+    Ok(Some("Setting saved.".into()))
 }
+
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -663,7 +1393,9 @@ fn render_checkpoint_manager(
     entries: &[CheckpointEntry],
     selected: usize,
     message: &str,
-) {
+    list_state: &mut ListState,
+    focus: Focus,
+) -> ScreenHits {
     let area = frame.area();
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -671,19 +1403,17 @@ fn render_checkpoint_manager(
             Constraint::Length(3),
             Constraint::Min(6),
             Constraint::Length(3),
+            Constraint::Length(3),
         ])
         .split(area);
+    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                " OCTOX ",
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("CHECKPOINT MANAGER"),
-        ]))
-        .block(Block::default().borders(Borders::BOTTOM)),
+        Paragraph::new(brand_header("CHECKPOINT MANAGER")).block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(ACCENT_RED))
+                .style(Style::default().bg(BG_DARK)),
+        ),
         outer[0],
     );
 
@@ -696,24 +1426,39 @@ fn render_checkpoint_manager(
         .split(outer[1]);
     let info = vec![
         Line::from(vec![
-            Span::styled("Output: ", Style::default().fg(Color::Cyan)),
-            Span::raw(output_dir.display().to_string()),
+            Span::styled(
+                "Output: ",
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                output_dir.display().to_string(),
+                Style::default().fg(FG_WHITE),
+            ),
         ]),
-        Line::from(format!(
-            "Checkpoints: {}    Total size: {}",
-            entries.len(),
-            human_bytes(total)
+        Line::from(Span::styled(
+            format!(
+                "Checkpoints: {}    Total size: {}",
+                entries.len(),
+                human_bytes(total)
+            ),
+            Style::default().fg(FG_GRAY),
         )),
     ];
     frame.render_widget(
-        Paragraph::new(info).block(Block::default().title(" STORAGE ").borders(Borders::ALL)),
+        Paragraph::new(info).block(themed_block(Span::styled(
+            " STORAGE ",
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ))),
         content[0],
     );
     let list_area = content[1];
     let items = if entries.is_empty() {
-        vec![ListItem::new(
+        vec![ListItem::new(Span::styled(
             "No checkpoints found in this output directory.",
-        )]
+            Style::default().fg(FG_GRAY),
+        ))]
     } else {
         entries
             .iter()
@@ -727,48 +1472,80 @@ fn render_checkpoint_manager(
                     spans.push(Span::styled(
                         "    BEST",
                         Style::default()
-                            .fg(Color::Green)
+                            .fg(if index == selected {
+                                FG_WHITE
+                            } else {
+                                ACCENT_RED_BRIGHT
+                            })
                             .add_modifier(Modifier::BOLD),
                     ));
                 }
                 let style = if index == selected {
-                    Style::default()
-                        .bg(Color::Cyan)
-                        .fg(Color::Black)
-                        .add_modifier(Modifier::BOLD)
+                    Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default()
+                    Style::default().fg(FG_WHITE).bg(BG_PANEL)
                 };
                 ListItem::new(Line::from(spans)).style(style)
             })
             .collect()
     };
-    let mut state = ListState::default();
-    if !entries.is_empty() {
-        state.select(Some(selected.min(entries.len() - 1)));
+    if entries.is_empty() {
+        list_state.select(None);
+    } else {
+        list_state.select(Some(selected.min(entries.len() - 1)));
     }
     frame.render_stateful_widget(
         List::new(items)
-            .block(
-                Block::default()
-                    .title(" CHECKPOINTS ")
-                    .borders(Borders::ALL),
-            )
+            .block(focus_block(
+                Span::styled(
+                    " CHECKPOINTS ",
+                    Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+                ),
+                focus == Focus::Content,
+            ))
+            .highlight_style(list_highlight_style())
             .highlight_symbol("› "),
         list_area,
-        &mut state,
+        list_state,
     );
+    let hits = ScreenHits {
+        buttons: render_button_bar(
+            frame,
+            outer[2],
+            &[
+                ("resume", "Resume (Enter)"),
+                ("delete", "Delete (D)"),
+                ("refresh", "Refresh (F)"),
+                ("back", "Back (Esc)"),
+            ],
+            focus_index(focus),
+        ),
+        list: Some(ListHit {
+            area: list_area,
+            offset: list_state_offset(list_state),
+            len: entries.len(),
+        }),
+    };
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(Span::styled(message, Style::default().fg(Color::Yellow))),
             Line::from(Span::styled(
-                "↑/↓ Select  Enter/R Resume  D Delete  F Refresh  Esc Back",
-                Style::default().fg(Color::DarkGray),
+                message,
+                Style::default().fg(ACCENT_RED_BRIGHT),
+            )),
+            Line::from(Span::styled(
+                "Tab Focus  ←/→ Button  ↑/↓ Select  Enter/R Resume  D Delete  F Refresh  Esc Back  Mouse: click",
+                Style::default().fg(FG_MUTED),
             )),
         ])
-        .block(Block::default().borders(Borders::TOP)),
-        outer[2],
+        .block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(BORDER_GRAY))
+                .style(Style::default().bg(BG_DARK)),
+        ),
+        outer[3],
     );
+    hits
 }
 
 fn checkpoint_manager(
@@ -818,37 +1595,119 @@ fn checkpoint_manager(
         runs[run_index].label
     );
     let mut entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
+    let mut list_state = ListState::default();
+    let mut hits = ScreenHits::default();
+    let mut focus = Focus::Content;
     loop {
         terminal
             .draw(|frame| {
-                render_checkpoint_manager(frame, output_dir, &entries, selected, &message)
+                hits = render_checkpoint_manager(
+                    frame,
+                    output_dir,
+                    &entries,
+                    selected,
+                    &message,
+                    &mut list_state,
+                    focus,
+                );
             })
             .map_err(|e| e.to_string())?;
         if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
             continue;
         }
-        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else {
+        let event = event::read().map_err(|e| e.to_string())?;
+        let key_code = if let Some((column, row)) = mouse_left_click(&event) {
+            if let Some((button_index, action)) = hits.button_hit_at(column, row) {
+                focus = Focus::Button(button_index);
+                match action {
+                    "resume" => Some(KeyCode::Enter),
+                    "delete" => Some(KeyCode::Char('d')),
+                    "refresh" => Some(KeyCode::Char('f')),
+                    "back" => Some(KeyCode::Esc),
+                    _ => None,
+                }
+            } else if let Some((index, _)) = hits.row_at(column, row) {
+                focus = Focus::Content;
+                selected = index;
+                continue;
+            } else {
+                continue;
+            }
+        } else if let Some(delta) = mouse_wheel_delta(&event) {
+            if delta < 0 {
+                selected = selected.saturating_sub(1);
+            } else {
+                selected = (selected + 1).min(entries.len().saturating_sub(1));
+            }
+            continue;
+        } else if let Event::Key(key) = event {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            let button_count = hits.buttons.len();
+            match key.code {
+                KeyCode::Tab => {
+                    focus = focus_next(focus, button_count, true);
+                    continue;
+                }
+                KeyCode::BackTab => {
+                    focus = focus_prev(focus, button_count, true);
+                    continue;
+                }
+                KeyCode::Left if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(focus, button_count, -1);
+                    continue;
+                }
+                KeyCode::Right if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(focus, button_count, 1);
+                    continue;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if matches!(focus, Focus::Button(_)) => {
+                    let action = focus_index(focus).and_then(|i| hits.buttons.get(i));
+                    match action.map(|button| button.action) {
+                        Some("resume") => Some(KeyCode::Enter),
+                        Some("delete") => Some(KeyCode::Char('d')),
+                        Some("refresh") => Some(KeyCode::Char('f')),
+                        Some("back") => Some(KeyCode::Esc),
+                        _ => continue,
+                    }
+                }
+                other => Some(other),
+            }
+        } else {
             continue;
         };
-        if key.kind != KeyEventKind::Press {
+        let Some(key_code) = key_code else {
             continue;
-        }
-        match key.code {
+        };
+        match key_code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(None),
             KeyCode::Enter | KeyCode::Char('r') | KeyCode::Char('R') if !entries.is_empty() => {
                 let item = &entries[selected.min(entries.len() - 1)];
                 let path = output_dir.join(&item.name);
-                let missing = ["checkpoint.json", "model.bpk", "optimizer.bpk"]
-                    .iter()
-                    .find(|filename| !path.join(filename).is_file());
-                if let Some(filename) = missing {
-                    message = format!("{} is not resumable: missing {filename}.", item.name);
+                let has_bpk =
+                    path.join("model.bpk").is_file() && path.join("optimizer.bpk").is_file();
+                let has_bin =
+                    path.join("model.bin").is_file() && path.join("optimizer.bin").is_file();
+                if !path.join("checkpoint.json").is_file() {
+                    message = format!("{} is not resumable: missing checkpoint.json.", item.name);
+                } else if !has_bpk && !has_bin {
+                    message = format!(
+                        "{} is not resumable: missing model/optimizer pair (.bpk or .bin).",
+                        item.name
+                    );
                 } else {
                     return Ok(Some(path));
                 }
             }
             KeyCode::Up => selected = selected.saturating_sub(1),
             KeyCode::Down => selected = (selected + 1).min(entries.len().saturating_sub(1)),
+            KeyCode::PageUp => selected = selected.saturating_sub(10),
+            KeyCode::PageDown => {
+                selected = (selected + 10).min(entries.len().saturating_sub(1));
+            }
+            KeyCode::Home => selected = 0,
+            KeyCode::End => selected = entries.len().saturating_sub(1),
             KeyCode::Char('f') | KeyCode::Char('F') => {
                 entries = checkpoint_entries(output_dir).map_err(|e| e.to_string())?;
                 selected = selected.min(entries.len().saturating_sub(1));
@@ -864,32 +1723,88 @@ fn checkpoint_manager(
                 let checkpoint_name = item.name.clone();
                 let size = human_bytes(item.size_bytes);
                 let path = output_dir.join(&checkpoint_name);
+                let mut confirm_focus = Focus::Button(1);
                 let confirmed = loop {
+                    let mut confirm_hits = ScreenHits::default();
                     terminal
                         .draw(|frame| {
-                            let area = centered_rect(76, 8, frame.area());
+                            let area = centered_rect(76, 10, frame.area());
                             frame.render_widget(Clear, area);
                             let block = Block::default()
-                                .title(" Confirm checkpoint deletion ")
+                                .title(Span::styled(
+                                    " Confirm checkpoint deletion ",
+                                    Style::default()
+                                        .fg(ACCENT_RED_BRIGHT)
+                                        .add_modifier(Modifier::BOLD),
+                                ))
                                 .borders(Borders::ALL)
-                                .border_style(Style::default().fg(Color::Red));
+                                .border_style(Style::default().fg(ACCENT_RED))
+                                .style(Style::default().bg(BG_PANEL).fg(FG_WHITE));
+                            let inner = block.inner(area);
+                            frame.render_widget(block, area);
+                            let chunks = Layout::default()
+                                .direction(Direction::Vertical)
+                                .constraints([Constraint::Min(3), Constraint::Length(3)])
+                                .split(inner);
                             frame.render_widget(
                                 Paragraph::new(vec![
                                     Line::from(format!("Delete {} ({})?", checkpoint_name, size)),
                                     Line::from("This removes its model and optimizer state."),
-                                    Line::from("Y: delete permanently    Any other key: cancel"),
+                                    Line::from(
+                                        "Tab / ←/→: choose    Enter / Space: activate    Y: delete    Esc: cancel",
+                                    ),
                                 ])
-                                .block(block)
                                 .wrap(Wrap { trim: true }),
-                                area,
+                                chunks[0],
+                            );
+                            confirm_hits.buttons = render_button_bar(
+                                frame,
+                                chunks[1],
+                                &[("yes", "Delete (Y)"), ("cancel", "Cancel (Esc)")],
+                                focus_index(confirm_focus),
                             );
                         })
                         .map_err(|e| e.to_string())?;
-                    if let Event::Key(confirm) = event::read().map_err(|e| e.to_string())? {
+                    if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
+                        continue;
+                    }
+                    let confirm = event::read().map_err(|e| e.to_string())?;
+                    if let Some((column, row)) = mouse_left_click(&confirm) {
+                        if let Some((button_index, action)) =
+                            confirm_hits.button_hit_at(column, row)
+                        {
+                            confirm_focus = Focus::Button(button_index);
+                            match action {
+                                "yes" => break true,
+                                "cancel" => break false,
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    if let Event::Key(confirm) = confirm {
                         if confirm.kind != KeyEventKind::Press {
                             continue;
                         }
-                        break matches!(confirm.code, KeyCode::Char('y') | KeyCode::Char('Y'));
+                        match confirm.code {
+                            KeyCode::Tab | KeyCode::Down => {
+                                confirm_focus = focus_next(confirm_focus, 2, false);
+                            }
+                            KeyCode::BackTab | KeyCode::Up => {
+                                confirm_focus = focus_prev(confirm_focus, 2, false);
+                            }
+                            KeyCode::Left => {
+                                confirm_focus = focus_step_button(confirm_focus, 2, -1);
+                            }
+                            KeyCode::Right => {
+                                confirm_focus = focus_step_button(confirm_focus, 2, 1);
+                            }
+                            KeyCode::Enter | KeyCode::Char(' ') => {
+                                break focus_index(confirm_focus) == Some(0);
+                            }
+                            KeyCode::Char('y') | KeyCode::Char('Y') => break true,
+                            _ => break false,
+                        }
                     }
                 };
                 if confirmed {
@@ -931,65 +1846,152 @@ fn checkpoint_manager(
     }
 }
 
+fn wrapped_line_count(text: &str, width: usize) -> usize {
+    let w = width.max(1);
+    let mut total = 0usize;
+    for line in text.split('\n') {
+        let len = line.chars().count();
+        if len == 0 {
+            total += 1;
+        } else {
+            total += len.div_ceil(w);
+        }
+    }
+    total.max(1)
+}
+
+fn inference_playground_layout(area: Rect) -> [Rect; 5] {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(5),
+            Constraint::Length(2),
+            Constraint::Length(3),
+            Constraint::Length(2),
+        ])
+        .split(area);
+    [chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]]
+}
+
+fn transcript_scroll_bounds(area: Rect, transcript: &str) -> (usize, usize) {
+    let chunks = inference_playground_layout(area);
+    let inner_width = chunks[1].width.max(1) as usize;
+    let inner_height = chunks[1].height.max(1) as usize;
+    let total_lines = wrapped_line_count(transcript, inner_width);
+    let max_scroll = total_lines.saturating_sub(inner_height);
+    (max_scroll, inner_height.max(1))
+}
+
+fn styled_transcript<'a>(transcript: &'a str) -> Vec<Line<'a>> {
+    transcript
+        .split('\n')
+        .map(|line| {
+            if line == "PROMPT" {
+                Line::from(Span::styled(
+                    line,
+                    Style::default()
+                        .fg(ACCENT_RED_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else if line == "GENERATION" {
+                Line::from(Span::styled(
+                    line,
+                    Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+                ))
+            } else if line == "[EOS]" {
+                Line::from(Span::styled(line, Style::default().fg(FG_MUTED)))
+            } else {
+                Line::from(Span::styled(line, Style::default().fg(FG_GRAY)))
+            }
+        })
+        .collect()
+}
+
 fn render_inference_playground(
     frame: &mut Frame,
     checkpoint: &str,
     transcript: &str,
     input: &str,
     status: &str,
-) {
+    scroll_offset: u16,
+    auto_scroll: bool,
+    focus: Focus,
+) -> ScreenHits {
     let area = frame.area();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(5),
-            Constraint::Length(5),
-            Constraint::Length(3),
-        ])
-        .split(area);
+    let chunks = inference_playground_layout(area);
+    let (max_scroll, _) = transcript_scroll_bounds(area, transcript);
+    let effective_scroll = if auto_scroll {
+        max_scroll
+    } else {
+        (scroll_offset as usize).min(max_scroll)
+    } as u16;
+    let model_title = if max_scroll == 0 {
+        format!("MODEL: {checkpoint}")
+    } else if auto_scroll {
+        format!("MODEL: {checkpoint} · LIVE [{effective_scroll}/{max_scroll}]")
+    } else {
+        format!("MODEL: {checkpoint} · SCROLL [{effective_scroll}/{max_scroll}]")
+    };
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                " OCTOX ",
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("INFERENCE PLAYGROUND"),
-        ]))
-        .block(Block::default().borders(Borders::BOTTOM)),
+        Paragraph::new(vec![
+            brand_header("INFERENCE PLAYGROUND"),
+            Line::from(Span::styled(model_title, Style::default().fg(FG_GRAY))),
+        ]),
         chunks[0],
     );
     frame.render_widget(
-        Paragraph::new(transcript).wrap(Wrap { trim: false }).block(
-            Block::default()
-                .title(format!(" MODEL: {checkpoint} "))
-                .borders(Borders::ALL),
-        ),
+        Paragraph::new(styled_transcript(transcript))
+            .wrap(Wrap { trim: false })
+            .scroll((effective_scroll, 0)),
         chunks[1],
     );
-    frame.render_widget(
-        Paragraph::new(input).wrap(Wrap { trim: false }).block(
-            Block::default()
-                .title(" PROMPT (Enter to generate) ")
-                .borders(Borders::ALL),
-        ),
-        chunks[2],
-    );
+    let prompt_style = if focus == Focus::Content {
+        Style::default()
+            .fg(ACCENT_RED_BRIGHT)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(FG_MUTED)
+    };
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(Span::styled(status, Style::default().fg(Color::Yellow))),
             Line::from(Span::styled(
-                "Type prompt  Enter Generate  Esc Back",
-                Style::default().fg(Color::DarkGray),
+                if focus == Focus::Content {
+                    "PROMPT (Enter to generate · Tab for buttons)"
+                } else {
+                    "PROMPT"
+                },
+                Style::default().fg(FG_MUTED),
             )),
+            Line::from(vec![
+                Span::styled("> ", prompt_style),
+                Span::styled(input, Style::default().fg(FG_WHITE)),
+            ]),
         ])
-        .block(Block::default().borders(Borders::TOP)),
-        chunks[3],
+        .wrap(Wrap { trim: false }),
+        chunks[2],
     );
+    let hits = ScreenHits {
+        buttons: render_button_bar(
+            frame,
+            chunks[3],
+            &[("generate", "Generate (Enter)"), ("back", "Back (Esc)")],
+            focus_index(focus),
+        ),
+        list: None,
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(status, Style::default().fg(ACCENT_RED_BRIGHT))),
+            Line::from(Span::styled(
+                "Tab Focus  ←/→ Button  ↑/↓ PgUp/PgDn Home/End scroll  Enter generate  Esc back  Drag to select text",
+                Style::default().fg(FG_MUTED),
+            )),
+        ]),
+        chunks[4],
+    );
+    hits
 }
-
 struct InferenceRun {
     path: std::path::PathBuf,
     label: String,
@@ -1062,6 +2064,153 @@ fn inference_runs(root: &Path, tokenizer_sha256: &str) -> Result<Vec<InferenceRu
     Ok(runs)
 }
 
+struct InferenceAdapterCandidate {
+    path: PathBuf,
+    metadata: AdapterMetadata,
+    step: usize,
+}
+
+struct FineTunedInferenceChoice {
+    adapter: InferenceAdapterCandidate,
+    checkpoint_path: PathBuf,
+    checkpoint_label: String,
+    run_label: String,
+}
+
+fn checkpoint_model_sha256(checkpoint_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(checkpoint_dir.join("checkpoint.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("model_sha256")
+        .and_then(|entry| entry.as_str())
+        .map(str::to_owned)
+}
+
+fn adapter_step_from_path(path: &Path) -> usize {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("adapter-"))
+        .and_then(|suffix| {
+            let digits = suffix
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect::<String>();
+            if digits.is_empty() {
+                return None;
+            }
+            let remainder = &suffix[digits.len()..];
+            if !remainder.is_empty() && !remainder.starts_with('_') {
+                return None;
+            }
+            digits.parse::<usize>().ok()
+        })
+        .unwrap_or(0)
+}
+
+fn inference_adapter_search_dirs(main_output: &Path, sft_output: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(output) = sft_output.filter(|path| !path.as_os_str().is_empty()) {
+        dirs.push(output.to_path_buf());
+    }
+    let parent = main_output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let path = entry.path();
+            if path.join("sft_run.json").is_file() || path.join("adapters").is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    if main_output.join("adapters").is_dir() || main_output.join("adapter.json").is_file() {
+        dirs.push(main_output.to_path_buf());
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+fn collect_adapter_candidates(search_dirs: &[PathBuf]) -> Vec<InferenceAdapterCandidate> {
+    let mut adapter_dirs = Vec::new();
+    for dir in search_dirs {
+        if dir.join("adapter.json").is_file() && dir.join("adapter.bin").is_file() {
+            adapter_dirs.push(dir.clone());
+        }
+        let adapters_dir = dir.join("adapters");
+        let Ok(entries) = fs::read_dir(&adapters_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir()
+                || !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("adapter-"))
+            {
+                continue;
+            }
+            if path.join("adapter.json").is_file() && path.join("adapter.bin").is_file() {
+                adapter_dirs.push(path);
+            }
+        }
+    }
+    adapter_dirs.sort();
+    adapter_dirs.dedup();
+    let mut candidates = Vec::new();
+    for path in adapter_dirs {
+        let Ok(raw) = fs::read(path.join("adapter.json")) else {
+            continue;
+        };
+        let Ok(metadata) = serde_json::from_slice::<AdapterMetadata>(&raw) else {
+            continue;
+        };
+        let step = metadata
+            .training
+            .as_ref()
+            .map(|training| training.completed_steps)
+            .filter(|step| *step > 0)
+            .unwrap_or_else(|| adapter_step_from_path(&path));
+        candidates.push(InferenceAdapterCandidate {
+            path,
+            metadata,
+            step,
+        });
+    }
+    candidates.sort_by(|a, b| {
+        b.step
+            .cmp(&a.step)
+            .then_with(|| {
+                b.metadata
+                    .created_unix_seconds
+                    .cmp(&a.metadata.created_unix_seconds)
+            })
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    candidates
+}
+
+fn discover_compatible_adapters(
+    search_dirs: &[PathBuf],
+    base_model_sha256: &str,
+    tokenizer_sha256: Option<&str>,
+) -> Vec<InferenceAdapterCandidate> {
+    collect_adapter_candidates(search_dirs)
+        .into_iter()
+        .filter(|candidate| {
+            candidate
+                .metadata
+                .validate_base_identity(base_model_sha256, tokenizer_sha256)
+                .is_ok()
+        })
+        .collect()
+}
+
 fn choose_inference_item(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     title: &str,
@@ -1071,7 +2220,10 @@ fn choose_inference_item(
         return Ok(None);
     }
     let mut selected = 0usize;
+    let mut list_state = ListState::default();
+    let mut focus = Focus::Content;
     loop {
+        let mut hits = ScreenHits::default();
         terminal
             .draw(|frame| {
                 let chunks = Layout::default()
@@ -1079,20 +2231,21 @@ fn choose_inference_item(
                     .constraints([
                         Constraint::Length(3),
                         Constraint::Min(4),
+                        Constraint::Length(3),
                         Constraint::Length(2),
                     ])
                     .split(frame.area());
                 frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(
-                            " OCTOX ",
-                            Style::default()
-                                .fg(Color::Magenta)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(title),
-                    ]))
-                    .block(Block::default().borders(Borders::BOTTOM)),
+                    Block::default().style(Style::default().bg(BG_DARK)),
+                    frame.area(),
+                );
+                frame.render_widget(
+                    Paragraph::new(brand_header(title)).block(
+                        Block::default()
+                            .borders(Borders::BOTTOM)
+                            .border_style(Style::default().fg(ACCENT_RED))
+                            .style(Style::default().bg(BG_DARK)),
+                    ),
                     chunks[0],
                 );
                 let items = rows
@@ -1101,44 +2254,122 @@ fn choose_inference_item(
                     .map(|(i, row)| {
                         let style = if i == selected {
                             Style::default()
-                                .fg(Color::Black)
-                                .bg(Color::Cyan)
+                                .fg(FG_WHITE)
                                 .add_modifier(Modifier::BOLD)
                         } else {
-                            Style::default()
+                            Style::default().fg(FG_WHITE).bg(BG_PANEL)
                         };
                         ListItem::new(row.as_str()).style(style)
                     })
                     .collect::<Vec<_>>();
-                let mut state = ListState::default();
-                state.select(Some(selected));
+                list_state.select(Some(selected));
                 frame.render_stateful_widget(
                     List::new(items)
-                        .block(Block::default().borders(Borders::ALL).title(" SELECT "))
+                        .block(focus_block(
+                            Span::styled(
+                                " SELECT ",
+                                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+                            ),
+                            focus == Focus::Content,
+                        ))
+                        .highlight_style(list_highlight_style())
                         .highlight_symbol("› "),
                     chunks[1],
-                    &mut state,
+                    &mut list_state,
+                );
+                hits.list = Some(ListHit {
+                    area: chunks[1],
+                    offset: list_state_offset(&list_state),
+                    len: rows.len(),
+                });
+                hits.buttons = render_button_bar(
+                    frame,
+                    chunks[2],
+                    &[("confirm", "Confirm (Enter)"), ("back", "Back (Esc)")],
+                    focus_index(focus),
                 );
                 frame.render_widget(
-                    Paragraph::new("↑/↓ Select   Enter Confirm   Esc Back")
-                        .block(Block::default().borders(Borders::TOP)),
-                    chunks[2],
+                    Paragraph::new(Span::styled(
+                        "Tab Focus  ←/→ Button  ↑/↓ or wheel Select  Enter Confirm  Esc Back  Mouse: click",
+                        Style::default().fg(FG_MUTED),
+                    ))
+                    .block(
+                        Block::default()
+                            .borders(Borders::TOP)
+                            .border_style(Style::default().fg(BORDER_GRAY))
+                            .style(Style::default().bg(BG_DARK)),
+                    ),
+                    chunks[3],
                 );
             })
             .map_err(|e| e.to_string())?;
         if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
             continue;
         }
-        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else {
+        let event = event::read().map_err(|e| e.to_string())?;
+        if let Some((column, row)) = mouse_left_click(&event) {
+            if let Some((button_index, action)) = hits.button_hit_at(column, row) {
+                focus = Focus::Button(button_index);
+                match action {
+                    "confirm" => return Ok(Some(selected)),
+                    "back" => return Ok(None),
+                    _ => {}
+                }
+            } else if let Some((index, _)) = hits.row_at(column, row) {
+                focus = Focus::Content;
+                selected = index;
+            }
+            continue;
+        }
+        if let Some(delta) = mouse_wheel_delta(&event) {
+            if delta < 0 {
+                selected = selected.saturating_sub(1);
+            } else {
+                selected = (selected + 1).min(rows.len() - 1);
+            }
+            continue;
+        }
+        let Event::Key(key) = event else {
             continue;
         };
         if key.kind != KeyEventKind::Press {
             continue;
         }
+        let button_count = hits.buttons.len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(None),
-            KeyCode::Up => selected = selected.saturating_sub(1),
-            KeyCode::Down => selected = (selected + 1).min(rows.len() - 1),
+            KeyCode::Tab => {
+                focus = focus_next(focus, button_count, true);
+            }
+            KeyCode::BackTab => {
+                focus = focus_prev(focus, button_count, true);
+            }
+            KeyCode::Left if matches!(focus, Focus::Button(_)) => {
+                focus = focus_step_button(focus, button_count, -1);
+            }
+            KeyCode::Right if matches!(focus, Focus::Button(_)) => {
+                focus = focus_step_button(focus, button_count, 1);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if matches!(focus, Focus::Button(_)) => {
+                match focus_index(focus)
+                    .and_then(|i| hits.buttons.get(i))
+                    .map(|b| b.action)
+                {
+                    Some("confirm") => return Ok(Some(selected)),
+                    Some("back") => return Ok(None),
+                    _ => {}
+                }
+            }
+            KeyCode::Up if focus == Focus::Content => selected = selected.saturating_sub(1),
+            KeyCode::Down if focus == Focus::Content => {
+                selected = (selected + 1).min(rows.len() - 1)
+            }
+            KeyCode::PageUp if focus == Focus::Content => selected = selected.saturating_sub(10),
+            KeyCode::PageDown if focus == Focus::Content => {
+                selected = (selected + 10).min(rows.len() - 1)
+            }
+            KeyCode::Home if focus == Focus::Content => selected = 0,
+            KeyCode::End if focus == Focus::Content => selected = rows.len() - 1,
             KeyCode::Enter => return Ok(Some(selected)),
             _ => {}
         }
@@ -1166,56 +2397,150 @@ fn inference_playground(
         ));
     }
 
-    let run_rows = runs
-        .iter()
-        .map(|run| {
-            let best = run
-                .checkpoints
-                .iter()
-                .find(|c| c.is_best)
-                .map(|c| format!("BEST step {}", c.step))
-                .unwrap_or_else(|| "BEST unavailable".into());
-            format!(
-                "{}    {} checkpoints    {}    {}",
-                run.label,
-                run.checkpoints.len(),
-                best,
-                run.path.display()
-            )
-        })
-        .collect::<Vec<_>>();
-    let Some(run_index) = choose_inference_item(
-        terminal,
-        "INFERENCE PLAYGROUND · SELECT TRAINING RUN",
-        &run_rows,
-    )?
-    else {
-        return Ok(());
-    };
-    let run = &runs[run_index];
-    let checkpoint_rows = run
-        .checkpoints
-        .iter()
-        .map(|entry| {
-            format!(
-                "{}    {}{}",
-                entry.name,
-                human_bytes(entry.size_bytes),
-                if entry.is_best { "    BEST" } else { "" }
-            )
-        })
-        .collect::<Vec<_>>();
-    let Some(checkpoint_index) = choose_inference_item(
-        terminal,
-        "INFERENCE PLAYGROUND · SELECT CHECKPOINT",
-        &checkpoint_rows,
-    )?
-    else {
-        return Ok(());
-    };
-    let chosen = &run.checkpoints[checkpoint_index];
-    let checkpoint_path = run.path.join(&chosen.name);
-    let checkpoint_label = format!("{} / {}", run.label, chosen.name);
+    let sft_settings = load_sft_settings(settings);
+    let sft_output = PathBuf::from(sft_settings.output.trim());
+    let search_dirs = inference_adapter_search_dirs(
+        Path::new(&settings.output),
+        (!sft_output.as_os_str().is_empty()).then_some(sft_output.as_path()),
+    );
+    let mut fine_tuned: Vec<FineTunedInferenceChoice> = Vec::new();
+    for adapter_candidate in collect_adapter_candidates(&search_dirs) {
+        'find_base: for run in &runs {
+            for entry in run.checkpoints.iter().rev() {
+                let candidate_checkpoint = run.path.join(&entry.name);
+                let Some(base_sha) = checkpoint_model_sha256(&candidate_checkpoint) else {
+                    continue;
+                };
+                if adapter_candidate
+                    .metadata
+                    .validate_base_identity(&base_sha, Some(tokenizer_sha256))
+                    .is_ok()
+                {
+                    fine_tuned.push(FineTunedInferenceChoice {
+                        adapter: adapter_candidate,
+                        checkpoint_path: candidate_checkpoint,
+                        checkpoint_label: format!("{} / {}", run.label, entry.name),
+                        run_label: run.label.clone(),
+                    });
+                    break 'find_base;
+                }
+            }
+        }
+    }
+
+    let mut selected_checkpoint_path: Option<PathBuf> = None;
+    let mut checkpoint_label = String::new();
+    let mut selected_run_label = String::new();
+    let mut pre_selected_adapter: Option<InferenceAdapterCandidate> = None;
+    if !fine_tuned.is_empty() {
+        let mut model_rows = fine_tuned
+            .iter()
+            .map(|choice| {
+                format!(
+                    "Fine-tuned: {}    LoRA step {}    on {}    {} params    rank {}",
+                    choice.adapter.path.display(),
+                    choice.adapter.step,
+                    choice.checkpoint_label,
+                    fmt(choice.adapter.metadata.parameter_count as u64),
+                    choice.adapter.metadata.lora.rank
+                )
+            })
+            .collect::<Vec<_>>();
+        model_rows.push("Base model only (choose run and checkpoint)".into());
+        let Some(selection) =
+            choose_inference_item(terminal, "INFERENCE PLAYGROUND · SELECT MODEL", &model_rows)?
+        else {
+            return Ok(());
+        };
+        if selection < fine_tuned.len() {
+            let choice = fine_tuned.swap_remove(selection);
+            selected_checkpoint_path = Some(choice.checkpoint_path);
+            checkpoint_label = choice.checkpoint_label;
+            selected_run_label = choice.run_label;
+            pre_selected_adapter = Some(choice.adapter);
+        }
+    }
+    if selected_checkpoint_path.is_none() {
+        let run_rows = runs
+            .iter()
+            .map(|run| {
+                let best = run
+                    .checkpoints
+                    .iter()
+                    .find(|c| c.is_best)
+                    .map(|c| format!("BEST step {}", c.step))
+                    .unwrap_or_else(|| "BEST unavailable".into());
+                let adapter_count = fine_tuned
+                    .iter()
+                    .filter(|choice| choice.run_label == run.label)
+                    .count();
+                let adapter_note = if adapter_count > 0 {
+                    format!("    Fine-tuned models: {}", adapter_count)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}    {} checkpoints    {}    {}{}",
+                    run.label,
+                    run.checkpoints.len(),
+                    best,
+                    run.path.display(),
+                    adapter_note
+                )
+            })
+            .collect::<Vec<_>>();
+        let Some(run_index) = choose_inference_item(
+            terminal,
+            "INFERENCE PLAYGROUND · SELECT TRAINING RUN",
+            &run_rows,
+        )?
+        else {
+            return Ok(());
+        };
+        let run = &runs[run_index];
+        let ordered_checkpoints = run.checkpoints.iter().rev().collect::<Vec<_>>();
+        let checkpoint_rows = ordered_checkpoints
+            .iter()
+            .map(|entry| {
+                let entry_path = run.path.join(&entry.name);
+                let adapter_count = checkpoint_model_sha256(&entry_path)
+                    .map(|base_sha| {
+                        discover_compatible_adapters(
+                            &search_dirs,
+                            &base_sha,
+                            Some(tokenizer_sha256),
+                        )
+                        .len()
+                    })
+                    .unwrap_or(0);
+                let adapter_note = if adapter_count > 0 {
+                    format!("    Fine-tuned: {}", adapter_count)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}    {}{}{}",
+                    entry.name,
+                    human_bytes(entry.size_bytes),
+                    if entry.is_best { "    BEST" } else { "" },
+                    adapter_note
+                )
+            })
+            .collect::<Vec<_>>();
+        let Some(checkpoint_index) = choose_inference_item(
+            terminal,
+            "INFERENCE PLAYGROUND · SELECT CHECKPOINT",
+            &checkpoint_rows,
+        )?
+        else {
+            return Ok(());
+        };
+        let chosen = ordered_checkpoints[checkpoint_index];
+        selected_checkpoint_path = Some(run.path.join(&chosen.name));
+        checkpoint_label = format!("{} / {}", run.label, chosen.name);
+        selected_run_label = run.label.clone();
+    }
+    let checkpoint_path = selected_checkpoint_path.expect("checkpoint path was selected");
 
     terminal
         .draw(|frame| {
@@ -1246,33 +2571,195 @@ fn inference_playground(
     {
         return Err("dataset tokenizer special-token IDs do not match the checkpoint".into());
     }
+    let mut loaded_adapter = None;
+    let mut adapter_label = "none (base only)".to_owned();
+    if let Some(candidate) = pre_selected_adapter {
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                frame.render_widget(Clear, area);
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "Loading LoRA adapter {} onto CUDA device 0...",
+                        candidate.path.display()
+                    ))
+                    .block(
+                        Block::default()
+                            .title(" OCTOX INFERENCE ")
+                            .borders(Borders::ALL),
+                    ),
+                    area,
+                );
+            })
+            .map_err(|e| e.to_string())?;
+        let (adapter, metadata) =
+            load_adapter_for_checkpoint(&checkpoint, &candidate.path, &device)
+                .map_err(|e| e.to_string())?;
+        adapter_label = format!(
+            "{} ({} params, step {})",
+            candidate.path.display(),
+            fmt(metadata.parameter_count as u64),
+            candidate.step
+        );
+        loaded_adapter = Some(adapter.valid());
+    }
     let mut transcript = format!(
-        "Loaded {}\nRun: {}\nModel tensors: {}\nGreedy decoding; max context: {} tokens.\n\n",
+        "Loaded {}\nRun: {}\nAdapter: {}\nModel tensors: {}\nGreedy decoding; max context: {} tokens.\n\n",
         checkpoint.checkpoint_identity,
-        run.label,
+        selected_run_label,
+        adapter_label,
         checkpoint.model_parameter_tensor_count,
         checkpoint.run.sequence_length
     );
     let mut input = String::new();
-    let mut status =
-        "Inference ready. This is raw causal generation, not instruction-tuned chat.".to_string();
+    let mut scroll_offset: u16 = 0;
+    let mut auto_scroll = true;
+    let mut last_max_scroll: usize = 0;
+    let mut last_page_size: usize = 10;
+    let mut status = if loaded_adapter.is_some() {
+        "Inference ready with base + LoRA adapter. Use Alpaca-style prompts for SFT responses."
+            .to_string()
+    } else {
+        "Inference ready with base only (no adapter).".to_string()
+    };
+    let _mouse_pause = MouseCapturePause::enter();
+    let mut hits = ScreenHits::default();
+    let mut focus = Focus::Content;
     loop {
         terminal
             .draw(|frame| {
-                render_inference_playground(frame, &checkpoint_label, &transcript, &input, &status)
+                let (max_scroll, page_size) = transcript_scroll_bounds(frame.area(), &transcript);
+                last_max_scroll = max_scroll;
+                last_page_size = page_size;
+                if auto_scroll {
+                    scroll_offset = max_scroll.min(u16::MAX as usize) as u16;
+                } else {
+                    scroll_offset = (scroll_offset as usize)
+                        .min(max_scroll)
+                        .min(u16::MAX as usize) as u16;
+                }
+                hits = render_inference_playground(
+                    frame,
+                    &checkpoint_label,
+                    &transcript,
+                    &input,
+                    &status,
+                    scroll_offset,
+                    auto_scroll,
+                    focus,
+                );
             })
             .map_err(|e| e.to_string())?;
         if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
             continue;
         }
-        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else {
+        let event = event::read().map_err(|e| e.to_string())?;
+        let key_code = if let Some((column, row)) = mouse_left_click(&event) {
+            match hits.button_hit_at(column, row) {
+                Some((button_index, "generate")) => {
+                    focus = Focus::Button(button_index);
+                    Some(KeyCode::Enter)
+                }
+                Some((button_index, "back")) => {
+                    focus = Focus::Button(button_index);
+                    Some(KeyCode::Esc)
+                }
+                _ => continue,
+            }
+        } else if let Some(delta) = mouse_wheel_delta(&event) {
+            if delta < 0 {
+                auto_scroll = false;
+                scroll_offset = scroll_offset.saturating_sub(1);
+            } else {
+                let next = (scroll_offset as usize)
+                    .saturating_add(1)
+                    .min(last_max_scroll);
+                scroll_offset = next.min(u16::MAX as usize) as u16;
+                auto_scroll = next >= last_max_scroll;
+            }
+            continue;
+        } else if let Event::Key(key) = event {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            let button_count = hits.buttons.len();
+            match key.code {
+                KeyCode::Tab => {
+                    focus = focus_next(focus, button_count, true);
+                    continue;
+                }
+                KeyCode::BackTab => {
+                    focus = focus_prev(focus, button_count, true);
+                    continue;
+                }
+                KeyCode::Left if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(focus, button_count, -1);
+                    continue;
+                }
+                KeyCode::Right if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(focus, button_count, 1);
+                    continue;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if matches!(focus, Focus::Button(_)) => {
+                    match focus_index(focus)
+                        .and_then(|index| hits.buttons.get(index))
+                        .map(|button| button.action)
+                    {
+                        Some("generate") => Some(KeyCode::Enter),
+                        Some("back") => Some(KeyCode::Esc),
+                        _ => continue,
+                    }
+                }
+                KeyCode::Char(ch)
+                    if focus == Focus::Content
+                        && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    input.push(ch);
+                    continue;
+                }
+                KeyCode::Backspace if focus != Focus::Content => continue,
+                other => Some(other),
+            }
+        } else {
             continue;
         };
-        if key.kind != KeyEventKind::Press {
+        let Some(key_code) = key_code else {
             continue;
-        }
-        match key.code {
+        };
+        match key_code {
             KeyCode::Esc => break,
+            KeyCode::Up => {
+                auto_scroll = false;
+                scroll_offset = scroll_offset.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let next = (scroll_offset as usize)
+                    .saturating_add(1)
+                    .min(last_max_scroll);
+                scroll_offset = next.min(u16::MAX as usize) as u16;
+                auto_scroll = next >= last_max_scroll;
+            }
+            KeyCode::PageUp => {
+                auto_scroll = false;
+                scroll_offset = (scroll_offset as usize)
+                    .saturating_sub(last_page_size.max(1))
+                    .min(u16::MAX as usize) as u16;
+            }
+            KeyCode::PageDown => {
+                let next = (scroll_offset as usize)
+                    .saturating_add(last_page_size.max(1))
+                    .min(last_max_scroll);
+                scroll_offset = next.min(u16::MAX as usize) as u16;
+                auto_scroll = next >= last_max_scroll;
+            }
+            KeyCode::Home => {
+                auto_scroll = false;
+                scroll_offset = 0;
+            }
+            KeyCode::End => {
+                auto_scroll = true;
+                scroll_offset = last_max_scroll.min(u16::MAX as usize) as u16;
+            }
             KeyCode::Backspace => {
                 input.pop();
             }
@@ -1298,19 +2785,29 @@ fn inference_playground(
                 }
                 let max_new_tokens = available.min(48);
                 status = format!("Generating up to {max_new_tokens} tokens...");
+                auto_scroll = true;
                 terminal
                     .draw(|frame| {
-                        render_inference_playground(
+                        let (max_scroll, page_size) =
+                            transcript_scroll_bounds(frame.area(), &transcript);
+                        last_max_scroll = max_scroll;
+                        last_page_size = page_size;
+                        scroll_offset = max_scroll.min(u16::MAX as usize) as u16;
+                        let _ = render_inference_playground(
                             frame,
                             &checkpoint_label,
                             &transcript,
                             &input,
                             &status,
-                        )
+                            scroll_offset,
+                            auto_scroll,
+                            focus,
+                        );
                     })
                     .map_err(|e| e.to_string())?;
-                match greedy_generate(
+                match greedy_generate_with_adapter(
                     &checkpoint.model,
+                    loaded_adapter.as_ref(),
                     &tokenizer,
                     &prompt,
                     max_new_tokens,
@@ -1330,26 +2827,2687 @@ fn inference_playground(
                         } else {
                             "\n\n"
                         });
+                        auto_scroll = true;
                         status = format!("Generated {} tokens.", generation.token_ids.len());
                     }
                     Err(error) => status = format!("Generation failed: {error}"),
                 }
             }
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => input.push(ch),
             _ => {}
         }
     }
     Ok(())
 }
 
-fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str) {
+fn sft_settings_path() -> PathBuf {
+    Path::new("target").join("octox_tui_sft.json")
+}
+
+fn load_sft_settings(main: &Settings) -> SftSettings {
+    if let Ok(raw) = fs::read_to_string(sft_settings_path()) {
+        if let Ok(settings) = serde_json::from_str::<SftSettings>(&raw) {
+            return settings;
+        }
+    }
+    let mut settings = SftSettings::default();
+    if !main.output.trim().is_empty() {
+        settings.base_checkpoint = main.output.trim().to_owned();
+        settings.output = format!("{}_sft", main.output.trim());
+    }
+    let tokenizer = Path::new(&main.data).join("tokenizer.json");
+    if tokenizer.is_file() {
+        settings.tokenizer = tokenizer.display().to_string();
+    }
+    settings
+}
+
+fn save_sft_settings(settings: &SftSettings) -> Result<(), String> {
+    fs::create_dir_all("target").map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+    fs::write(sft_settings_path(), bytes).map_err(|e| e.to_string())
+}
+
+fn sft_setting_rows(settings: &SftSettings) -> Vec<(&'static str, String)> {
+    vec![
+        ("Base checkpoint", settings.base_checkpoint.clone()),
+        ("Tokenizer", settings.tokenizer.clone()),
+        ("Training JSONL", settings.data.clone()),
+        ("Validation JSONL", settings.validation_data.clone()),
+        ("Validation every", settings.validation_interval.to_string()),
+        (
+            "Validation batches",
+            if settings.validation_batches == 0 {
+                "Full split".into()
+            } else {
+                settings.validation_batches.to_string()
+            },
+        ),
+        ("Output directory", settings.output.clone()),
+        ("Resume adapter", settings.resume.clone()),
+        ("Max steps", settings.max_steps.to_string()),
+        ("Batch size", settings.batch_size.to_string()),
+        ("Max sequence length", settings.max_seq_len.to_string()),
+        ("Learning rate", settings.learning_rate.to_string()),
+        ("Weight decay", settings.weight_decay.to_string()),
+        ("Beta2", settings.beta_2.to_string()),
+        ("Gradient clip", settings.grad_clip.to_string()),
+        ("Random seed", settings.seed.to_string()),
+        ("Save every", settings.save_every.to_string()),
+        ("Log every", settings.log_every.to_string()),
+        ("LoRA rank", settings.lora_rank.to_string()),
+        ("LoRA alpha", settings.lora_alpha.to_string()),
+        ("LoRA dropout", settings.lora_dropout.to_string()),
+        ("LoRA targets", settings.lora_targets.clone()),
+        ("LoRA layers", settings.lora_layers.clone()),
+        ("MoE aux-loss", settings.moe_aux_loss.to_string()),
+        (
+            "Micro-batch",
+            if settings.micro_batch_size == 0 {
+                "Auto".into()
+            } else {
+                settings.micro_batch_size.to_string()
+            },
+        ),
+        (
+            "Gradient checkpointing",
+            settings.gradient_checkpointing.to_string(),
+        ),
+        ("DPO preferences JSONL", settings.dpo_data.clone()),
+        ("DPO output directory", settings.dpo_output.clone()),
+        (
+            "DPO init adapter",
+            if settings.dpo_init_adapter.trim().is_empty() {
+                "Auto (latest SFT adapter)".into()
+            } else {
+                settings.dpo_init_adapter.clone()
+            },
+        ),
+        ("DPO max steps", settings.dpo_max_steps.to_string()),
+        ("DPO resume", settings.dpo_resume.clone()),
+        ("DPO batch size", settings.dpo_batch_size.to_string()),
+        (
+            "DPO max sequence length",
+            if settings.dpo_max_seq_len == 0 {
+                "Model max".into()
+            } else {
+                settings.dpo_max_seq_len.to_string()
+            },
+        ),
+        ("DPO learning rate", settings.dpo_learning_rate.to_string()),
+        ("DPO beta", settings.dpo_beta.to_string()),
+        ("DPO save every", settings.dpo_save_every.to_string()),
+        ("DPO log every", settings.dpo_log_every.to_string()),
+    ]
+}
+
+fn sft_setting_groups() -> [SettingsGroup; 4] {
+    [
+        SettingsGroup {
+            title: "Data & Paths",
+            summary: "Base checkpoint, tokenizer, JSONL files, output, resume",
+            indices: &[0, 1, 2, 3, 6, 7],
+        },
+        SettingsGroup {
+            title: "Training",
+            summary: "Steps, batch, sequence, optimizer, validation, saving",
+            indices: &[4, 5, 8, 9, 24, 25, 10, 11, 12, 23, 13, 14, 15, 16, 17],
+        },
+        SettingsGroup {
+            title: "LoRA",
+            summary: "Shared rank, alpha, dropout, target projections and layers",
+            indices: &[18, 19, 20, 21, 22],
+        },
+        SettingsGroup {
+            title: "DPO",
+            summary: "Preferences, SFT adapter chain, beta, steps and output",
+            indices: &[26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36],
+        },
+    ]
+}
+
+fn sft_setting_help(index: usize) -> SettingHelp {
+    let (description, expected) = match index {
+        0 => (
+            "Base training run / checkpoint directory the LoRA adapter is attached to.",
+            "Directory with run.json, e.g. target/octox_run",
+        ),
+        1 => (
+            "Tokenizer JSON file matching the base checkpoint.",
+            "Path to tokenizer.json",
+        ),
+        2 => (
+            "Instruction/response training file in JSONL format.",
+            "Path to .jsonl, e.g. data/sft_train.jsonl",
+        ),
+        3 => (
+            "Optional validation JSONL file; leave empty to skip validation.",
+            "Path to .jsonl or empty",
+        ),
+        4 => (
+            "Run SFT validation every N optimizer steps.",
+            "Positive integer steps, e.g. 100",
+        ),
+        5 => (
+            "Number of validation batches; 0 evaluates the full split.",
+            "Integer >= 0 (0 = full split)",
+        ),
+        6 => (
+            "Folder where SFT adapters, logs and summaries are saved.",
+            "Directory path, e.g. target/octox_sft",
+        ),
+        7 => (
+            "Optional adapter directory to continue training from.",
+            "Path to adapter-NNNNNN or empty",
+        ),
+        8 => (
+            "Total number of optimizer steps for this SFT run.",
+            "Positive integer, e.g. 100",
+        ),
+        9 => (
+            "Effective batch size; micro-batches are accumulated to this before each optimizer step.",
+            "Positive integer, e.g. 4",
+        ),
+        10 => (
+            "Maximum tokens per training example; 0 uses the base model sequence length.",
+            "Integer 0 or 3..=model max, e.g. 0 or 512",
+        ),
+        11 => (
+            "Peak AdamW learning rate for the LoRA adapter.",
+            "Positive decimal, e.g. 0.0002",
+        ),
+        12 => (
+            "AdamW weight decay applied to LoRA parameters.",
+            "Non-negative decimal, e.g. 0.0",
+        ),
+        13 => (
+            "AdamW second-moment decay (beta2).",
+            "Decimal between 0 and 1, e.g. 0.999",
+        ),
+        14 => (
+            "Global gradient norm clipping threshold.",
+            "Positive decimal, e.g. 1.0",
+        ),
+        15 => (
+            "Seed for sampling and adapter initialization.",
+            "Unsigned integer, e.g. 42",
+        ),
+        16 => (
+            "Save a new adapter checkpoint every N optimizer steps.",
+            "Positive integer, e.g. 100",
+        ),
+        17 => (
+            "Append a metrics row every N optimizer steps.",
+            "Positive integer, e.g. 10",
+        ),
+        18 => (
+            "Low-rank dimension of the LoRA adapter.",
+            "Positive integer, e.g. 8",
+        ),
+        19 => (
+            "LoRA scaling numerator (applied scale is alpha / rank).",
+            "Non-negative decimal, e.g. 16.0",
+        ),
+        20 => (
+            "Dropout probability applied to LoRA activations.",
+            "Decimal in [0,1), e.g. 0.05",
+        ),
+        21 => (
+            "Projection names to adapt: all, or comma-separated names.",
+            "Text: all or qkv,o,ffn_up,ffn_down",
+        ),
+        22 => (
+            "Layer indices to adapt: all, or comma-separated indices.",
+            "Text: all or 0,1,2,3",
+        ),
+        23 => (
+            "Auxiliary load-balancing loss coefficient for MoE layers in the base model (0.0 disables it).",
+            "Non-negative decimal, e.g. 0.0 or 0.01",
+        ),
+        24 => (
+            "Examples processed per forward/backward micro-batch; 0 selects automatically up to Batch size.",
+            "Integer 0..=Batch size (0 = auto)",
+        ),
+        25 => (
+            "Recompute layer activations during backward to reduce VRAM at the cost of speed.",
+            "true/false (or on/off)",
+        ),
+        26 => (
+            "Preference JSONL for DPO with prompt, chosen and rejected fields.",
+            "Path to .jsonl, e.g. data/dpo_preferences.jsonl",
+        ),
+        27 => (
+            "Folder where DPO checkpoints, metrics and dpo_run.json are saved.",
+            "Directory path, e.g. target/octox_sft_dpo",
+        ),
+        28 => (
+            "Initial LoRA adapter for DPO training; leave blank to use the latest adapter from the SFT output directory. It also becomes the frozen DPO reference.",
+            "Path to adapter-NNNNNN or empty for latest SFT adapter",
+        ),
+        29 => (
+            "Total optimizer steps for this DPO run.",
+            "Positive integer, e.g. 100",
+        ),
+        30 => (
+            "Optional dpo-NNNNNN directory to resume DPO training from.",
+            "Path to dpo-NNNNNN or empty",
+        ),
+        31 => (
+            "Preference pairs per DPO optimizer step.",
+            "Positive integer, e.g. 4",
+        ),
+        32 => (
+            "Maximum tokens per preference pair; 0 uses the base model sequence length.",
+            "Integer 0 or 3..=model max, e.g. 0 or 512",
+        ),
+        33 => (
+            "AdamW learning rate for DPO.",
+            "Positive decimal, e.g. 0.00005",
+        ),
+        34 => (
+            "DPO temperature beta (higher keeps policy closer to the reference).",
+            "Positive decimal, e.g. 0.1",
+        ),
+        35 => (
+            "Save a DPO checkpoint every N optimizer steps; latest two are kept.",
+            "Positive integer, e.g. 50",
+        ),
+        36 => (
+            "Append a DPO metrics row every N optimizer steps.",
+            "Positive integer, e.g. 1",
+        ),
+        _ => ("No description available.", "Enter a valid value"),
+    };
+    SettingHelp {
+        description,
+        expected,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TextEditor {
+    chars: Vec<char>,
+    cursor: usize,
+}
+
+impl TextEditor {
+    fn new(text: &str) -> Self {
+        let chars: Vec<char> = text.chars().collect();
+        let cursor = chars.len();
+        Self { chars, cursor }
+    }
+
+    fn text(&self) -> String {
+        self.chars.iter().collect()
+    }
+
+    fn insert(&mut self, ch: char) {
+        self.chars.insert(self.cursor, ch);
+        self.cursor += 1;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.chars.remove(self.cursor - 1);
+            self.cursor -= 1;
+        }
+    }
+
+    fn delete(&mut self) {
+        if self.cursor < self.chars.len() {
+            self.chars.remove(self.cursor);
+        }
+    }
+
+    fn left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    fn right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.chars.len());
+    }
+
+    fn home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn end(&mut self) {
+        self.cursor = self.chars.len();
+    }
+
+    fn clear(&mut self) {
+        self.chars.clear();
+        self.cursor = 0;
+    }
+
+    fn delete_word_back(&mut self) {
+        while self.cursor > 0 && self.chars[self.cursor - 1].is_whitespace() {
+            self.chars.remove(self.cursor - 1);
+            self.cursor -= 1;
+        }
+        while self.cursor > 0 && !self.chars[self.cursor - 1].is_whitespace() {
+            self.chars.remove(self.cursor - 1);
+            self.cursor -= 1;
+        }
+    }
+}
+
+fn edit_value_modal(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    label: &str,
+    initial: &str,
+    expected: &str,
+) -> io::Result<Option<String>> {
+    let mut editor = TextEditor::new(initial);
+    let mut hits = ScreenHits::default();
+    let mut focus = Focus::Content;
+    terminal.show_cursor()?;
+    let result = (|| -> io::Result<Option<String>> {
+        loop {
+            terminal.draw(|frame| {
+                let area = centered_rect(78, 11, frame.area());
+                frame.render_widget(Clear, area);
+                let block = Block::default()
+                    .title(Span::styled(
+                        format!(" Edit {label} "),
+                        Style::default()
+                            .fg(ACCENT_RED_BRIGHT)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(if focus == Focus::Content {
+                        ACCENT_RED_BRIGHT
+                    } else {
+                        ACCENT_RED
+                    }))
+                    .style(Style::default().fg(FG_WHITE));
+                let inner = block.inner(area);
+                frame.render_widget(block, area);
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(1),
+                        Constraint::Min(2),
+                        Constraint::Length(3),
+                    ])
+                    .split(inner);
+                let width = chunks[0].width.max(1) as usize;
+                let scroll = (editor.cursor + 1).saturating_sub(width);
+                let visible: String = editor
+                    .chars
+                    .iter()
+                    .skip(scroll)
+                    .take(width)
+                    .collect();
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        visible,
+                        Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+                    ))),
+                    chunks[0],
+                );
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(vec![
+                            Span::styled("Expected: ", Style::default().fg(ACCENT_RED_BRIGHT)),
+                            Span::styled(expected, Style::default().fg(FG_GRAY)),
+                        ]),
+                        Line::from(Span::styled(
+                            "←/→ Move cursor  Home/End  Backspace/Delete  Ctrl+W delete word  Enter Apply  Esc Cancel",
+                            Style::default().fg(FG_MUTED),
+                        )),
+                    ])
+                    .wrap(Wrap { trim: false }),
+                    chunks[1],
+                );
+                if focus == Focus::Content {
+                    let cursor_x = chunks[0]
+                        .x
+                        .saturating_add((editor.cursor - scroll).min(width.saturating_sub(1)) as u16);
+                    frame.set_cursor_position((cursor_x, chunks[0].y));
+                }
+                hits.buttons = render_button_bar(
+                    frame,
+                    chunks[2],
+                    &[("apply", "Apply (Enter)"), ("cancel", "Cancel (Esc)")],
+                    focus_index(focus),
+                );
+            })?;
+            let event = event::read()?;
+            if let Some((column, row)) = mouse_left_click(&event) {
+                if let Some((button_index, action)) = hits.button_hit_at(column, row) {
+                    focus = Focus::Button(button_index);
+                    match action {
+                        "apply" => return Ok(Some(editor.text())),
+                        "cancel" => return Ok(None),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            let Event::Key(key) = event else {
+                continue;
+            };
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            let button_count = hits.buttons.len();
+            match key.code {
+                KeyCode::Tab => {
+                    focus = focus_next(focus, button_count, true);
+                }
+                KeyCode::BackTab => {
+                    focus = focus_prev(focus, button_count, true);
+                }
+                KeyCode::Left if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(focus, button_count, -1);
+                }
+                KeyCode::Right if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(focus, button_count, 1);
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if matches!(focus, Focus::Button(_)) => {
+                    match focus_index(focus)
+                        .and_then(|index| hits.buttons.get(index))
+                        .map(|button| button.action)
+                    {
+                        Some("apply") => return Ok(Some(editor.text())),
+                        Some("cancel") => return Ok(None),
+                        _ => {}
+                    }
+                }
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Enter => return Ok(Some(editor.text())),
+                KeyCode::Left if focus == Focus::Content => editor.left(),
+                KeyCode::Right if focus == Focus::Content => editor.right(),
+                KeyCode::Home if focus == Focus::Content => editor.home(),
+                KeyCode::End if focus == Focus::Content => editor.end(),
+                KeyCode::Backspace if focus == Focus::Content => editor.backspace(),
+                KeyCode::Delete if focus == Focus::Content => editor.delete(),
+                KeyCode::Char('u') | KeyCode::Char('U')
+                    if focus == Focus::Content && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    editor.clear();
+                }
+                KeyCode::Char('w') | KeyCode::Char('W')
+                    if focus == Focus::Content && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    editor.delete_word_back();
+                }
+                KeyCode::Char(ch)
+                    if focus == Focus::Content
+                        && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    editor.insert(ch);
+                }
+                _ => {}
+            }
+        }
+    })();
+    let _ = terminal.hide_cursor();
+    result
+}
+fn validate_lora_values(settings: &SftSettings) -> Result<(), String> {
+    if settings.lora_rank == 0 {
+        return Err("LoRA rank must be positive".into());
+    }
+    if !settings.lora_alpha.is_finite() || settings.lora_alpha < 0.0 {
+        return Err("LoRA alpha must be finite and nonnegative".into());
+    }
+    if !settings.lora_dropout.is_finite() || !(0.0..1.0).contains(&settings.lora_dropout) {
+        return Err("LoRA dropout must be in [0, 1)".into());
+    }
+    if settings.lora_targets.trim().is_empty() {
+        return Err("LoRA targets cannot be empty".into());
+    }
+    LoraConfig::parse_targets(&[settings.lora_targets.trim().to_owned()])?;
+    let lora_layers = settings.lora_layers.trim();
+    if lora_layers.is_empty() {
+        return Err("LoRA layers cannot be empty; use 'all' for all layers".into());
+    }
+    if !lora_layers.eq_ignore_ascii_case("all") {
+        LoraConfig::parse_layers(lora_layers)?;
+    }
+    Ok(())
+}
+
+fn validate_sft_values(settings: &SftSettings) -> Result<(), String> {
+    if settings.validation_interval == 0 {
+        return Err("Validation every must be positive".into());
+    }
+    if settings.max_steps == 0 {
+        return Err("Max steps must be positive".into());
+    }
+    if settings.batch_size == 0 {
+        return Err("Batch size must be positive".into());
+    }
+    if settings.micro_batch_size > settings.batch_size {
+        return Err(format!(
+            "Micro-batch must be 0 (auto) or at most Batch size ({})",
+            settings.batch_size
+        ));
+    }
+    if settings.max_seq_len != 0 && settings.max_seq_len < 3 {
+        return Err("Max sequence length must be 0 (model default) or at least 3".into());
+    }
+    if !settings.learning_rate.is_finite() || settings.learning_rate <= 0.0 {
+        return Err("Learning rate must be finite and positive".into());
+    }
+    if !settings.weight_decay.is_finite() || settings.weight_decay < 0.0 {
+        return Err("Weight decay must be finite and nonnegative".into());
+    }
+    if !settings.beta_2.is_finite() || !(0.0..1.0).contains(&settings.beta_2) {
+        return Err("Beta2 must be in [0, 1)".into());
+    }
+    if !settings.grad_clip.is_finite() || settings.grad_clip <= 0.0 {
+        return Err("Gradient clip must be finite and positive".into());
+    }
+    if settings.save_every == 0 || settings.log_every == 0 {
+        return Err("Save every and Log every must be positive".into());
+    }
+    if !settings.moe_aux_loss.is_finite() || settings.moe_aux_loss < 0.0 {
+        return Err("MoE aux-loss must be finite and nonnegative".into());
+    }
+    validate_lora_values(settings)
+}
+
+fn validate_dpo_values(settings: &SftSettings) -> Result<(), String> {
+    if settings.dpo_max_steps == 0 {
+        return Err("DPO max steps must be positive".into());
+    }
+    if settings.dpo_batch_size == 0 {
+        return Err("DPO batch size must be positive".into());
+    }
+    if settings.dpo_max_seq_len != 0 && settings.dpo_max_seq_len < 3 {
+        return Err("DPO max sequence length must be 0 (model default) or at least 3".into());
+    }
+    if !settings.dpo_learning_rate.is_finite() || settings.dpo_learning_rate <= 0.0 {
+        return Err("DPO learning rate must be finite and positive".into());
+    }
+    if !settings.dpo_beta.is_finite() || settings.dpo_beta <= 0.0 {
+        return Err("DPO beta must be finite and positive".into());
+    }
+    if settings.dpo_save_every == 0 || settings.dpo_log_every == 0 {
+        return Err("DPO save every and log every must be positive".into());
+    }
+    Ok(())
+}
+
+fn validate_sft_settings(settings: &SftSettings) -> Result<(), String> {
+    if settings.base_checkpoint.trim().is_empty() {
+        return Err("set Base checkpoint first".into());
+    }
+    if settings.tokenizer.trim().is_empty() {
+        return Err("set Tokenizer first".into());
+    }
+    if settings.data.trim().is_empty() {
+        return Err("set Training JSONL first".into());
+    }
+    if settings.output.trim().is_empty() {
+        return Err("set Output directory first".into());
+    }
+    validate_sft_values(settings)
+}
+
+fn validate_dpo_settings(settings: &SftSettings) -> Result<(), String> {
+    if settings.base_checkpoint.trim().is_empty() {
+        return Err("set Base checkpoint first".into());
+    }
+    if settings.tokenizer.trim().is_empty() {
+        return Err("set Tokenizer first".into());
+    }
+    if settings.dpo_data.trim().is_empty() {
+        return Err("set DPO preferences JSONL first".into());
+    }
+    if settings.dpo_output.trim().is_empty() {
+        return Err("set DPO output directory first".into());
+    }
+    validate_dpo_values(settings)?;
+    validate_lora_values(settings)
+}
+
+fn sft_lora_config(settings: &SftSettings) -> Result<LoraConfig, String> {
+    let lora = LoraConfig {
+        rank: settings.lora_rank,
+        alpha: settings.lora_alpha,
+        dropout: settings.lora_dropout,
+        target_modules: LoraConfig::parse_targets(&[settings.lora_targets.trim().to_owned()])?,
+        target_layers: if settings.lora_layers.trim().eq_ignore_ascii_case("all") {
+            None
+        } else {
+            Some(LoraConfig::parse_layers(settings.lora_layers.trim())?)
+        },
+    };
+    lora.validate()?;
+    Ok(lora)
+}
+
+fn apply_sft_setting_value(
+    settings: &mut SftSettings,
+    index: usize,
+    trimmed: &str,
+) -> Result<(), String> {
+    let mut candidate = settings.clone();
+    let parse_usize = |name: &str| -> Result<usize, String> {
+        trimmed
+            .parse::<usize>()
+            .map_err(|_| format!("{name} must be a non-negative integer, got '{trimmed}'."))
+    };
+    let parse_f64 = |name: &str| -> Result<f64, String> {
+        trimmed
+            .parse::<f64>()
+            .map_err(|_| format!("{name} must be a decimal number, got '{trimmed}'."))
+    };
+    let parse_f32 = |name: &str| -> Result<f32, String> {
+        trimmed
+            .parse::<f32>()
+            .map_err(|_| format!("{name} must be a decimal number, got '{trimmed}'."))
+    };
+    match index {
+        0 => {
+            if trimmed.is_empty() {
+                return Err("Base checkpoint cannot be empty.".into());
+            }
+            candidate.base_checkpoint = trimmed.to_owned();
+        }
+        1 => {
+            if trimmed.is_empty() {
+                return Err("Tokenizer cannot be empty.".into());
+            }
+            candidate.tokenizer = trimmed.to_owned();
+        }
+        2 => {
+            if trimmed.is_empty() {
+                return Err("Training JSONL cannot be empty.".into());
+            }
+            candidate.data = trimmed.to_owned();
+        }
+        3 => candidate.validation_data = trimmed.to_owned(),
+        4 => candidate.validation_interval = parse_usize("Validation every")?,
+        5 => candidate.validation_batches = parse_usize("Validation batches")?,
+        6 => {
+            if trimmed.is_empty() {
+                return Err("Output directory cannot be empty.".into());
+            }
+            candidate.output = trimmed.to_owned();
+        }
+        7 => candidate.resume = trimmed.to_owned(),
+        8 => candidate.max_steps = parse_usize("Max steps")?,
+        9 => candidate.batch_size = parse_usize("Batch size")?,
+        10 => candidate.max_seq_len = parse_usize("Max sequence length")?,
+        11 => candidate.learning_rate = parse_f64("Learning rate")?,
+        12 => candidate.weight_decay = parse_f32("Weight decay")?,
+        13 => candidate.beta_2 = parse_f32("Beta2")?,
+        14 => candidate.grad_clip = parse_f32("Gradient clip")?,
+        15 => {
+            candidate.seed = trimmed.parse::<u64>().map_err(|_| {
+                format!("Random seed must be a non-negative integer, got '{trimmed}'.")
+            })?
+        }
+        16 => candidate.save_every = parse_usize("Save every")?,
+        17 => candidate.log_every = parse_usize("Log every")?,
+        18 => candidate.lora_rank = parse_usize("LoRA rank")?,
+        19 => candidate.lora_alpha = parse_f32("LoRA alpha")?,
+        20 => candidate.lora_dropout = parse_f64("LoRA dropout")?,
+        21 => {
+            if trimmed.is_empty() {
+                return Err("LoRA targets cannot be empty.".into());
+            }
+            candidate.lora_targets = trimmed.to_owned();
+        }
+        22 => {
+            if trimmed.is_empty() {
+                return Err("LoRA layers cannot be empty; use 'all' for all layers.".into());
+            }
+            candidate.lora_layers = trimmed.to_owned();
+        }
+        23 => candidate.moe_aux_loss = parse_f32("MoE aux-loss")?,
+        24 => candidate.micro_batch_size = parse_usize("Micro-batch")?,
+        25 => {
+            candidate.gradient_checkpointing = match trimmed.to_ascii_lowercase().as_str() {
+                "true" | "on" | "yes" | "1" => true,
+                "false" | "off" | "no" | "0" => false,
+                _ => {
+                    return Err(
+                        "Gradient checkpointing must be true/false (or on/off).".into()
+                    );
+                }
+            }
+        }
+        26 => {
+            if trimmed.is_empty() {
+                return Err("DPO preferences JSONL cannot be empty.".into());
+            }
+            candidate.dpo_data = trimmed.to_owned();
+        }
+        27 => {
+            if trimmed.is_empty() {
+                return Err("DPO output directory cannot be empty.".into());
+            }
+            candidate.dpo_output = trimmed.to_owned();
+        }
+        28 => candidate.dpo_init_adapter = trimmed.to_owned(),
+        29 => candidate.dpo_max_steps = parse_usize("DPO max steps")?,
+        30 => candidate.dpo_resume = trimmed.to_owned(),
+        31 => candidate.dpo_batch_size = parse_usize("DPO batch size")?,
+        32 => candidate.dpo_max_seq_len = parse_usize("DPO max sequence length")?,
+        33 => candidate.dpo_learning_rate = parse_f64("DPO learning rate")?,
+        34 => candidate.dpo_beta = parse_f32("DPO beta")?,
+        35 => candidate.dpo_save_every = parse_usize("DPO save every")?,
+        36 => candidate.dpo_log_every = parse_usize("DPO log every")?,
+        _ => return Err("This setting is not editable.".into()),
+    }
+    if index >= 26 {
+        validate_dpo_values(&candidate)?;
+        validate_lora_values(&candidate)?;
+    } else {
+        validate_sft_values(&candidate)?;
+    }
+    *settings = candidate;
+    Ok(())
+}
+
+fn edit_sft_setting(
+    settings: &mut SftSettings,
+    index: usize,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> Result<Option<String>, String> {
+    let rows = sft_setting_rows(settings);
+    let Some((label, current)) = rows.get(index) else {
+        return Ok(None);
+    };
+    let current = if (matches!(index, 5) && settings.validation_batches == 0)
+        || (matches!(index, 24) && settings.micro_batch_size == 0)
+        || (matches!(index, 32) && settings.dpo_max_seq_len == 0)
+    {
+        "0".to_owned()
+    } else if matches!(index, 28) && settings.dpo_init_adapter.trim().is_empty() {
+        String::new()
+    } else {
+        current.clone()
+    };
+    let help = sft_setting_help(index);
+    let Some(value) = edit_value_modal(
+        terminal,
+        &format!("Post-training · {label}"),
+        &current,
+        help.expected,
+    )
+    .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    apply_sft_setting_value(settings, index, value.trim())?;
+    Ok(Some("Setting saved.".into()))
+}
+
+fn sft_cli_args(settings: &SftSettings) -> Result<Vec<String>, String> {
+    validate_sft_settings(settings)?;
+    let base_checkpoint = settings.base_checkpoint.trim().to_owned();
+    let tokenizer = settings.tokenizer.trim().to_owned();
+    let data = settings.data.trim().to_owned();
+    let output = settings.output.trim().to_owned();
+
+    let mut args = vec![
+        "sft".to_owned(),
+        "--base-checkpoint".to_owned(),
+        base_checkpoint,
+        "--tokenizer".to_owned(),
+        tokenizer,
+        "--data".to_owned(),
+        data,
+        "--output".to_owned(),
+        output,
+        "--max-steps".to_owned(),
+        settings.max_steps.to_string(),
+        "--batch-size".to_owned(),
+        settings.batch_size.to_string(),
+        "--micro-batch-size".to_owned(),
+        settings.micro_batch_size.to_string(),
+        if settings.gradient_checkpointing {
+            "--gradient-checkpointing".to_owned()
+        } else {
+            "--no-gradient-checkpointing".to_owned()
+        },
+        "--max-seq-len".to_owned(),
+        settings.max_seq_len.to_string(),
+        "--learning-rate".to_owned(),
+        settings.learning_rate.to_string(),
+        "--weight-decay".to_owned(),
+        settings.weight_decay.to_string(),
+        "--beta-2".to_owned(),
+        settings.beta_2.to_string(),
+        "--grad-clip".to_owned(),
+        settings.grad_clip.to_string(),
+        "--moe-aux-loss".to_owned(),
+        settings.moe_aux_loss.to_string(),
+        "--seed".to_owned(),
+        settings.seed.to_string(),
+        "--save-every".to_owned(),
+        settings.save_every.to_string(),
+        "--log-every".to_owned(),
+        settings.log_every.to_string(),
+        "--validation-interval".to_owned(),
+        settings.validation_interval.to_string(),
+        "--validation-batches".to_owned(),
+        settings.validation_batches.to_string(),
+        "--lora-rank".to_owned(),
+        settings.lora_rank.to_string(),
+        "--lora-alpha".to_owned(),
+        settings.lora_alpha.to_string(),
+        "--lora-dropout".to_owned(),
+        settings.lora_dropout.to_string(),
+        "--lora-targets".to_owned(),
+        settings.lora_targets.trim().to_owned(),
+        "--lora-layers".to_owned(),
+        settings.lora_layers.trim().to_owned(),
+    ];
+    let validation_data = settings.validation_data.trim();
+    if !validation_data.is_empty() {
+        args.extend(["--validation-data".to_owned(), validation_data.to_owned()]);
+    }
+    let resume = settings.resume.trim();
+    if !resume.is_empty() {
+        args.extend(["--resume".to_owned(), resume.to_owned()]);
+    }
+    Ok(args)
+}
+
+#[cfg(test)]
+fn format_command(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.chars().any(char::is_whitespace) {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sft_steps_per_epoch(data: &str, batch_size: usize) -> Result<usize, String> {
+    if batch_size == 0 {
+        return Err("Batch size must be positive".into());
+    }
+    let file = fs::File::open(data).map_err(|e| format!("{data}: {e}"))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut records = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes = std::io::BufRead::read_line(&mut reader, &mut line)
+            .map_err(|e| format!("could not read {data}: {e}"))?;
+        if bytes == 0 {
+            break;
+        }
+        if !line.trim().is_empty() {
+            records += 1;
+        }
+    }
+    if records < batch_size {
+        return Err(format!(
+            "dataset has {records} records, fewer than batch_size {batch_size}"
+        ));
+    }
+    Ok((records / batch_size).max(1))
+}
+
+fn log_tail(path: &Path, max_lines: usize) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(max_lines.max(1));
+    Some(lines[start..].join(" | "))
+}
+
+fn sft_output_preflight(settings: &SftSettings) -> Result<(), String> {
+    let output = Path::new(settings.output.trim());
+    if !settings.resume.trim().is_empty() || !output.join("sft_run.json").is_file() {
+        return Ok(());
+    }
+    let has_adapter = fs::read_dir(output.join("adapters"))
+        .ok()
+        .map(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry.path().is_dir()
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("adapter-"))
+            })
+        })
+        .unwrap_or(false);
+    Err(format!(
+        "{} already has sft_run.json; use a new Output directory or set Resume adapter (saved adapters: {})",
+        output.display(),
+        if has_adapter { "yes" } else { "none yet" }
+    ))
+}
+
+fn launch_sft_from_tui(
+    settings: &SftSettings,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> Result<String, String> {
+    let args = sft_cli_args(settings)?;
+    ensure_no_active_training()?;
+    sft_output_preflight(settings)?;
+    let steps_per_epoch = sft_steps_per_epoch(settings.data.trim(), settings.batch_size)?;
+    save_sft_settings(settings)?;
+    let log_dir = Path::new(settings.output.trim());
+    fs::create_dir_all(log_dir).map_err(|e| {
+        format!(
+            "could not create output directory {}: {e}",
+            log_dir.display()
+        )
+    })?;
+    let log_path = log_dir.join("sft.log");
+    let log_file = fs::File::create(&log_path)
+        .map_err(|e| format!("could not create {}: {e}", log_path.display()))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("could not open {} for stderr: {e}", log_path.display()))?;
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let start_wall = std::time::SystemTime::now();
+    let mut child = Command::new("setsid")
+        .arg(exe)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .map_err(|e| format!("failed to launch detached SFT (setsid): {e}"))?;
+    let session = ActiveTraining {
+        pid: child.id(),
+        output: settings.output.trim().to_owned(),
+        total_steps: settings.max_steps,
+        steps_per_epoch,
+        kind: ActiveKind::Sft,
+    };
+    if let Err(error) = save_active_training(&session) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    training_monitor(
+        terminal,
+        &mut child,
+        Path::new(&session.output),
+        start_wall,
+        session.total_steps,
+        session.steps_per_epoch,
+        session.kind,
+    )?;
+    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        return Ok(format!(
+            "SFT continues in the background (pid {}). Press A on the main screen to reattach.",
+            session.pid
+        ));
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(active_training_path());
+    if status.success() {
+        Ok(format!(
+            "SFT finished. Adapters and metrics are in {}.",
+            settings.output.trim()
+        ))
+    } else {
+        let tail = log_tail(&log_path, 3)
+            .map(|lines| format!(" — {lines}"))
+            .unwrap_or_default();
+        Err(format!(
+            "SFT exited with {status}. Log: {}{tail}",
+            log_path.display()
+        ))
+    }
+}
+
+fn latest_sft_adapter(sft_output: &str) -> Result<PathBuf, String> {
+    let output = sft_output.trim();
+    if output.is_empty() {
+        return Err("SFT Output directory is empty; set DPO init adapter explicitly".into());
+    }
+    collect_adapter_candidates(&[PathBuf::from(output)])
+        .into_iter()
+        .next()
+        .map(|candidate| candidate.path)
+        .ok_or_else(|| {
+            format!(
+                "no SFT adapter found in {}; run SFT first or set DPO init adapter",
+                output
+            )
+        })
+}
+
+fn resolve_dpo_init_adapter(settings: &SftSettings) -> Result<PathBuf, String> {
+    let explicit = settings.dpo_init_adapter.trim();
+    if !explicit.is_empty() {
+        return Ok(PathBuf::from(explicit));
+    }
+    latest_sft_adapter(&settings.output)
+}
+
+fn dpo_init_adapter_preflight(
+    settings: &SftSettings,
+    adapter: &Path,
+) -> Result<(), String> {
+    let metadata_path = adapter.join("adapter.json");
+    if !adapter.join("adapter.bin").is_file() || !metadata_path.is_file() {
+        return Err(format!(
+            "DPO init adapter {} must contain adapter.json and adapter.bin",
+            adapter.display()
+        ));
+    }
+    let raw = fs::read(&metadata_path)
+        .map_err(|e| format!("{}: {e}", metadata_path.display()))?;
+    let metadata: AdapterMetadata = serde_json::from_slice(&raw)
+        .map_err(|e| format!("invalid {}: {e}", metadata_path.display()))?;
+    let expected = sft_lora_config(settings)?;
+    if metadata.lora != expected {
+        return Err(format!(
+            "DPO init adapter {} uses a different LoRA config than the shared LoRA settings",
+            adapter.display()
+        ));
+    }
+    Ok(())
+}
+
+fn dpo_cli_args(settings: &SftSettings) -> Result<Vec<String>, String> {
+    validate_dpo_settings(settings)?;
+    let resume = settings.dpo_resume.trim();
+    let explicit_init = !settings.dpo_init_adapter.trim().is_empty();
+    let init_adapter = if resume.is_empty() || explicit_init {
+        let adapter = resolve_dpo_init_adapter(settings)?;
+        dpo_init_adapter_preflight(settings, &adapter)?;
+        Some(adapter)
+    } else {
+        None
+    };
+
+    let mut args = vec![
+        "dpo".to_owned(),
+        "--base-checkpoint".to_owned(),
+        settings.base_checkpoint.trim().to_owned(),
+        "--tokenizer".to_owned(),
+        settings.tokenizer.trim().to_owned(),
+        "--data".to_owned(),
+        settings.dpo_data.trim().to_owned(),
+        "--output".to_owned(),
+        settings.dpo_output.trim().to_owned(),
+        "--max-steps".to_owned(),
+        settings.dpo_max_steps.to_string(),
+        "--batch-size".to_owned(),
+        settings.dpo_batch_size.to_string(),
+        "--max-seq-len".to_owned(),
+        settings.dpo_max_seq_len.to_string(),
+        "--learning-rate".to_owned(),
+        settings.dpo_learning_rate.to_string(),
+        "--weight-decay".to_owned(),
+        settings.weight_decay.to_string(),
+        "--beta-2".to_owned(),
+        settings.beta_2.to_string(),
+        "--grad-clip".to_owned(),
+        settings.grad_clip.to_string(),
+        "--seed".to_owned(),
+        settings.seed.to_string(),
+        "--save-every".to_owned(),
+        settings.dpo_save_every.to_string(),
+        "--log-every".to_owned(),
+        settings.dpo_log_every.to_string(),
+        "--dpo-beta".to_owned(),
+        settings.dpo_beta.to_string(),
+        "--lora-rank".to_owned(),
+        settings.lora_rank.to_string(),
+        "--lora-alpha".to_owned(),
+        settings.lora_alpha.to_string(),
+        "--lora-dropout".to_owned(),
+        settings.lora_dropout.to_string(),
+        "--lora-targets".to_owned(),
+        settings.lora_targets.trim().to_owned(),
+        "--lora-layers".to_owned(),
+        settings.lora_layers.trim().to_owned(),
+    ];
+    if let Some(adapter) = init_adapter {
+        args.extend([
+            "--init-adapter".to_owned(),
+            adapter.display().to_string(),
+        ]);
+    }
+    if !resume.is_empty() {
+        args.extend(["--resume".to_owned(), resume.to_owned()]);
+    }
+    Ok(args)
+}
+
+fn dpo_steps_per_epoch(data: &str, batch_size: usize) -> Result<usize, String> {
+    if batch_size == 0 {
+        return Err("DPO batch size must be positive".into());
+    }
+    let file = fs::File::open(data).map_err(|e| format!("{data}: {e}"))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut records = 0usize;
+    let mut line_number = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes = std::io::BufRead::read_line(&mut reader, &mut line)
+            .map_err(|e| format!("could not read {data}: {e}"))?;
+        if bytes == 0 {
+            break;
+        }
+        line_number += 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("{data}:{line_number}: invalid JSON: {e}"))?;
+        for field in ["prompt", "chosen", "rejected"] {
+            let text = value
+                .get(field)
+                .and_then(|entry| entry.as_str())
+                .map(str::trim)
+                .unwrap_or_default();
+            if text.is_empty() {
+                return Err(format!(
+                    "{data}:{line_number}: preference {field} must be nonempty"
+                ));
+            }
+        }
+        records += 1;
+    }
+    if records < batch_size {
+        return Err(format!(
+            "preference dataset has {records} records, fewer than batch_size {batch_size}"
+        ));
+    }
+    Ok((records / batch_size).max(1))
+}
+
+fn dpo_output_preflight(settings: &SftSettings) -> Result<(), String> {
+    let output = Path::new(settings.dpo_output.trim());
+    if !settings.dpo_resume.trim().is_empty() || !output.join("dpo_run.json").is_file() {
+        return Ok(());
+    }
+    let has_checkpoint = fs::read_dir(output.join("dpo"))
+        .ok()
+        .map(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry.path().is_dir()
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("dpo-"))
+            })
+        })
+        .unwrap_or(false);
+    Err(format!(
+        "{} already has dpo_run.json; use a new DPO output directory or set DPO resume (saved checkpoints: {})",
+        output.display(),
+        if has_checkpoint { "yes" } else { "none yet" }
+    ))
+}
+
+fn launch_dpo_from_tui(
+    settings: &SftSettings,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> Result<String, String> {
+    let args = dpo_cli_args(settings)?;
+    ensure_no_active_training()?;
+    dpo_output_preflight(settings)?;
+    let steps_per_epoch = dpo_steps_per_epoch(settings.dpo_data.trim(), settings.dpo_batch_size)?;
+    save_sft_settings(settings)?;
+    let log_dir = Path::new(settings.dpo_output.trim());
+    fs::create_dir_all(log_dir).map_err(|e| {
+        format!(
+            "could not create DPO output directory {}: {e}",
+            log_dir.display()
+        )
+    })?;
+    let log_path = log_dir.join("dpo.log");
+    let log_file = fs::File::create(&log_path)
+        .map_err(|e| format!("could not create {}: {e}", log_path.display()))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("could not open {} for stderr: {e}", log_path.display()))?;
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let start_wall = std::time::SystemTime::now();
+    let mut child = Command::new("setsid")
+        .arg(exe)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .map_err(|e| format!("failed to launch detached DPO (setsid): {e}"))?;
+    let session = ActiveTraining {
+        pid: child.id(),
+        output: settings.dpo_output.trim().to_owned(),
+        total_steps: settings.dpo_max_steps,
+        steps_per_epoch,
+        kind: ActiveKind::Dpo,
+    };
+    if let Err(error) = save_active_training(&session) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    training_monitor(
+        terminal,
+        &mut child,
+        Path::new(&session.output),
+        start_wall,
+        session.total_steps,
+        session.steps_per_epoch,
+        session.kind,
+    )?;
+    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        return Ok(format!(
+            "DPO continues in the background (pid {}). Press A on the main screen to reattach.",
+            session.pid
+        ));
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(active_training_path());
+    if status.success() {
+        Ok(format!(
+            "DPO finished. Checkpoints and metrics are in {}.",
+            settings.dpo_output.trim()
+        ))
+    } else {
+        let tail = log_tail(&log_path, 3)
+            .map(|lines| format!(" — {lines}"))
+            .unwrap_or_default();
+        Err(format!(
+            "DPO exited with {status}. Log: {}{tail}",
+            log_path.display()
+        ))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SftResourceEstimate {
+    base_params: u64,
+    base_weight_bytes: u64,
+    lora_params: u64,
+    lora_weight_bytes: u64,
+    lora_optimizer_bytes: u64,
+    effective_batch: usize,
+    micro_batch: usize,
+    seq_len: usize,
+    model_seq_len: usize,
+    lora_layer_count: usize,
+    lora_target_count: usize,
+    vram_peak_bytes: u64,
+    ram_bytes: u64,
+}
+
+fn estimate_mul(a: u64, b: u64) -> Result<u64, String> {
+    a.checked_mul(b)
+        .ok_or_else(|| "resource estimate overflowed".to_owned())
+}
+
+fn sft_resource_estimate(settings: &SftSettings) -> Result<SftResourceEstimate, String> {
+    let base = settings.base_checkpoint.trim();
+    if base.is_empty() {
+        return Err("set Base checkpoint first".into());
+    }
+    let base_path = Path::new(base);
+    let run_dir = if base_path.join("model.bin").is_file() || base_path.join("model.bpk").is_file()
+    {
+        base_path
+            .parent()
+            .ok_or_else(|| "base checkpoint directory has no parent run directory".to_owned())?
+    } else {
+        base_path
+    };
+    let run_path = run_dir.join("run.json");
+    let raw = fs::read_to_string(&run_path).map_err(|e| format!("{}: {e}", run_path.display()))?;
+    let run: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", run_path.display()))?;
+    let positive = |key: &str| -> Result<u64, String> {
+        run.get(key)
+            .and_then(|value| value.as_u64())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| format!("run.json is missing positive {key}"))
+    };
+    let vocab = positive("vocab_size")?;
+    let d_model = positive("d_model")?;
+    let heads = positive("heads")?;
+    let d_ff = positive("d_ff")?;
+    let layers = positive("layers")?;
+    let model_seq_len = positive("sequence_length")?;
+    if d_model % heads != 0 {
+        return Err("run.json d_model must be divisible by heads".into());
+    }
+    let tie_weights = run
+        .get("tie_weights")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    let kernel = run
+        .get("matrix_kernel")
+        .and_then(|value| value.as_str())
+        .map(str::to_ascii_lowercase);
+    if kernel.as_deref().is_some_and(|kernel| kernel != "lowrank") {
+        return Err(format!(
+            "run.json uses unsupported matrix_kernel '{}'; only lowrank is supported",
+            kernel.unwrap_or_default()
+        ));
+    }
+    let lowrank_rank = run
+        .get("lowrank_rank")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(64);
+    if lowrank_rank == 0 {
+        return Err("run.json lowrank_rank must be positive".into());
+    }
+    if settings.batch_size == 0 {
+        return Err("Batch size must be positive".into());
+    }
+    let seq_len = if settings.max_seq_len == 0 {
+        model_seq_len as usize
+    } else {
+        settings.max_seq_len
+    };
+    if seq_len < 3 || seq_len as u64 > model_seq_len {
+        return Err(format!(
+            "Max sequence length {seq_len} must be in 3..={model_seq_len}"
+        ));
+    }
+    if settings.lora_rank == 0 {
+        return Err("LoRA rank must be positive".into());
+    }
+    let max_rank = d_model.min(d_ff);
+    if settings.lora_rank as u64 > max_rank {
+        return Err(format!(
+            "LoRA rank {} exceeds projection limit {max_rank}",
+            settings.lora_rank
+        ));
+    }
+    let targets = LoraConfig::parse_targets(&[settings.lora_targets.clone()])?;
+    let active_layers = if settings.lora_layers.trim().eq_ignore_ascii_case("all") {
+        (0..layers as usize).collect::<Vec<_>>()
+    } else {
+        let parsed = LoraConfig::parse_layers(settings.lora_layers.trim())?;
+        if let Some(invalid) = parsed.iter().find(|layer| **layer as u64 >= layers) {
+            return Err(format!(
+                "LoRA target layer {invalid} is outside model layer count {layers}"
+            ));
+        }
+        parsed
+    };
+
+    let matrix_linear = |input: u64, output: u64| -> Result<u64, String> {
+        estimate_mul(lowrank_rank, input + output)
+    };
+    let token_embedding = estimate_mul(vocab, d_model)?;
+    let position_embedding = estimate_mul(model_seq_len, d_model)?;
+    let qkv = matrix_linear(d_model, 3 * d_model)?;
+    let attn_out = matrix_linear(d_model, d_model)?;
+    let ffn_expand = matrix_linear(d_model, d_ff)?;
+    let ffn_contract = matrix_linear(d_ff, d_model)?;
+    let block_params = qkv
+        .checked_add(attn_out)
+        .and_then(|v| v.checked_add(ffn_expand))
+        .and_then(|v| v.checked_add(ffn_contract))
+        .and_then(|v| v.checked_add(2 * d_model))
+        .ok_or_else(|| "resource estimate overflowed".to_owned())?;
+    let mut base_params = token_embedding
+        .checked_add(position_embedding)
+        .and_then(|v| v.checked_add(estimate_mul(block_params, layers).ok()?))
+        .ok_or_else(|| "resource estimate overflowed".to_owned())?;
+    if !tie_weights {
+        base_params = base_params
+            .checked_add(token_embedding)
+            .ok_or_else(|| "resource estimate overflowed".to_owned())?;
+    }
+    let base_weight_bytes = estimate_mul(base_params, 4)?;
+
+    let lora_rank = settings.lora_rank as u64;
+    let per_layer_params = targets
+        .iter()
+        .map(|target| match target {
+            TargetModule::Q | TargetModule::K | TargetModule::V | TargetModule::O => {
+                estimate_mul(lora_rank, 2 * d_model)
+            }
+            TargetModule::FfnExpand | TargetModule::FfnContract => {
+                estimate_mul(lora_rank, d_model + d_ff)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .try_fold(0u64, |acc, value| {
+            acc.checked_add(value)
+                .ok_or_else(|| "resource estimate overflowed".to_owned())
+        })?;
+    let lora_params = estimate_mul(per_layer_params, active_layers.len() as u64)?;
+    let lora_weight_bytes = estimate_mul(lora_params, 4)?;
+    // AdamW keeps two FP32 moment tensors per adapter weight; gradients are a
+    // third. Base weights remain frozen and have no optimizer state.
+    let lora_optimizer_bytes = estimate_mul(lora_params, 12)?;
+
+    let micro_batch = resolve_sft_micro_batch_size(
+        settings.micro_batch_size,
+        settings.batch_size,
+        layers as usize,
+        d_model as usize,
+        d_ff as usize,
+        heads as usize,
+        seq_len,
+    );
+    let seq = seq_len as u64;
+    let per_token_working =
+        estimate_mul(8, d_model)? + estimate_mul(2, d_ff)? + estimate_mul(heads, seq)?;
+    let working_bytes = estimate_mul(
+        estimate_mul(micro_batch as u64, seq)?,
+        estimate_mul(per_token_working, 4)?,
+    )?;
+    let working_bytes = estimate_mul(working_bytes, layers)?;
+    // Balanced checkpointing retains roughly one forward working set plus
+    // backward/recompute scratch; calibrated against the 4-layer LowRank base.
+    let activation_bytes = working_bytes
+        .checked_mul(9)
+        .and_then(|v| v.checked_div(4))
+        .ok_or_else(|| "resource estimate overflowed".to_owned())?;
+    let cuda_overhead_bytes = 192 * 1024 * 1024;
+    let vram_peak_bytes = base_weight_bytes
+        .checked_add(lora_weight_bytes)
+        .and_then(|v| v.checked_add(lora_optimizer_bytes))
+        .and_then(|v| v.checked_add(activation_bytes))
+        .and_then(|v| v.checked_add(cuda_overhead_bytes))
+        .ok_or_else(|| "resource estimate overflowed".to_owned())?;
+    // Process RSS observed for the streaming trainer: runtime/tokenizer
+    // baseline, one checkpoint copy, and adapter/optimizer tensors.
+    let ram_bytes = (384u64 * 1024 * 1024)
+        .checked_add(estimate_mul(base_weight_bytes, 3)? / 2)
+        .and_then(|v| v.checked_add(lora_weight_bytes))
+        .and_then(|v| v.checked_add(lora_optimizer_bytes))
+        .ok_or_else(|| "resource estimate overflowed".to_owned())?;
+
+    Ok(SftResourceEstimate {
+        base_params,
+        base_weight_bytes,
+        lora_params,
+        lora_weight_bytes,
+        lora_optimizer_bytes,
+        effective_batch: settings.batch_size,
+        micro_batch,
+        seq_len,
+        model_seq_len: model_seq_len as usize,
+        lora_layer_count: active_layers.len(),
+        lora_target_count: targets.len(),
+        vram_peak_bytes,
+        ram_bytes,
+    })
+}
+
+fn sft_estimate_lines(settings: &SftSettings) -> Vec<Line<'static>> {
+    let white = Style::default().fg(FG_WHITE);
+    let gray = Style::default().fg(FG_GRAY);
+    let muted = Style::default().fg(FG_MUTED);
+    match sft_resource_estimate(settings) {
+        Ok(estimate) => vec![
+            Line::from(Span::styled(
+                format!(
+                    "GPU peak   ~{} VRAM (est.)",
+                    human_bytes(estimate.vram_peak_bytes)
+                ),
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!("System RAM ~{} RSS (est.)", human_bytes(estimate.ram_bytes)),
+                white,
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "Base       {} params · {}",
+                    fmt(estimate.base_params),
+                    human_bytes(estimate.base_weight_bytes)
+                ),
+                white,
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "LoRA       {} params · {}",
+                    fmt(estimate.lora_params),
+                    human_bytes(estimate.lora_weight_bytes)
+                ),
+                gray,
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "AdamW+grad ~{} · {} targets × {} layers",
+                    human_bytes(estimate.lora_optimizer_bytes),
+                    estimate.lora_target_count,
+                    estimate.lora_layer_count
+                ),
+                gray,
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "Batch      {} (micro {} × {} accum)",
+                    estimate.effective_batch,
+                    estimate.micro_batch,
+                    estimate.effective_batch.div_ceil(estimate.micro_batch)
+                ),
+                gray,
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "Sequence   {} tokens (model max {})",
+                    estimate.seq_len, estimate.model_seq_len
+                ),
+                gray,
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                if settings.gradient_checkpointing {
+                    "FP32 + gradient checkpointing; actual varies with batch seq and CUDA allocator."
+                } else {
+                    "FP32; gradient checkpointing off; actual varies with batch seq and CUDA allocator."
+                },
+                muted,
+            )),
+        ],
+        Err(error) => vec![
+            Line::from(Span::styled(
+                format!("Estimate unavailable: {error}"),
+                Style::default().fg(ACCENT_RED_BRIGHT),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Requires a valid base checkpoint run.json plus positive batch/LoRA values.",
+                gray,
+            )),
+            Line::from(Span::styled(
+                "Micro-batches accumulate to the configured effective batch size.",
+                muted,
+            )),
+            Line::from(Span::styled(
+                "Base checkpoint is never modified; adapters save under <output>/adapters/.",
+                muted,
+            )),
+        ],
+    }
+}
+
+fn render_sft_screen(
+    frame: &mut Frame,
+    settings: &SftSettings,
+    selected: usize,
+    status: &str,
+    list_state: &mut ListState,
+    focus: Focus,
+) -> ScreenHits {
     let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(8),
+            Constraint::Length(3),
+            Constraint::Length(4),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(brand_header("POST-TRAINING · SFT + DPO")).block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(ACCENT_RED))
+                .style(Style::default().bg(BG_DARK)),
+        ),
+        outer[0],
+    );
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+        .split(outer[1]);
+
+    let groups = sft_setting_groups();
+    let selected = selected.min(groups.len().saturating_sub(1));
+    let items: Vec<ListItem> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, group)| {
+            let is_sel = i == selected;
+            let row_style = if is_sel {
+                Style::default()
+                    .fg(FG_WHITE)
+                    .bg(BG_SELECTED)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(FG_GRAY).bg(BG_PANEL)
+            };
+            let title_style = if is_sel {
+                row_style
+            } else {
+                Style::default()
+                    .fg(FG_WHITE)
+                    .bg(BG_PANEL)
+                    .add_modifier(Modifier::BOLD)
+            };
+            let count_style = if is_sel {
+                row_style
+            } else {
+                Style::default().fg(ACCENT_RED_BRIGHT).bg(BG_PANEL)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {:<22} ", group.title), title_style),
+                Span::styled(format!("({})", group.indices.len()), count_style),
+            ]))
+            .style(row_style)
+        })
+        .collect();
+    list_state.select(Some(selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(focus_block(
+                Span::styled(
+                    " POST-TRAINING GROUPS ",
+                    Style::default()
+                        .fg(ACCENT_RED_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                focus == Focus::Content,
+            ))
+            .highlight_style(list_highlight_style())
+            .highlight_symbol("› "),
+        columns[0],
+        list_state,
+    );
+
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+        .split(columns[1]);
+    frame.render_widget(
+        Paragraph::new(sft_estimate_lines(settings))
+            .wrap(Wrap { trim: false })
+            .block(themed_block(Span::styled(
+                " EXPECTED RESOURCES ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            ))),
+        right[0],
+    );
+
+    let checkpoint = if settings.base_checkpoint.trim().is_empty() {
+        "<base>"
+    } else {
+        settings.base_checkpoint.trim()
+    };
+    let output = if settings.output.trim().is_empty() {
+        "<output>"
+    } else {
+        settings.output.trim()
+    };
+    let dpo_output = if settings.dpo_output.trim().is_empty() {
+        "<dpo_output>"
+    } else {
+        settings.dpo_output.trim()
+    };
+    let init_adapter = if settings.dpo_init_adapter.trim().is_empty() {
+        "auto (latest SFT adapter)"
+    } else {
+        settings.dpo_init_adapter.trim()
+    };
+    let heading = |title: &str| {
+        Line::from(Span::styled(
+            title.to_owned(),
+            Style::default()
+                .fg(ACCENT_RED_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        ))
+    };
+    let commands = vec![
+        heading("SFT + LORA"),
+        Line::from(Span::styled(
+            format!(
+                "octox sft --base-checkpoint {checkpoint} --data {} --output {output} --max-steps {}",
+                if settings.data.trim().is_empty() {
+                    "<sft_data>"
+                } else {
+                    settings.data.trim()
+                },
+                settings.max_steps
+            ),
+            Style::default().fg(FG_WHITE),
+        )),
+        heading("DPO (SFT adapter -> policy + frozen reference)"),
+        Line::from(Span::styled(
+            format!(
+                "octox dpo --base-checkpoint {checkpoint} --data {} --output {dpo_output} --init-adapter {init_adapter} --max-steps {}",
+                if settings.dpo_data.trim().is_empty() {
+                    "<dpo_data>"
+                } else {
+                    settings.dpo_data.trim()
+                },
+                settings.dpo_max_steps
+            ),
+            Style::default().fg(FG_WHITE),
+        )),
+        heading("BASE + ADAPTER INFERENCE"),
+        Line::from(Span::styled(
+            format!(
+                "octox generate --checkpoint {checkpoint} --adapter {output}/adapters/adapter-NNNNNN --prompt \"...\""
+            ),
+            Style::default().fg(FG_GRAY),
+        )),
+        heading("MERGE (LowRank base only)"),
+        Line::from(Span::styled(
+            format!(
+                "octox sft merge --base-checkpoint {checkpoint} --adapter {output}/adapters/adapter-NNNNNN --output {output}_merged"
+            ),
+            Style::default().fg(FG_GRAY),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(commands)
+            .wrap(Wrap { trim: false })
+            .block(themed_block(Span::styled(
+                " EXAMPLE COMMANDS ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            ))),
+        right[1],
+    );
+
+    let hits = ScreenHits {
+        buttons: render_button_bar(
+            frame,
+            outer[2],
+            &[
+                ("start_sft", "Start SFT+LoRA (S)"),
+                ("start_dpo", "Start DPO (D)"),
+                ("back", "Back (Esc)"),
+            ],
+            focus_index(focus),
+        ),
+        list: Some(ListHit {
+            area: columns[0],
+            offset: list_state_offset(list_state),
+            len: groups.len(),
+        }),
+    };
+    let footer = Paragraph::new(vec![
+        Line::from(Span::styled(status, Style::default().fg(ACCENT_RED_BRIGHT))),
+        Line::from(vec![
+            Span::styled("Group: ", Style::default().fg(ACCENT_RED_BRIGHT)),
+            Span::styled(groups[selected].summary, Style::default().fg(FG_GRAY)),
+        ]),
+        Line::from(Span::styled(
+            "Tab Focus  ←/→ Button  ↑/↓ Select  Enter Open group  S SFT  D DPO  Esc Back",
+            Style::default().fg(FG_MUTED),
+        )),
+    ])
+    .block(
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(BORDER_GRAY))
+            .style(Style::default().bg(BG_DARK)),
+    );
+    frame.render_widget(footer, outer[3]);
+    hits
+}
+
+fn render_sft_group_screen(
+    frame: &mut Frame,
+    rows: &[(&'static str, String)],
+    group_index: usize,
+    selected: usize,
+    status: &str,
+    list_state: &mut ListState,
+    focus: Focus,
+) -> ScreenHits {
+    let groups = sft_setting_groups();
+    let group_index = group_index.min(groups.len().saturating_sub(1));
+    let group = &groups[group_index];
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(8),
+            Constraint::Length(3),
+            Constraint::Length(2),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            brand_header(&format!("POST-TRAINING · {}", group.title)),
+            Line::from(Span::styled(
+                format!(
+                    "Group {}/{} · {}",
+                    group_index + 1,
+                    groups.len(),
+                    group.summary
+                ),
+                Style::default().fg(FG_GRAY),
+            )),
+        ]),
+        outer[0],
+    );
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(outer[1]);
+
+    let group_rows = group.indices.len();
+    let selected = selected.min(group_rows.saturating_sub(1));
+    let items: Vec<ListItem> = group
+        .indices
+        .iter()
+        .enumerate()
+        .filter_map(|(local, &global)| {
+            let (name, value) = rows.get(global)?;
+            let is_sel = local == selected;
+            let row_style = if is_sel {
+                Style::default()
+                    .fg(FG_WHITE)
+                    .bg(BG_SELECTED)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(FG_GRAY).bg(BG_PANEL)
+            };
+            let display_value = if value.is_empty() && matches!(global, 3 | 7 | 30) {
+                "(none)".to_owned()
+            } else {
+                value.clone()
+            };
+            let val_style = if is_sel {
+                row_style
+            } else {
+                Style::default().fg(FG_WHITE).bg(BG_PANEL)
+            };
+            Some(
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {:<26} ", name), row_style),
+                    Span::styled(display_value, val_style),
+                ]))
+                .style(row_style),
+            )
+        })
+        .collect();
+    if group_rows == 0 {
+        list_state.select(None);
+    } else {
+        list_state.select(Some(selected));
+    }
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(focus_block(
+                Span::styled(
+                    " PARAMETERS ",
+                    Style::default()
+                        .fg(ACCENT_RED_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                focus == Focus::Content,
+            ))
+            .highlight_style(list_highlight_style())
+            .highlight_symbol("› "),
+        columns[0],
+        list_state,
+    );
+
+    let selected_global = group.indices.get(selected).copied();
+    let help = selected_global
+        .map(sft_setting_help)
+        .unwrap_or(SettingHelp {
+            description: "No parameter in this group.",
+            expected: "Enter a valid value",
+        });
+    let (name, value) = selected_global
+        .and_then(|global| rows.get(global))
+        .map(|(name, value)| (*name, value.as_str()))
+        .unwrap_or(("", ""));
+    let help_lines = vec![
+        Line::from(Span::styled(
+            name,
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            Span::styled("Current: ", Style::default().fg(FG_MUTED)),
+            Span::styled(
+                value,
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "DESCRIPTION",
+            Style::default()
+                .fg(ACCENT_RED_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(help.description, Style::default().fg(FG_GRAY))),
+        Line::from(""),
+        Line::from(Span::styled(
+            "EXPECTED INPUT",
+            Style::default()
+                .fg(ACCENT_RED_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(help.expected, Style::default().fg(FG_WHITE))),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Enter edit · Tab buttons · Esc all groups",
+            Style::default().fg(FG_MUTED),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(help_lines)
+            .wrap(Wrap { trim: false })
+            .block(themed_block(Span::styled(
+                " SETTING HELP ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            ))),
+        columns[1],
+    );
+
+    let hits = ScreenHits {
+        buttons: render_button_bar(
+            frame,
+            outer[2],
+            &[
+                ("prev", "← Prev group"),
+                ("all", "All groups (Esc)"),
+                ("next", "Next group →"),
+            ],
+            focus_index(focus),
+        ),
+        list: Some(ListHit {
+            area: columns[0],
+            offset: list_state_offset(list_state),
+            len: group_rows,
+        }),
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(status, Style::default().fg(ACCENT_RED_BRIGHT))),
+            Line::from(Span::styled(
+                "Tab Focus  ←/→ Button  ↑/↓ PgUp/PgDn Home/End Select  Enter Edit  Esc All groups",
+                Style::default().fg(FG_MUTED),
+            )),
+        ]),
+        outer[3],
+    );
+    hits
+}
+
+fn sft_settings_group_screen(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    settings: &mut SftSettings,
+    initial_group: usize,
+) -> Result<usize, String> {
+    let groups = sft_setting_groups();
+    let group_count = groups.len();
+    let mut group_index = initial_group.min(group_count.saturating_sub(1));
+    let mut selected = 0usize;
+    let mut list_state = ListState::default();
+    let mut hits = ScreenHits::default();
+    let mut focus = Focus::Content;
+    let mut status = "Select a parameter, then press Enter to edit it.".to_string();
+    loop {
+        let rows = sft_setting_rows(settings);
+        let row_count = groups[group_index].indices.len();
+        if row_count == 0 {
+            selected = 0;
+        } else if selected >= row_count {
+            selected = row_count - 1;
+        }
+        terminal
+            .draw(|frame| {
+                hits = render_sft_group_screen(
+                    frame,
+                    &rows,
+                    group_index,
+                    selected,
+                    &status,
+                    &mut list_state,
+                    focus,
+                );
+            })
+            .map_err(|e| e.to_string())?;
+        if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
+            continue;
+        }
+        let event = event::read().map_err(|e| e.to_string())?;
+        let key_code = if let Some((column, row)) = mouse_left_click(&event) {
+            if let Some((button_index, action)) = hits.button_hit_at(column, row) {
+                focus = Focus::Button(button_index);
+                match action {
+                    "prev" => Some(KeyCode::Char('[')),
+                    "all" => Some(KeyCode::Esc),
+                    "next" => Some(KeyCode::Char(']')),
+                    _ => None,
+                }
+            } else if let Some((index, _)) = hits.row_at(column, row) {
+                focus = Focus::Content;
+                selected = index;
+                continue;
+            } else {
+                continue;
+            }
+        } else if let Some(delta) = mouse_wheel_delta(&event) {
+            if delta < 0 {
+                selected = selected.saturating_sub(1);
+            } else {
+                selected = (selected + 1).min(row_count.saturating_sub(1));
+            }
+            continue;
+        } else if let Event::Key(key) = event {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            let button_count = hits.buttons.len();
+            match key.code {
+                KeyCode::Tab => {
+                    focus = focus_next(focus, button_count, true);
+                    continue;
+                }
+                KeyCode::BackTab => {
+                    focus = focus_prev(focus, button_count, true);
+                    continue;
+                }
+                KeyCode::Left if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(focus, button_count, -1);
+                    continue;
+                }
+                KeyCode::Right if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(focus, button_count, 1);
+                    continue;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if matches!(focus, Focus::Button(_)) => {
+                    match focus_index(focus)
+                        .and_then(|index| hits.buttons.get(index))
+                        .map(|button| button.action)
+                    {
+                        Some("prev") => Some(KeyCode::Char('[')),
+                        Some("all") => Some(KeyCode::Esc),
+                        Some("next") => Some(KeyCode::Char(']')),
+                        _ => continue,
+                    }
+                }
+                other => Some(other),
+            }
+        } else {
+            continue;
+        };
+        let Some(key_code) = key_code else {
+            continue;
+        };
+        match key_code {
+            KeyCode::Esc => {
+                let _ = save_sft_settings(settings);
+                return Ok(group_index);
+            }
+            KeyCode::Char('[') => {
+                if group_count > 0 {
+                    group_index = (group_index + group_count - 1) % group_count;
+                }
+                selected = 0;
+                list_state = ListState::default();
+                focus = Focus::Content;
+                status = format!("Switched to {}.", groups[group_index].title);
+            }
+            KeyCode::Char(']') => {
+                if group_count > 0 {
+                    group_index = (group_index + 1) % group_count;
+                }
+                selected = 0;
+                list_state = ListState::default();
+                focus = Focus::Content;
+                status = format!("Switched to {}.", groups[group_index].title);
+            }
+            KeyCode::Up if focus == Focus::Content => selected = selected.saturating_sub(1),
+            KeyCode::Down if focus == Focus::Content => {
+                selected = (selected + 1).min(row_count.saturating_sub(1))
+            }
+            KeyCode::PageUp if focus == Focus::Content => selected = selected.saturating_sub(10),
+            KeyCode::PageDown if focus == Focus::Content => {
+                selected = (selected + 10).min(row_count.saturating_sub(1))
+            }
+            KeyCode::Home if focus == Focus::Content => selected = 0,
+            KeyCode::End if focus == Focus::Content => selected = row_count.saturating_sub(1),
+            KeyCode::Enter if focus == Focus::Content => {
+                let Some(global) = groups[group_index].indices.get(selected).copied() else {
+                    continue;
+                };
+                match edit_sft_setting(settings, global, terminal) {
+                    Ok(Some(message)) => {
+                        let _ = save_sft_settings(settings);
+                        status = message;
+                    }
+                    Ok(None) => {}
+                    Err(error) => status = format!("Blocked: {error}"),
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sft_training_screen(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    main: &Settings,
+) -> Result<(), String> {
+    let mut settings = load_sft_settings(main);
+    let mut selected = 0usize;
+    let mut list_state = ListState::default();
+    let mut hits = ScreenHits::default();
+    let mut focus = Focus::Content;
+    let mut status =
+        "Configure LoRA SFT and DPO; S starts SFT, D starts DPO. Esc returns.".to_string();
+    loop {
+        terminal
+            .draw(|frame| {
+                hits =
+                    render_sft_screen(frame, &settings, selected, &status, &mut list_state, focus);
+            })
+            .map_err(|e| e.to_string())?;
+        if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
+            continue;
+        }
+        let event = event::read().map_err(|e| e.to_string())?;
+        let key_code = if let Some((column, row)) = mouse_left_click(&event) {
+            if let Some((button_index, action)) = hits.button_hit_at(column, row) {
+                focus = Focus::Button(button_index);
+                match action {
+                    "start_sft" => Some(KeyCode::Char('s')),
+                    "start_dpo" => Some(KeyCode::Char('d')),
+                    "back" => Some(KeyCode::Esc),
+                    _ => None,
+                }
+            } else if let Some((index, _)) = hits.row_at(column, row) {
+                focus = Focus::Content;
+                selected = index;
+                continue;
+            } else {
+                continue;
+            }
+        } else if let Some(delta) = mouse_wheel_delta(&event) {
+            let len = sft_setting_groups().len();
+            if delta < 0 {
+                selected = selected.saturating_sub(1);
+            } else {
+                selected = (selected + 1).min(len.saturating_sub(1));
+            }
+            continue;
+        } else if let Event::Key(key) = event {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            let button_count = hits.buttons.len();
+            match key.code {
+                KeyCode::Tab => {
+                    focus = focus_next(focus, button_count, true);
+                    continue;
+                }
+                KeyCode::BackTab => {
+                    focus = focus_prev(focus, button_count, true);
+                    continue;
+                }
+                KeyCode::Left if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(focus, button_count, -1);
+                    continue;
+                }
+                KeyCode::Right if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(focus, button_count, 1);
+                    continue;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if matches!(focus, Focus::Button(_)) => {
+                    match focus_index(focus)
+                        .and_then(|index| hits.buttons.get(index))
+                        .map(|button| button.action)
+                    {
+                        Some("start_sft") => Some(KeyCode::Char('s')),
+                        Some("start_dpo") => Some(KeyCode::Char('d')),
+                        Some("back") => Some(KeyCode::Esc),
+                        _ => continue,
+                    }
+                }
+                other => Some(other),
+            }
+        } else {
+            continue;
+        };
+        let Some(key_code) = key_code else {
+            continue;
+        };
+        let row_count = sft_setting_groups().len();
+        match key_code {
+            KeyCode::Esc => {
+                let _ = save_sft_settings(&settings);
+                return Ok(());
+            }
+            KeyCode::Up if focus == Focus::Content => selected = selected.saturating_sub(1),
+            KeyCode::Down if focus == Focus::Content => {
+                selected = (selected + 1).min(row_count.saturating_sub(1))
+            }
+            KeyCode::PageUp if focus == Focus::Content => selected = selected.saturating_sub(10),
+            KeyCode::PageDown if focus == Focus::Content => {
+                selected = (selected + 10).min(row_count.saturating_sub(1))
+            }
+            KeyCode::Home if focus == Focus::Content => selected = 0,
+            KeyCode::End if focus == Focus::Content => selected = row_count.saturating_sub(1),
+            KeyCode::Enter if focus == Focus::Content => {
+                let group_index = sft_settings_group_screen(terminal, &mut settings, selected)?;
+                selected = group_index.min(row_count.saturating_sub(1));
+                let _ = save_sft_settings(&settings);
+                status = format!(
+                    "Returned from post-training group: {}.",
+                    sft_setting_groups()
+                        .get(selected)
+                        .map(|group| group.title)
+                        .unwrap_or("settings")
+                );
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                status = match launch_sft_from_tui(&settings, terminal) {
+                    Ok(message) => message,
+                    Err(error) => format!("SFT failed: {error}"),
+                };
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                status = match launch_dpo_from_tui(&settings, terminal) {
+                    Ok(message) => message,
+                    Err(error) => format!("DPO failed: {error}"),
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+fn render_settings_group(
+    frame: &mut Frame,
+    rows: &[(&'static str, String)],
+    group_index: usize,
+    selected: usize,
+    message: &str,
+    list_state: &mut ListState,
+    focus: Focus,
+) -> ScreenHits {
+    let groups = setting_groups();
+    let group_index = group_index.min(groups.len().saturating_sub(1));
+    let group = &groups[group_index];
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(8),
+            Constraint::Length(3),
+            Constraint::Length(2),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            brand_header(&format!("SETTINGS · {}", group.title)),
+            Line::from(Span::styled(
+                format!(
+                    "Group {}/{} · {}",
+                    group_index + 1,
+                    groups.len(),
+                    group.summary
+                ),
+                Style::default().fg(FG_GRAY),
+            )),
+        ]),
+        outer[0],
+    );
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(outer[1]);
+
+    let group_rows = group.indices.len();
+    let selected = selected.min(group_rows.saturating_sub(1));
+    let items: Vec<ListItem> = group
+        .indices
+        .iter()
+        .enumerate()
+        .filter_map(|(local, &global)| {
+            let (name, value) = rows.get(global)?;
+            let is_sel = local == selected;
+            let row_style = if is_sel {
+                Style::default()
+                    .fg(FG_WHITE)
+                    .bg(BG_SELECTED)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(FG_GRAY).bg(BG_PANEL)
+            };
+            let val_style = if is_sel {
+                row_style
+            } else if value.starts_with("ON") || value == "BALANCED" || value == "TOP-1 ON" {
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .bg(BG_PANEL)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(FG_WHITE).bg(BG_PANEL)
+            };
+            Some(
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {:<32} ", name), row_style),
+                    Span::styled(value.as_str(), val_style),
+                ]))
+                .style(row_style),
+            )
+        })
+        .collect();
+    if group_rows == 0 {
+        list_state.select(None);
+    } else {
+        list_state.select(Some(selected));
+    }
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(focus_block(
+                Span::styled(
+                    " PARAMETERS ",
+                    Style::default()
+                        .fg(ACCENT_RED_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                focus == Focus::Content,
+            ))
+            .highlight_style(list_highlight_style())
+            .highlight_symbol("› "),
+        columns[0],
+        list_state,
+    );
+
+    let selected_global = group.indices.get(selected).copied();
+    let help = selected_global.map(setting_help).unwrap_or(SettingHelp {
+        description: "No parameter in this group.",
+        expected: "Enter a valid value",
+    });
+    let (name, value) = selected_global
+        .and_then(|global| rows.get(global))
+        .map(|(name, value)| (*name, value.as_str()))
+        .unwrap_or(("", ""));
+    let help_lines = vec![
+        Line::from(Span::styled(
+            name,
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            Span::styled("Current: ", Style::default().fg(FG_MUTED)),
+            Span::styled(
+                value,
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "DESCRIPTION",
+            Style::default()
+                .fg(ACCENT_RED_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(help.description, Style::default().fg(FG_GRAY))),
+        Line::from(""),
+        Line::from(Span::styled(
+            "EXPECTED INPUT",
+            Style::default()
+                .fg(ACCENT_RED_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(help.expected, Style::default().fg(FG_WHITE))),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Enter edit/toggle · Space/←/→ toggle · Tab buttons",
+            Style::default().fg(FG_MUTED),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(help_lines)
+            .wrap(Wrap { trim: false })
+            .block(themed_block(Span::styled(
+                " SETTING HELP ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            ))),
+        columns[1],
+    );
+
+    let hits = ScreenHits {
+        buttons: render_button_bar(
+            frame,
+            outer[2],
+            &[
+                ("prev", "← Prev group"),
+                ("all", "All groups (Esc)"),
+                ("next", "Next group →"),
+            ],
+            focus_index(focus),
+        ),
+        list: Some(ListHit {
+            area: columns[0],
+            offset: list_state_offset(list_state),
+            len: group_rows,
+        }),
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                message,
+                Style::default().fg(ACCENT_RED_BRIGHT),
+            )),
+            Line::from(Span::styled(
+                "Tab Focus  ←/→ Button  ↑/↓ PgUp/PgDn Home/End Select  Enter Edit/Toggle  Esc All groups",
+                Style::default().fg(FG_MUTED),
+            )),
+        ]),
+        outer[3],
+    );
+    hits
+}
+
+fn settings_group_screen(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    settings: &mut Settings,
+    initial_group: usize,
+) -> io::Result<usize> {
+    let groups = setting_groups();
+    let group_count = groups.len();
+    let mut group_index = initial_group.min(group_count.saturating_sub(1));
+    let mut selected = 0usize;
+    let mut list_state = ListState::default();
+    let mut hits = ScreenHits::default();
+    let mut focus = Focus::Content;
+    let mut message = "Select a parameter, then press Enter to edit it.".to_string();
+    loop {
+        let rows = setting_rows(settings);
+        let row_count = groups[group_index].indices.len();
+        if row_count == 0 {
+            selected = 0;
+        } else if selected >= row_count {
+            selected = row_count - 1;
+        }
+        terminal.draw(|frame| {
+            hits = render_settings_group(
+                frame,
+                &rows,
+                group_index,
+                selected,
+                &message,
+                &mut list_state,
+                focus,
+            );
+        })?;
+        if !event::poll(Duration::from_millis(200))? {
+            continue;
+        }
+        let event = event::read()?;
+        let key_code = if let Some((column, row)) = mouse_left_click(&event) {
+            if let Some((button_index, action)) = hits.button_hit_at(column, row) {
+                focus = Focus::Button(button_index);
+                match action {
+                    "prev" => Some(KeyCode::Char('[')),
+                    "all" => Some(KeyCode::Esc),
+                    "next" => Some(KeyCode::Char(']')),
+                    _ => None,
+                }
+            } else if let Some((index, _)) = hits.row_at(column, row) {
+                focus = Focus::Content;
+                selected = index;
+                continue;
+            } else {
+                continue;
+            }
+        } else if let Some(delta) = mouse_wheel_delta(&event) {
+            if delta < 0 {
+                selected = selected.saturating_sub(1);
+            } else {
+                selected = (selected + 1).min(row_count.saturating_sub(1));
+            }
+            continue;
+        } else if let Event::Key(key) = event {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            let button_count = hits.buttons.len();
+            match key.code {
+                KeyCode::Tab => {
+                    focus = focus_next(focus, button_count, true);
+                    continue;
+                }
+                KeyCode::BackTab => {
+                    focus = focus_prev(focus, button_count, true);
+                    continue;
+                }
+                KeyCode::Left if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(focus, button_count, -1);
+                    continue;
+                }
+                KeyCode::Right if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(focus, button_count, 1);
+                    continue;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if matches!(focus, Focus::Button(_)) => {
+                    match focus_index(focus)
+                        .and_then(|index| hits.buttons.get(index))
+                        .map(|button| button.action)
+                    {
+                        Some("prev") => Some(KeyCode::Char('[')),
+                        Some("all") => Some(KeyCode::Esc),
+                        Some("next") => Some(KeyCode::Char(']')),
+                        _ => continue,
+                    }
+                }
+                other => Some(other),
+            }
+        } else {
+            continue;
+        };
+        let Some(key_code) = key_code else {
+            continue;
+        };
+        match key_code {
+            KeyCode::Esc => return Ok(group_index),
+            KeyCode::Char('[') => {
+                if group_count > 0 {
+                    group_index = (group_index + group_count - 1) % group_count;
+                }
+                selected = 0;
+                list_state = ListState::default();
+                focus = Focus::Content;
+                message = format!("Switched to {}.", groups[group_index].title);
+            }
+            KeyCode::Char(']') => {
+                if group_count > 0 {
+                    group_index = (group_index + 1) % group_count;
+                }
+                selected = 0;
+                list_state = ListState::default();
+                focus = Focus::Content;
+                message = format!("Switched to {}.", groups[group_index].title);
+            }
+            KeyCode::Up if focus == Focus::Content => selected = selected.saturating_sub(1),
+            KeyCode::Down if focus == Focus::Content => {
+                selected = (selected + 1).min(row_count.saturating_sub(1))
+            }
+            KeyCode::PageUp if focus == Focus::Content => selected = selected.saturating_sub(10),
+            KeyCode::PageDown if focus == Focus::Content => {
+                selected = (selected + 10).min(row_count.saturating_sub(1))
+            }
+            KeyCode::Home if focus == Focus::Content => selected = 0,
+            KeyCode::End if focus == Focus::Content => selected = row_count.saturating_sub(1),
+            KeyCode::Enter if focus == Focus::Content => {
+                let Some(global) = groups[group_index].indices.get(selected).copied() else {
+                    continue;
+                };
+                match edit_setting(settings, global, terminal) {
+                    Ok(Some(text)) => {
+                        save(settings);
+                        message = text;
+                    }
+                    Ok(None) => {}
+                    Err(error) => message = format!("Blocked: {error}"),
+                }
+            }
+            KeyCode::Char(' ') if focus == Focus::Content => {
+                if let Some(global) = groups[group_index].indices.get(selected).copied() {
+                    if is_toggle_setting(global) {
+                        match toggle_setting(settings, global) {
+                            Ok(()) => {
+                                save(settings);
+                                message = "Setting toggled.".into();
+                            }
+                            Err(error) => message = format!("Blocked: {error}"),
+                        }
+                    }
+                }
+            }
+            KeyCode::Left | KeyCode::Right if focus == Focus::Content => {
+                if let Some(global) = groups[group_index].indices.get(selected).copied() {
+                    if is_toggle_setting(global) {
+                        match toggle_setting(settings, global) {
+                            Ok(()) => {
+                                save(settings);
+                                message = "Setting toggled.".into();
+                            }
+                            Err(error) => message = format!("Blocked: {error}"),
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn render(
+    frame: &mut Frame,
+    settings: &Settings,
+    selected: usize,
+    message: &str,
+    list_state: &mut ListState,
+    focus: Focus,
+) -> ScreenHits {
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Length(3),
             Constraint::Min(8),
+            Constraint::Length(3),
             Constraint::Length(3),
         ])
         .split(area);
@@ -1358,32 +5516,55 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
         Span::styled(
             " OCTOX ",
             Style::default()
-                .fg(Color::Magenta)
+                .bg(ACCENT_RED)
+                .fg(FG_WHITE)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("MODEL STUDIO", Style::default().fg(Color::Gray)),
+        Span::raw(" "),
+        Span::styled(
+            "MODEL STUDIO",
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ),
         Span::raw("                                      "),
-        Span::styled("v0.3  RATATUI", Style::default().fg(Color::DarkGray)),
+        Span::styled("v0.4  RED·CARBON", Style::default().fg(FG_MUTED)),
     ]))
-    .block(Block::default().borders(Borders::BOTTOM));
+    .block(
+        Block::default()
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(ACCENT_RED))
+            .style(Style::default().bg(BG_DARK)),
+    );
     frame.render_widget(header, outer[0]);
 
     let project = Paragraph::new(vec![
         Line::from(vec![
-            Span::styled("Dataset  ", Style::default().fg(Color::Cyan)),
-            Span::raw(settings.data.as_str()),
+            Span::styled(
+                "Dataset  ",
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(settings.data.as_str(), Style::default().fg(FG_WHITE)),
         ]),
         Line::from(vec![
-            Span::styled("Output   ", Style::default().fg(Color::Cyan)),
-            Span::raw(settings.output.as_str()),
+            Span::styled(
+                "Output   ",
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(settings.output.as_str(), Style::default().fg(FG_WHITE)),
         ]),
     ])
-    .block(Block::default().title(" PROJECT ").borders(Borders::ALL));
+    .block(themed_block(Span::styled(
+        " PROJECT ",
+        Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+    )));
     frame.render_widget(project, outer[1]);
 
     let body = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
         .split(outer[2]);
     let columns = Layout::default()
         .direction(Direction::Horizontal)
@@ -1396,26 +5577,51 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
 
     let dataset = match data_info(&settings.data) {
         Ok(d) => vec![
-            Line::from(format!("Train tokens       {}", fmt(d.tokens))),
-            Line::from(format!("Validation tokens  {}", fmt(d.validation))),
-            Line::from(format!("Documents          {}", fmt(d.docs))),
-            Line::from(format!("Vocabulary         {}", fmt(d.vocab))),
-            Line::from(format!("Windows            {}", fmt(d.windows))),
-            Line::from(format!("Sequence length    {}", fmt(d.seq))),
+            Line::from(Span::styled(
+                format!("Train tokens       {}", fmt(d.tokens)),
+                Style::default().fg(FG_WHITE),
+            )),
+            Line::from(Span::styled(
+                format!("Validation tokens  {}", fmt(d.validation)),
+                Style::default().fg(FG_GRAY),
+            )),
+            Line::from(Span::styled(
+                format!("Documents          {}", fmt(d.docs)),
+                Style::default().fg(FG_GRAY),
+            )),
+            Line::from(Span::styled(
+                format!("Vocabulary         {}", fmt(d.vocab)),
+                Style::default().fg(FG_GRAY),
+            )),
+            Line::from(Span::styled(
+                format!("Windows            {}", fmt(d.windows)),
+                Style::default().fg(FG_GRAY),
+            )),
+            Line::from(Span::styled(
+                format!("Sequence length    {}", fmt(d.seq)),
+                Style::default().fg(FG_GRAY),
+            )),
         ],
         Err(e) => vec![
-            Line::styled("Dataset not ready", Style::default().fg(Color::Red)),
-            Line::from(e),
-            Line::from("Expected manifest.json in dataset directory"),
+            Line::styled(
+                "Dataset not ready",
+                Style::default()
+                    .fg(ACCENT_RED_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::from(Span::styled(e, Style::default().fg(FG_GRAY))),
+            Line::from(Span::styled(
+                "Expected manifest.json in dataset directory",
+                Style::default().fg(FG_MUTED),
+            )),
         ],
     };
     frame.render_widget(
         Paragraph::new(dataset)
-            .block(
-                Block::default()
-                    .title(" DATASET OVERVIEW ")
-                    .borders(Borders::ALL),
-            )
+            .block(themed_block(Span::styled(
+                " DATASET OVERVIEW ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            )))
             .wrap(Wrap { trim: true }),
         columns[0],
     );
@@ -1425,59 +5631,83 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
             let parameters = model_parameter_count(&d, settings.tied, settings);
             let active_parameters = model_active_parameter_count(&d, settings.tied, settings);
             vec![
-                Line::from(format!("Total params      {}", fmt(parameters))),
-                Line::from(format!("Active params/token {}", fmt(active_parameters))),
-                Line::from(format!(
-                    "MoE               {}",
-                    if settings.moe {
-                        format!(
-                            "Top-1 / {} experts / layers {}..{}",
-                            settings.moe_experts,
-                            settings.moe_start_layer,
-                            trainer::LAYERS - 1
-                        )
-                    } else {
-                        "OFF".into()
-                    }
+                Line::from(Span::styled(
+                    format!("Total params      {}", fmt(parameters)),
+                    Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
                 )),
-                Line::from(format!(
-                    "FP32 model weights {}",
-                    human_bytes(parameters.saturating_mul(4))
+                Line::from(Span::styled(
+                    format!("Active params/tok {}", fmt(active_parameters)),
+                    Style::default().fg(ACCENT_RED_BRIGHT),
                 )),
-                Line::from(format!(
-                    "FP16 equivalent   {}",
-                    human_bytes(parameters.saturating_mul(2))
+                Line::from(Span::styled(
+                    format!(
+                        "MoE               {}",
+                        if settings.moe {
+                            format!(
+                                "Top-1 / {} exp / L{}..{}",
+                                settings.moe_experts,
+                                settings.moe_start_layer,
+                                settings.n_layers.saturating_sub(1)
+                            )
+                        } else {
+                            "OFF".into()
+                        }
+                    ),
+                    Style::default().fg(FG_GRAY),
                 )),
-                Line::from(format!(
-                    "D model / FFN     {} / {}",
-                    trainer::D_MODEL,
-                    trainer::D_FF
+                Line::from(Span::styled(
+                    format!(
+                        "FP32 weights      {}",
+                        human_bytes(parameters.saturating_mul(4))
+                    ),
+                    Style::default().fg(FG_GRAY),
                 )),
-                Line::from(format!(
-                    "Layers / Heads    {} / {}",
-                    trainer::LAYERS,
-                    trainer::HEADS
+                Line::from(Span::styled(
+                    format!(
+                        "FP16 equivalent   {}",
+                        human_bytes(parameters.saturating_mul(2))
+                    ),
+                    Style::default().fg(FG_GRAY),
                 )),
-                Line::from(format!("Vocabulary        {}", fmt(d.vocab))),
-                Line::from(format!("Context           {}", fmt(d.seq))),
-                Line::from(format!(
-                    "LM embeddings     {}",
-                    if settings.tied { "TIED" } else { "UNTIED" }
+                Line::from(Span::styled(
+                    format!("D model / FFN     {} / {}", settings.d_model, settings.d_ff),
+                    Style::default().fg(FG_WHITE),
                 )),
-                Line::from("Training is FP32; excludes optimizer and activations."),
+                Line::from(Span::styled(
+                    format!(
+                        "Layers / Heads    {} / {}",
+                        settings.n_layers, settings.n_heads
+                    ),
+                    Style::default().fg(FG_WHITE),
+                )),
+                Line::from(Span::styled(
+                    format!("Projection / Rank LowRank (r={})", settings.lowrank_rank),
+                    Style::default().fg(FG_GRAY),
+                )),
+                Line::from(Span::styled(
+                    format!("Vocab / Ctx       {} / {}", fmt(d.vocab), fmt(d.seq)),
+                    Style::default().fg(FG_GRAY),
+                )),
+                Line::from(Span::styled(
+                    format!(
+                        "LM embeddings     {}",
+                        if settings.tied { "TIED" } else { "UNTIED" }
+                    ),
+                    Style::default().fg(FG_MUTED),
+                )),
             ]
         }
-        Err(_) => vec![Line::from(
+        Err(_) => vec![Line::from(Span::styled(
             "Model estimate unavailable until dataset manifest is valid.",
-        )],
+            Style::default().fg(FG_MUTED),
+        ))],
     };
     frame.render_widget(
         Paragraph::new(model)
-            .block(
-                Block::default()
-                    .title(" MODEL CONFIGURATION ")
-                    .borders(Borders::ALL),
-            )
+            .block(themed_block(Span::styled(
+                " MODEL CONFIGURATION ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            )))
             .wrap(Wrap { trim: true }),
         columns[1],
     );
@@ -1494,86 +5724,158 @@ fn render(frame: &mut Frame, settings: &Settings, selected: usize, message: &str
                 format_duration(targets_per_epoch as f64 * settings.epochs as f64 / rate)
             });
             vec![
-                Line::from(format!("Epochs                 {}", settings.epochs)),
-                Line::from(format!(
-                    "Steps per epoch        ~{}",
-                    fmt(updates_per_epoch)
+                Line::from(Span::styled(
+                    format!("Epochs                 {}", settings.epochs),
+                    Style::default().fg(FG_WHITE),
                 )),
-                Line::from(format!("Total optimizer steps  ~{}", fmt(updates))),
-                Line::from(format!(
-                    "Train targets / epoch  ~{}",
-                    fmt(targets_per_epoch)
+                Line::from(Span::styled(
+                    format!("Steps per epoch        ~{}", fmt(updates_per_epoch)),
+                    Style::default().fg(FG_GRAY),
                 )),
-                Line::from(format!(
-                    "Time per full epoch    {}",
-                    per_epoch.unwrap_or_else(|| "needs matching run".into())
+                Line::from(Span::styled(
+                    format!("Total optimizer steps  ~{}", fmt(updates)),
+                    Style::default().fg(FG_GRAY),
                 )),
-                Line::from(format!(
-                    "All epochs estimate    {}",
-                    total_eta.unwrap_or_else(|| "needs matching run".into())
+                Line::from(Span::styled(
+                    format!("Train targets / epoch  ~{}", fmt(targets_per_epoch)),
+                    Style::default().fg(FG_GRAY),
                 )),
-                Line::from(if speed.is_some() {
-                    "Speed source: matching dataset + model + batch + kernel"
-                } else {
-                    "ETA unavailable: run this exact configuration once to calibrate."
-                }),
+                Line::from(Span::styled(
+                    format!(
+                        "Time per full epoch    {}",
+                        per_epoch.unwrap_or_else(|| "needs matching run".into())
+                    ),
+                    Style::default().fg(if speed.is_some() {
+                        ACCENT_RED_BRIGHT
+                    } else {
+                        FG_MUTED
+                    }),
+                )),
+                Line::from(Span::styled(
+                    format!(
+                        "All epochs estimate    {}",
+                        total_eta.unwrap_or_else(|| "needs matching run".into())
+                    ),
+                    Style::default().fg(FG_GRAY),
+                )),
+                Line::from(Span::styled(
+                    if speed.is_some() {
+                        "Speed source: matching dataset + model + batch + kernel"
+                    } else {
+                        "ETA unavailable: run this exact configuration once to calibrate."
+                    },
+                    Style::default().fg(FG_MUTED),
+                )),
             ]
         }
-        Err(_) => vec![Line::from("Training estimate unavailable")],
+        Err(_) => vec![Line::from(Span::styled(
+            "Training estimate unavailable",
+            Style::default().fg(FG_MUTED),
+        ))],
     };
     frame.render_widget(
         Paragraph::new(estimate)
-            .block(
-                Block::default()
-                    .title(" TRAINING ESTIMATE ")
-                    .borders(Borders::ALL),
-            )
+            .block(themed_block(Span::styled(
+                " TRAINING ESTIMATE ",
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            )))
             .wrap(Wrap { trim: true }),
         columns[2],
     );
 
     let config_area = body[1];
-    let config_rows = setting_rows(settings);
-    let items: Vec<ListItem> = config_rows
+    let groups = setting_groups();
+    let items: Vec<ListItem> = groups
         .iter()
         .enumerate()
-        .map(|(i, (name, value))| {
-            let style = if i == selected {
+        .map(|(i, group)| {
+            let is_sel = i == selected;
+            let row_style = if is_sel {
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .fg(FG_WHITE)
+                    .bg(BG_SELECTED)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::White)
+                Style::default().fg(FG_GRAY).bg(BG_PANEL)
+            };
+            let title_style = if is_sel {
+                row_style
+            } else {
+                Style::default()
+                    .fg(FG_WHITE)
+                    .bg(BG_PANEL)
+                    .add_modifier(Modifier::BOLD)
+            };
+            let count_style = if is_sel {
+                row_style
+            } else {
+                Style::default().fg(ACCENT_RED_BRIGHT).bg(BG_PANEL)
             };
             ListItem::new(Line::from(vec![
-                Span::styled(format!(" {:<25} ", name), style),
-                Span::styled(value.as_str(), style),
+                Span::styled(format!(" {:<20} ", group.title), title_style),
+                Span::styled(format!("({}) ", group.indices.len()), count_style),
+                Span::styled(group.summary, row_style),
             ]))
-            .style(style)
+            .style(row_style)
         })
         .collect();
-    let mut list_state = ListState::default();
+    let selected = selected.min(groups.len().saturating_sub(1));
     list_state.select(Some(selected));
     frame.render_stateful_widget(
         List::new(items)
-            .block(
-                Block::default()
-                    .title(" TRAINING CONFIGURATION ")
-                    .borders(Borders::ALL),
-            )
-            .highlight_style(Style::default().bg(Color::Cyan).fg(Color::Black))
+            .block(focus_block(
+                Span::styled(
+                    " SETTING GROUPS ",
+                    Style::default()
+                        .fg(ACCENT_RED_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                focus == Focus::Content,
+            ))
+            .highlight_style(list_highlight_style())
             .highlight_symbol("› "),
         config_area,
-        &mut list_state,
+        list_state,
     );
 
+    let hits = ScreenHits {
+        buttons: render_button_bar(
+            frame,
+            outer[3],
+            &[
+                ("start", "Start[S]"),
+                ("attach", "Attach[A]"),
+                ("checkpoints", "Ckpts[C]"),
+                ("inference", "Infer[I]"),
+                ("posttrain", "PostTrain"),
+                ("quit", "Quit[Q]"),
+            ],
+            focus_index(focus),
+        ),
+        list: Some(ListHit {
+            area: config_area,
+            offset: list_state_offset(list_state),
+            len: groups.len(),
+        }),
+    };
     let footer = Paragraph::new(vec![
-        Line::from(Span::styled(message, Style::default().fg(Color::Green))),
-        Line::from(Span::styled("↑/↓ Navigate  Enter Edit  Space Toggle  S Start  A Attach  C Checkpoints  I Inference  Q Quit",
-            Style::default().fg(Color::DarkGray))),
-    ]).block(Block::default().borders(Borders::TOP));
-    frame.render_widget(footer, outer[3]);
+        Line::from(Span::styled(
+            message,
+            Style::default().fg(ACCENT_RED_BRIGHT),
+        )),
+        Line::from(Span::styled(
+            "Tab Focus  ←/→ Button  ↑/↓ PgUp/PgDn Home/End Select  Enter Open group  S A C I L Q",
+            Style::default().fg(FG_MUTED),
+        )),
+    ])
+    .block(
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(BORDER_GRAY))
+            .style(Style::default().bg(BG_DARK)),
+    );
+    frame.render_widget(footer, outer[4]);
+    hits
 }
 #[derive(Default)]
 struct LiveMetrics {
@@ -1640,6 +5942,7 @@ fn live_metrics(path: &Path) -> (LiveMetrics, Vec<f64>) {
         current.train_loss = v
             .get("train_loss")
             .and_then(|x| x.as_f64())
+            .or_else(|| v.get("dpo_loss").and_then(|x| x.as_f64()))
             .or(current.train_loss);
         current.validation_loss = v
             .get("validation_loss")
@@ -1940,16 +6243,17 @@ fn render_training_monitor(
     done: bool,
     error: Option<&str>,
     gpu_live: Option<GpuLiveSnapshot>,
-) {
+    kind: ActiveKind,
+) -> ScreenHits {
     let area = frame.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Length(11),
-            Constraint::Length(5),
-            Constraint::Min(5),
-            Constraint::Length(2),
+            Constraint::Length(4),
+            Constraint::Min(3),
+            Constraint::Length(3),
         ])
         .split(area);
     let (metrics, losses) = run_dir.map(live_metrics).unwrap_or_default();
@@ -1962,24 +6266,40 @@ fn render_training_monitor(
     let ram_snap = system_memory();
     let rss = process_rss(pid);
     let pct = (metrics.step as f64 / total_steps.max(1) as f64).clamp(0.0, 1.0);
+    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
                 " OCTOX ",
                 Style::default()
-                    .fg(Color::Magenta)
+                    .bg(ACCENT_RED)
+                    .fg(FG_WHITE)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw("TRAINING MONITOR"),
+            Span::raw(" "),
+            Span::styled(
+                match kind {
+                    ActiveKind::Pretrain => "TRAINING MONITOR",
+                    ActiveKind::Sft => "SFT TRAINING MONITOR",
+                    ActiveKind::Dpo => "DPO TRAINING MONITOR",
+                },
+                Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+            ),
             Span::raw("   "),
             Span::styled(
-                if done { "FINISHED" } else { "RUNNING" },
+                if done { " FINISHED " } else { " RUNNING " },
                 Style::default()
-                    .fg(if done { Color::Green } else { Color::Yellow })
+                    .bg(if done { BORDER_GRAY } else { ACCENT_RED })
+                    .fg(FG_WHITE)
                     .add_modifier(Modifier::BOLD),
             ),
         ]))
-        .block(Block::default().borders(Borders::BOTTOM)),
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(ACCENT_RED))
+                .style(Style::default().bg(BG_DARK)),
+        ),
         chunks[0],
     );
     let ram = match ram_snap {
@@ -2034,7 +6354,11 @@ fn render_training_monitor(
                 .unwrap_or_else(|| "—".into())
         )),
         Line::from(format!(
-            "Raw loss: {:>9}     AVG100: {:>9}     Validation: {:>9}",
+            "{}: {:>9}     AVG100: {:>9}     Validation: {:>9}",
+            match kind {
+                ActiveKind::Dpo => "DPO loss",
+                ActiveKind::Pretrain | ActiveKind::Sft => "Raw loss",
+            },
             metrics
                 .train_loss
                 .map(|x| format!("{x:.5}"))
@@ -2054,45 +6378,90 @@ fn render_training_monitor(
         Line::from(gpu_process_line),
     ];
     if let Some(e) = error {
-        top.push(Line::styled(e, Style::default().fg(Color::Red)));
+        top.push(Line::styled(
+            e,
+            Style::default()
+                .fg(ACCENT_RED_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
     frame.render_widget(
-        Paragraph::new(top).block(
-            Block::default()
-                .title(" LIVE STATUS ")
-                .borders(Borders::ALL),
-        ),
+        Paragraph::new(top).block(themed_block(Span::styled(
+            " LIVE STATUS ",
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ))),
         chunks[1],
     );
-    let progress = format!(
-        "[{}{}] {:.1}%",
-        "█".repeat((pct * 40.0) as usize),
-        "░".repeat(40 - (pct * 40.0) as usize),
-        pct * 100.0
-    );
+    let filled = (pct * 40.0) as usize;
+    let progress_line = Line::from(vec![
+        Span::styled("[", Style::default().fg(FG_MUTED)),
+        Span::styled("█".repeat(filled), Style::default().fg(ACCENT_RED)),
+        Span::styled("░".repeat(40 - filled), Style::default().fg(BORDER_GRAY)),
+        Span::styled("] ", Style::default().fg(FG_MUTED)),
+        Span::styled(
+            format!("{:.1}%", pct * 100.0),
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ),
+    ]);
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(progress),
-            Line::from(format!(
-                "Output: {}",
-                run_dir
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "initializing run directory…".into())
+            progress_line,
+            Line::from(Span::styled(
+                format!(
+                    "{}: {}",
+                    match kind {
+                        ActiveKind::Pretrain => "Output",
+                        ActiveKind::Sft => "Output / adapters",
+                        ActiveKind::Dpo => "Output / dpo",
+                    },
+                    run_dir
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "initializing run directory…".into())
+                ),
+                Style::default().fg(FG_GRAY),
             )),
         ])
-        .block(Block::default().title(" PROGRESS ").borders(Borders::ALL)),
+        .block(themed_block(Span::styled(
+            " PROGRESS ",
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ))),
         chunks[2],
     );
     let graph = sparkline(&losses, area.width.saturating_sub(4) as usize);
-    frame.render_widget(Paragraph::new(vec![Line::from(graph),Line::from("Loss history · last 100 samples are averaged for AVG100; raw loss remains untouched."),Line::from("AVG100 is display-only and does not affect gradients, optimizer, or BEST selection.")]).block(Block::default().title(" LOSS GRAPH ").borders(Borders::ALL)),chunks[3]);
     frame.render_widget(
-        Paragraph::new(if done {
-            "Training process exited. Press any key to return."
-        } else {
-            "Monitoring live metrics · press Q to detach (training continues)."
-        }),
-        chunks[4],
+        Paragraph::new(vec![
+            Line::from(Span::styled(graph, Style::default().fg(ACCENT_RED_BRIGHT))),
+            Line::from(Span::styled(
+                "Loss history · last 100 samples are averaged for AVG100; raw loss remains untouched.",
+                Style::default().fg(FG_GRAY),
+            )),
+            Line::from(Span::styled(
+                "AVG100 is display-only and does not affect gradients, optimizer, or BEST selection.",
+                Style::default().fg(FG_MUTED),
+            )),
+        ])
+        .block(themed_block(Span::styled(
+            " LOSS GRAPH ",
+            Style::default().fg(FG_WHITE).add_modifier(Modifier::BOLD),
+        ))),
+        chunks[3],
     );
+    ScreenHits {
+        buttons: render_button_bar(
+            frame,
+            chunks[4],
+            &[(
+                if done { "close" } else { "detach" },
+                if done {
+                    "Return (Enter)"
+                } else {
+                    "Detach (Q / Enter)"
+                },
+            )],
+            Some(0),
+        ),
+        list: None,
+    }
 }
 fn training_monitor(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -2101,17 +6470,22 @@ fn training_monitor(
     start_wall: std::time::SystemTime,
     total_steps: usize,
     steps_per_epoch: usize,
+    kind: ActiveKind,
 ) -> Result<(), String> {
     let started = Instant::now();
     let gpu_poller = GpuPoller::start(child.id());
+    let mut hits = ScreenHits::default();
     loop {
-        let run_dir = newest_run_dir(root, start_wall);
+        let run_dir = match kind {
+            ActiveKind::Pretrain => newest_run_dir(root, start_wall),
+            ActiveKind::Sft | ActiveKind::Dpo => Some(root.to_path_buf()),
+        };
         let status = child.try_wait().map_err(|e| e.to_string())?;
         let done = status.is_some();
         let gpu_live = gpu_poller.snapshot();
         terminal
             .draw(|frame| {
-                render_training_monitor(
+                hits = render_training_monitor(
                     frame,
                     child.id(),
                     run_dir.as_deref(),
@@ -2121,32 +6495,53 @@ fn training_monitor(
                     done,
                     None,
                     gpu_live,
-                )
+                    kind,
+                );
             })
             .map_err(|e| e.to_string())?;
-        if done {
-            if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
-                let _ = event::read().map_err(|e| e.to_string())?;
-                break;
+        if !event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
+            continue;
+        }
+        let event = event::read().map_err(|e| e.to_string())?;
+        let should_close = match &event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                done || matches!(
+                    key.code,
+                    KeyCode::Char('q')
+                        | KeyCode::Char('Q')
+                        | KeyCode::Enter
+                        | KeyCode::Char(' ')
+                        | KeyCode::Esc
+                )
             }
-        } else if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
-            if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
-                if key.kind == KeyEventKind::Press
-                    && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
-                {
-                    break;
-                }
-            }
+            Event::Mouse(_) => mouse_left_click(&event)
+                .and_then(|(column, row)| hits.button_at(column, row))
+                .is_some(),
+            _ => false,
+        };
+        if should_close {
+            break;
         }
     }
     Ok(())
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ActiveKind {
+    #[default]
+    Pretrain,
+    Sft,
+    Dpo,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ActiveTraining {
     pid: u32,
     output: String,
     total_steps: usize,
     steps_per_epoch: usize,
+    #[serde(default)]
+    kind: ActiveKind,
 }
 
 fn active_training_path() -> std::path::PathBuf {
@@ -2161,7 +6556,19 @@ fn read_active_training() -> Option<ActiveTraining> {
     let raw = fs::read_to_string(active_training_path()).ok()?;
     serde_json::from_str(&raw).ok()
 }
-fn process_is_running(pid: u32) -> bool {
+fn ensure_no_active_training() -> Result<(), String> {
+    if let Some(active) = read_active_training() {
+        if process_is_running(active.pid, active.kind) {
+            return Err(format!(
+                "training process {} is already running; press A to attach to it",
+                active.pid
+            ));
+        }
+        let _ = fs::remove_file(active_training_path());
+    }
+    Ok(())
+}
+fn process_is_running(pid: u32, kind: ActiveKind) -> bool {
     let stat_path = Path::new("/proc").join(pid.to_string()).join("stat");
     let Ok(stat) = fs::read_to_string(stat_path) else {
         return false;
@@ -2172,7 +6579,12 @@ fn process_is_running(pid: u32) -> bool {
         .is_some_and(|state| state != "Z" && state != "X");
     let command_line = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("cmdline"))
         .unwrap_or_default();
-    active_state && command_line.contains("--cli-internal")
+    let expected = match kind {
+        ActiveKind::Pretrain => command_line.split('\0').any(|arg| arg == "--cli-internal"),
+        ActiveKind::Sft => command_line.split('\0').any(|arg| arg == "sft"),
+        ActiveKind::Dpo => command_line.split('\0').any(|arg| arg == "dpo"),
+    };
+    active_state && expected
 }
 
 fn attach_active_training(
@@ -2181,12 +6593,12 @@ fn attach_active_training(
     let Some(session) = read_active_training() else {
         return Ok(false);
     };
-    if !process_is_running(session.pid) {
+    if !process_is_running(session.pid, session.kind) {
         let _ = fs::remove_file(active_training_path());
         return Ok(false);
     }
     attached_training_monitor(terminal, &session)?;
-    if !process_is_running(session.pid) {
+    if !process_is_running(session.pid, session.kind) {
         let _ = fs::remove_file(active_training_path());
     }
     Ok(true)
@@ -2199,13 +6611,17 @@ fn attached_training_monitor(
     let started = Instant::now();
     let root = Path::new(&session.output);
     let gpu_poller = GpuPoller::start(session.pid);
+    let mut hits = ScreenHits::default();
     loop {
-        let run_dir = newest_run_dir(root, std::time::UNIX_EPOCH);
-        let done = !process_is_running(session.pid);
+        let run_dir = match session.kind {
+            ActiveKind::Pretrain => newest_run_dir(root, std::time::UNIX_EPOCH),
+            ActiveKind::Sft | ActiveKind::Dpo => Some(root.to_path_buf()),
+        };
+        let done = !process_is_running(session.pid, session.kind);
         let gpu_live = gpu_poller.snapshot();
         terminal
             .draw(|frame| {
-                render_training_monitor(
+                hits = render_training_monitor(
                     frame,
                     session.pid,
                     run_dir.as_deref(),
@@ -2215,19 +6631,34 @@ fn attached_training_monitor(
                     done,
                     None,
                     gpu_live,
-                )
+                    session.kind,
+                );
             })
             .map_err(|e| e.to_string())?;
-        if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
-            if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
-                if key.kind == KeyEventKind::Press
-                    && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
-                {
-                    break;
-                }
+        if !event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
+            if done {
+                break;
             }
+            continue;
         }
-        if done {
+        let event = event::read().map_err(|e| e.to_string())?;
+        let should_close = match &event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                done || matches!(
+                    key.code,
+                    KeyCode::Char('q')
+                        | KeyCode::Char('Q')
+                        | KeyCode::Enter
+                        | KeyCode::Char(' ')
+                        | KeyCode::Esc
+                )
+            }
+            Event::Mouse(_) => mouse_left_click(&event)
+                .and_then(|(column, row)| hits.button_at(column, row))
+                .is_some(),
+            _ => false,
+        };
+        if should_close || done {
             break;
         }
     }
@@ -2239,38 +6670,11 @@ fn launch(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     resume_from: Option<&Path>,
 ) -> Result<(), String> {
-    if let Some(active) = read_active_training() {
-        if process_is_running(active.pid) {
-            return Err(format!(
-                "training process {} is already running; press A to attach to it",
-                active.pid
-            ));
-        }
-        let _ = fs::remove_file(active_training_path());
+    ensure_no_active_training()?;
+    if resume_from.is_none() {
+        validate_settings(settings)?;
     }
     let d = data_info(&settings.data)?;
-    if resume_from.is_none() && !(1..=64).contains(&settings.batch) {
-        return Err("batch size must be 1..=64".into());
-    }
-    if !(1..=100).contains(&settings.epochs) {
-        return Err("epochs must be 1..=100".into());
-    }
-    if resume_from.is_none() && (!settings.lr.is_finite() || settings.lr <= 0.0) {
-        return Err("learning rate must be positive".into());
-    }
-    if resume_from.is_none()
-        && (settings.kernel == "dense_fp16_cublas" || settings.kernel == "dense_bf16_cublas")
-        && !cfg!(feature = "cublas-gemm")
-    {
-        return Err("binary lacks cublas-gemm feature".into());
-    }
-    if resume_from.is_none()
-        && settings.moe
-        && (!(2..=16).contains(&settings.moe_experts)
-            || settings.moe_start_layer >= trainer::LAYERS)
-    {
-        return Err("MoE requires 2..=16 experts and a valid first layer".into());
-    }
     let resume_config = if let Some(checkpoint_path) = resume_from {
         let run_path = checkpoint_path
             .parent()
@@ -2336,8 +6740,41 @@ fn launch(
         "--seed".into(),
         settings.seed.to_string(),
         "--matrix-kernel".into(),
-        settings.matrix_kernel.clone(),
+        "lowrank".into(),
     ];
+    if resume_config.is_none() {
+        args.extend([
+            "--d-model".into(),
+            settings.d_model.to_string(),
+            "--n-heads".into(),
+            settings.n_heads.to_string(),
+            "--d-ff".into(),
+            settings.d_ff.to_string(),
+            "--n-layers".into(),
+            settings.n_layers.to_string(),
+            "--lowrank-rank".into(),
+            settings.lowrank_rank.to_string(),
+        ]);
+    }
+    if resume_config.is_none() {
+        args.extend([
+            "--optimizer".into(),
+            settings.optimizer.to_ascii_lowercase(),
+            "--min-lr-ratio".into(),
+            settings.min_lr_ratio.to_string(),
+            "--grad-clip".into(),
+            settings.grad_clip.to_string(),
+            "--beta2".into(),
+            settings.beta_2.to_string(),
+            "--weight-decay".into(),
+            settings.weight_decay.to_string(),
+            "--stage".into(),
+            settings.stage.trim().to_owned(),
+        ]);
+        if !settings.weight_decay_exclusions {
+            args.push("--no-weight-decay-exclusions".into());
+        }
+    }
     if resume_config.is_none() && settings.lowrank_cpu_offload {
         args.push("--lowrank-cpu-offload".into());
     }
@@ -2356,14 +6793,6 @@ fn launch(
             settings.moe_start_layer.to_string(),
         ]);
     }
-    let mut forward_kernel = settings.kernel.clone();
-    let mut dw_kernel = if settings.kernel.contains("bf16") {
-        "dense_bf16".to_string()
-    } else if settings.kernel.contains("fp16") {
-        "dense_fp16".to_string()
-    } else {
-        "baseline".to_string()
-    };
     if let Some(config) = resume_config.as_ref() {
         let string = |key: &str| {
             config
@@ -2450,18 +6879,16 @@ fn launch(
                 number("moe_start_layer")?.to_string(),
             ]);
         }
-        forward_kernel = string("octonion_forward_kernel")?;
-        dw_kernel = string("octonion_dw_kernel")?;
         let saved_matrix_kernel = config
             .get("matrix_kernel")
             .and_then(|v| v.as_str())
-            .unwrap_or("octonion");
-        if settings.matrix_kernel != saved_matrix_kernel {
+            .unwrap_or("lowrank");
+        if saved_matrix_kernel != "lowrank" {
             return Err(format!(
-                "checkpoint uses Matrix kernel '{saved_matrix_kernel}'; select the same Matrix kernel before resuming"
+                "checkpoint uses unsupported matrix kernel '{saved_matrix_kernel}'; only lowrank can be resumed"
             ));
         }
-        args.extend(["--matrix-kernel".into(), saved_matrix_kernel.to_owned()]);
+        args.extend(["--matrix-kernel".into(), "lowrank".to_owned()]);
         let saved_offload = config
             .get("lowrank_cpu_offload")
             .and_then(|v| v.as_bool())
@@ -2474,13 +6901,64 @@ fn launch(
         if saved_offload {
             args.push("--lowrank-cpu-offload".into());
         }
+        let saved_optimizer = string("optimizer")?;
+        args.extend([
+            "--optimizer".into(),
+            if saved_optimizer.contains("Muon") {
+                "muon".to_owned()
+            } else {
+                "adamw".to_owned()
+            },
+        ]);
+        let saved_d_model = config
+            .get("d_model")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(trainer::D_MODEL as u64);
+        let saved_heads = config
+            .get("heads")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(trainer::HEADS as u64);
+        let saved_d_ff = config
+            .get("d_ff")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(trainer::D_FF as u64);
+        let saved_layers = config
+            .get("layers")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(trainer::LAYERS as u64);
+        let saved_rank = config
+            .get("lowrank_rank")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(64);
+        args.extend([
+            "--d-model".into(),
+            saved_d_model.to_string(),
+            "--n-heads".into(),
+            saved_heads.to_string(),
+            "--d-ff".into(),
+            saved_d_ff.to_string(),
+            "--n-layers".into(),
+            saved_layers.to_string(),
+            "--lowrank-rank".into(),
+            saved_rank.to_string(),
+        ]);
     }
     let start_wall = std::time::SystemTime::now();
-    let mut child = Command::new("setsid")
-        .arg(exe)
-        .args(args)
-        .env("OCTOX_OCTONION_FORWARD_KERNEL", &forward_kernel)
-        .env("OCTOX_OCTONION_DW_KERNEL", &dw_kernel)
+    let mut cmd = Command::new("setsid");
+    cmd.arg(exe).args(args);
+    if settings.lowrank_cpu_offload {
+        if settings.offload_vram_budget_mib > 0 {
+            cmd.env(
+                "OCTOX_OFFLOAD_VRAM_BUDGET_MIB",
+                settings.offload_vram_budget_mib.to_string(),
+            );
+        }
+        cmd.env(
+            "OCTOX_OFFLOAD_GPU_CKPT",
+            if settings.offload_gpu_ckpt { "1" } else { "0" },
+        );
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2491,6 +6969,7 @@ fn launch(
         output: settings.output.clone(),
         total_steps,
         steps_per_epoch,
+        kind: ActiveKind::Pretrain,
     };
     if let Err(error) = save_active_training(&session) {
         let _ = child.kill();
@@ -2504,6 +6983,7 @@ fn launch(
         start_wall,
         total_steps,
         steps_per_epoch,
+        ActiveKind::Pretrain,
     )?;
     if child.try_wait().map_err(|e| e.to_string())?.is_none() {
         return Err("Detached from training monitor; training continues in the background.".into());
@@ -2522,6 +7002,7 @@ impl TuiGuard {
         if let Err(error) = execute!(
             io::stdout(),
             EnterAlternateScreen,
+            EnableMouseCapture,
             TerminalClear(ClearType::All),
             MoveTo(0, 0),
             Hide
@@ -2538,6 +7019,7 @@ impl Drop for TuiGuard {
         let _ = execute!(
             io::stdout(),
             Show,
+            DisableMouseCapture,
             TerminalClear(ClearType::All),
             MoveTo(0, 0),
             LeaveAlternateScreen
@@ -2545,35 +7027,139 @@ impl Drop for TuiGuard {
         let _ = disable_raw_mode();
     }
 }
+
+/// Temporarily hand the mouse back to the terminal so drag-selection and copy work.
+struct MouseCapturePause;
+impl MouseCapturePause {
+    fn enter() -> Self {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+        Self
+    }
+}
+impl Drop for MouseCapturePause {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), EnableMouseCapture);
+    }
+}
+fn checkpoint_manager_from_settings(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    settings: &Settings,
+) -> Result<Option<PathBuf>, String> {
+    let manifest_path = Path::new(&settings.data).join("manifest.json");
+    let manifest_raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest_raw).map_err(|e| e.to_string())?;
+    let tokenizer_sha256 = manifest
+        .get("tokenizer_sha256")
+        .and_then(|value| value.as_str())
+        .ok_or("dataset manifest has no tokenizer SHA-256")?;
+    checkpoint_manager(terminal, Path::new(&settings.output), tokenizer_sha256)
+}
+
 fn tui() -> Result<(), String> {
     let mut settings = fs::read_to_string("target/octox_tui.json")
         .ok()
         .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
         .unwrap_or_default();
     let mut selected = 0usize;
-    let mut message =
-        if read_active_training().is_some_and(|session| process_is_running(session.pid)) {
-            "Training is active in background. Press A to reattach to its monitor.".to_string()
-        } else {
-            "Ready. Select a setting to configure your training run.".to_string()
-        };
+    let mut list_state = ListState::default();
+    let mut hits = ScreenHits::default();
+    let mut focus = Focus::Content;
+    let mut message = if read_active_training()
+        .is_some_and(|session| process_is_running(session.pid, session.kind))
+    {
+        "Training is active in background. Click Attach[A] or press A to reattach to its monitor."
+            .to_string()
+    } else {
+        "Ready. Select a setting to configure your training run.".to_string()
+    };
     let _guard = TuiGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = ratatui::Terminal::new(backend).map_err(|e| e.to_string())?;
     loop {
         terminal
-            .draw(|frame| render(frame, &settings, selected, &message))
+            .draw(|frame| {
+                hits = render(frame, &settings, selected, &message, &mut list_state, focus);
+            })
             .map_err(|e| e.to_string())?;
         if !event::poll(Duration::from_millis(200)).map_err(|e| e.to_string())? {
             continue;
         }
-        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else {
+        let event = event::read().map_err(|e| e.to_string())?;
+        let key_code = if let Some((column, row)) = mouse_left_click(&event) {
+            if let Some((button_index, action)) = hits.button_hit_at(column, row) {
+                focus = Focus::Button(button_index);
+                match action {
+                    "start" => Some(KeyCode::Char('s')),
+                    "attach" => Some(KeyCode::Char('a')),
+                    "checkpoints" => Some(KeyCode::Char('c')),
+                    "inference" => Some(KeyCode::Char('i')),
+                    "posttrain" => Some(KeyCode::Char('l')),
+                    "quit" => Some(KeyCode::Char('q')),
+                    _ => None,
+                }
+            } else if let Some((index, _)) = hits.row_at(column, row) {
+                focus = Focus::Content;
+                selected = index;
+                continue;
+            } else {
+                continue;
+            }
+        } else if let Some(delta) = mouse_wheel_delta(&event) {
+            let len = setting_groups().len();
+            if delta < 0 {
+                selected = selected.saturating_sub(1);
+            } else {
+                selected = (selected + 1).min(len.saturating_sub(1));
+            }
+            continue;
+        } else if let Event::Key(key) = event {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            let button_count = hits.buttons.len();
+            match key.code {
+                KeyCode::Tab => {
+                    focus = focus_next(focus, button_count, true);
+                    continue;
+                }
+                KeyCode::BackTab => {
+                    focus = focus_prev(focus, button_count, true);
+                    continue;
+                }
+                KeyCode::Left | KeyCode::Right if matches!(focus, Focus::Button(_)) => {
+                    focus = focus_step_button(
+                        focus,
+                        button_count,
+                        if key.code == KeyCode::Left { -1 } else { 1 },
+                    );
+                    continue;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') if matches!(focus, Focus::Button(_)) => {
+                    match focus_index(focus)
+                        .and_then(|index| hits.buttons.get(index))
+                        .map(|button| button.action)
+                    {
+                        Some("start") => Some(KeyCode::Char('s')),
+                        Some("attach") => Some(KeyCode::Char('a')),
+                        Some("checkpoints") => Some(KeyCode::Char('c')),
+                        Some("inference") => Some(KeyCode::Char('i')),
+                        Some("posttrain") => Some(KeyCode::Char('l')),
+                        Some("quit") => Some(KeyCode::Char('q')),
+                        _ => continue,
+                    }
+                }
+                other => Some(other),
+            }
+        } else {
             continue;
         };
-        if key.kind != KeyEventKind::Press {
+        let Some(key_code) = key_code else {
             continue;
-        }
-        match key.code {
+        };
+        let row_count = setting_groups().len();
+        match key_code {
             KeyCode::Char('q') | KeyCode::Char('Q') => {
                 save(&settings);
                 break;
@@ -2594,22 +7180,15 @@ fn tui() -> Result<(), String> {
                     Err(error) => message = format!("Cannot attach to training: {error}"),
                 }
             }
+            KeyCode::Char('l') | KeyCode::Char('L') => {
+                match sft_training_screen(&mut terminal, &settings) {
+                    Ok(()) => message = "Returned from Post-training.".into(),
+                    Err(error) => message = format!("Post-training screen unavailable: {error}"),
+                }
+            }
             KeyCode::Char('c') | KeyCode::Char('C') => {
-                let manifest_path = Path::new(&settings.data).join("manifest.json");
-                let manifest_raw = fs::read_to_string(&manifest_path)
-                    .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-                let manifest: serde_json::Value =
-                    serde_json::from_str(&manifest_raw).map_err(|e| e.to_string())?;
-                let tokenizer_sha256 = manifest
-                    .get("tokenizer_sha256")
-                    .and_then(|value| value.as_str())
-                    .ok_or("dataset manifest has no tokenizer SHA-256")?;
-                match checkpoint_manager(
-                    &mut terminal,
-                    Path::new(&settings.output),
-                    tokenizer_sha256,
-                )? {
-                    Some(checkpoint_path) => {
+                match checkpoint_manager_from_settings(&mut terminal, &settings) {
+                    Ok(Some(checkpoint_path)) => {
                         save(&settings);
                         match launch(&settings, &mut terminal, Some(&checkpoint_path)) {
                             Ok(()) => {
@@ -2621,7 +7200,8 @@ fn tui() -> Result<(), String> {
                             Err(error) => message = format!("Resume failed: {error}"),
                         }
                     }
-                    None => message = "Returned from Checkpoint Manager.".into(),
+                    Ok(None) => message = "Returned from Checkpoint Manager.".into(),
+                    Err(error) => message = format!("Checkpoints unavailable: {error}"),
                 }
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -2631,28 +7211,1230 @@ fn tui() -> Result<(), String> {
                     Err(error) => message = error,
                 }
             }
-            KeyCode::Up => selected = selected.saturating_sub(1),
-            KeyCode::Down => {
-                selected = (selected + 1).min(setting_rows(&settings).len().saturating_sub(1));
+            KeyCode::Up if focus == Focus::Content => selected = selected.saturating_sub(1),
+            KeyCode::Down if focus == Focus::Content => {
+                selected = (selected + 1).min(row_count.saturating_sub(1))
             }
-            KeyCode::Enter => {
-                edit_setting(&mut settings, selected, &mut terminal).map_err(|e| e.to_string())?;
-                save(&settings);
-                message = "Setting saved.".into();
+            KeyCode::PageUp if focus == Focus::Content => selected = selected.saturating_sub(10),
+            KeyCode::PageDown if focus == Focus::Content => {
+                selected = (selected + 10).min(row_count.saturating_sub(1))
             }
-            KeyCode::Char(' ') => {
-                toggle(&mut settings, selected);
+            KeyCode::Home if focus == Focus::Content => selected = 0,
+            KeyCode::End if focus == Focus::Content => selected = row_count.saturating_sub(1),
+            KeyCode::Enter if focus == Focus::Content => {
+                let group_index = settings_group_screen(&mut terminal, &mut settings, selected)
+                    .map_err(|e| e.to_string())?;
+                selected = group_index.min(row_count.saturating_sub(1));
                 save(&settings);
-            }
-            KeyCode::Left | KeyCode::Right if selected == 9 => {
-                toggle(&mut settings, selected);
-                save(&settings);
+                message = format!(
+                    "Returned from settings group: {}.",
+                    setting_groups()
+                        .get(selected)
+                        .map(|group| group.title)
+                        .unwrap_or("settings")
+                );
             }
             _ => {}
         }
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod sft_tui_tests {
+    use super::{
+        ActiveKind, ActiveTraining, BG_SELECTED, ButtonHit, Focus, ListHit, ScreenHits, Settings,
+        SftSettings, TextEditor, adapter_step_from_path, apply_setting_value,
+        apply_sft_setting_value, discover_compatible_adapters, focus_next, focus_prev,
+        focus_step_button, format_command, inference_adapter_search_dirs, is_toggle_setting,
+        log_tail, render, render_inference_playground, render_settings_group,
+        render_sft_group_screen, render_sft_screen, render_training_monitor, setting_groups,
+        setting_help, setting_rows, sft_cli_args, sft_output_preflight, sft_resource_estimate,
+        sft_setting_groups, sft_setting_help, sft_setting_rows, sft_steps_per_epoch,
+        toggle_setting, validate_settings, validate_sft_settings, dpo_cli_args,
+        dpo_init_adapter_preflight, dpo_output_preflight, dpo_steps_per_epoch, latest_sft_adapter,
+        live_metrics, resolve_dpo_init_adapter, sft_lora_config, validate_dpo_settings,
+        validate_dpo_values,
+    };
+    use octox::sft::adapter::{AdapterMetadata, ModelConfigRecord};
+    use octox::sft::cli::SFT_EXAMPLE_JSONL;
+    use octox::sft::lora::LoraConfig;
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect, widgets::ListState};
+
+    #[test]
+    fn screen_hits_map_buttons_and_scrolled_list_rows() {
+        let hits = ScreenHits {
+            buttons: vec![ButtonHit {
+                action: "start",
+                area: Rect::new(2, 5, 10, 3),
+            }],
+            list: Some(ListHit {
+                area: Rect::new(0, 0, 20, 10),
+                offset: 4,
+                len: 12,
+            }),
+        };
+        assert_eq!(hits.button_at(2, 5), Some("start"));
+        assert_eq!(hits.button_at(11, 7), Some("start"));
+        assert_eq!(hits.button_at(12, 5), None);
+        assert_eq!(hits.button_at(2, 8), None);
+        assert_eq!(hits.row_at(1, 1), Some((4, 0)));
+        assert_eq!(hits.row_at(18, 8), Some((11, 7)));
+        assert_eq!(hits.row_at(19, 1), None);
+        assert_eq!(hits.row_at(0, 1), None);
+        assert_eq!(hits.row_at(1, 0), None);
+        assert_eq!(hits.row_at(1, 9), None);
+
+        let clipped = ScreenHits {
+            buttons: Vec::new(),
+            list: Some(ListHit {
+                area: Rect::new(0, 0, 20, 10),
+                offset: 10,
+                len: 12,
+            }),
+        };
+        assert_eq!(clipped.row_at(1, 1), Some((10, 0)));
+        assert_eq!(clipped.row_at(1, 2), Some((11, 1)));
+        assert_eq!(clipped.row_at(1, 3), None);
+    }
+
+    #[test]
+    fn screens_render_clickable_controls_and_scroll_selection() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let settings = Settings::default();
+        let mut state = ListState::default();
+        let mut hits = ScreenHits::default();
+        terminal
+            .draw(|frame| {
+                hits = render(frame, &settings, 2, "ready", &mut state, Focus::Content);
+            })
+            .unwrap();
+        for action in ["start", "attach", "checkpoints", "inference", "posttrain", "quit"] {
+            assert!(
+                hits.buttons.iter().any(|button| button.action == action),
+                "missing main-screen button {action}"
+            );
+        }
+        assert!(buffer_text(&terminal).contains("PostTrain"));
+        assert_eq!(state.selected(), Some(2));
+        let list = hits.list.as_ref().unwrap();
+        assert_eq!(list.len, setting_groups().len());
+        assert_eq!(
+            hits.row_at(list.area.x + 1, list.area.y + 1),
+            Some((state.offset(), 0))
+        );
+
+        let sft = SftSettings::default();
+        let mut sft_state = ListState::default();
+        let mut sft_hits = ScreenHits::default();
+        terminal
+            .draw(|frame| {
+                sft_hits =
+                    render_sft_screen(frame, &sft, 1, "ready", &mut sft_state, Focus::Content);
+            })
+            .unwrap();
+        for action in ["start_sft", "start_dpo", "back"] {
+            assert!(
+                sft_hits
+                    .buttons
+                    .iter()
+                    .any(|button| button.action == action),
+                "missing SFT-screen button {action}"
+            );
+        }
+        let sft_text = buffer_text(&terminal);
+        assert!(sft_text.contains("POST-TRAINING · SFT + DPO"));
+        assert!(sft_text.contains("Start SFT+LoRA (S)"));
+        assert!(sft_text.contains("Start DPO (D)"));
+        assert!(sft_text.contains("octox dpo"));
+        assert_eq!(sft_state.selected(), Some(1));
+        let list = sft_hits.list.as_ref().unwrap();
+        assert_eq!(list.len, sft_setting_groups().len());
+        assert_eq!(
+            sft_hits.row_at(list.area.x + 1, list.area.y + 1),
+            Some((sft_state.offset(), 0))
+        );
+
+        let mut inference_hits = ScreenHits::default();
+        terminal
+            .draw(|frame| {
+                inference_hits = render_inference_playground(
+                    frame,
+                    "model",
+                    "line\nline",
+                    "prompt",
+                    "ready",
+                    0,
+                    true,
+                    Focus::Content,
+                );
+            })
+            .unwrap();
+        for action in ["generate", "back"] {
+            assert!(
+                inference_hits
+                    .buttons
+                    .iter()
+                    .any(|button| button.action == action),
+                "missing inference-screen button {action}"
+            );
+        }
+    }
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn settings_groups_cover_every_parameter_once() {
+        let rows = setting_rows(&Settings::default());
+        let mut seen = vec![false; rows.len()];
+        for group in setting_groups() {
+            assert!(!group.title.is_empty());
+            assert!(!group.summary.is_empty());
+            assert!(!group.indices.is_empty());
+            for &index in group.indices {
+                assert!(index < seen.len(), "group index {index} out of range");
+                assert!(!seen[index], "duplicate group index {index}");
+                seen[index] = true;
+                let help = setting_help(index);
+                assert!(!help.description.is_empty());
+                assert!(!help.expected.is_empty());
+            }
+        }
+        assert!(
+            seen.into_iter().all(|covered| covered),
+            "pretraining groups must cover every setting row"
+        );
+
+        let sft_rows = sft_setting_rows(&SftSettings::default());
+        let mut seen = vec![false; sft_rows.len()];
+        for group in sft_setting_groups() {
+            assert!(!group.title.is_empty());
+            assert!(!group.summary.is_empty());
+            assert!(!group.indices.is_empty());
+            for &index in group.indices {
+                assert!(index < seen.len(), "SFT group index {index} out of range");
+                assert!(!seen[index], "duplicate SFT group index {index}");
+                seen[index] = true;
+                let help = sft_setting_help(index);
+                assert!(!help.description.is_empty());
+                assert!(!help.expected.is_empty());
+            }
+        }
+        assert!(
+            seen.into_iter().all(|covered| covered),
+            "SFT groups must cover every setting row"
+        );
+    }
+
+    #[test]
+    fn group_screens_render_help_and_navigation_buttons() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut settings = Settings::default();
+        settings.batch = 16;
+        let rows = setting_rows(&settings);
+        let mut state = ListState::default();
+        let mut hits = ScreenHits::default();
+        terminal
+            .draw(|frame| {
+                hits =
+                    render_settings_group(frame, &rows, 1, 0, "ready", &mut state, Focus::Content);
+            })
+            .unwrap();
+        for action in ["prev", "all", "next"] {
+            assert!(
+                hits.buttons.iter().any(|button| button.action == action),
+                "missing group-screen button {action}"
+            );
+        }
+        let list = hits.list.as_ref().unwrap();
+        assert_eq!(list.len, setting_groups()[1].indices.len());
+        assert_eq!(
+            hits.row_at(list.area.x + 1, list.area.y + 1),
+            Some((state.offset(), 0))
+        );
+        let text = buffer_text(&terminal);
+        assert!(text.contains("SETTINGS · Training"), "missing group header");
+        assert!(text.contains("SETTING HELP"), "missing help panel");
+        assert!(text.contains("DESCRIPTION"), "missing description section");
+        assert!(
+            text.contains("EXPECTED INPUT"),
+            "missing expected input section"
+        );
+        assert!(
+            text.contains("Integer 1..=64"),
+            "missing batch-size expected hint"
+        );
+
+        let mut sft = SftSettings::default();
+        sft.validation_interval = 100;
+        let sft_rows = sft_setting_rows(&sft);
+        let mut sft_state = ListState::default();
+        let mut sft_hits = ScreenHits::default();
+        terminal
+            .draw(|frame| {
+                sft_hits = render_sft_group_screen(
+                    frame,
+                    &sft_rows,
+                    1,
+                    0,
+                    "ready",
+                    &mut sft_state,
+                    Focus::Content,
+                );
+            })
+            .unwrap();
+        for action in ["prev", "all", "next"] {
+            assert!(
+                sft_hits
+                    .buttons
+                    .iter()
+                    .any(|button| button.action == action),
+                "missing SFT group-screen button {action}"
+            );
+        }
+        let list = sft_hits.list.as_ref().unwrap();
+        assert_eq!(list.len, sft_setting_groups()[1].indices.len());
+        let text = buffer_text(&terminal);
+        assert!(
+            text.contains("POST-TRAINING · Training"),
+            "missing post-training group header"
+        );
+        assert!(text.contains("SETTING HELP"), "missing SFT help panel");
+        assert!(
+            text.contains("Positive integer steps"),
+            "missing SFT validation expected hint"
+        );
+    }
+
+    #[test]
+    fn text_editor_supports_typo_correction() {
+        let mut editor = TextEditor::new("learing");
+        assert_eq!(editor.cursor, 7);
+        for _ in 0..3 {
+            editor.left();
+        }
+        editor.insert('n');
+        assert_eq!(editor.text(), "learning");
+        assert_eq!(editor.cursor, 5);
+
+        editor.home();
+        editor.delete();
+        assert_eq!(editor.text(), "earning");
+        editor.insert('l');
+        assert_eq!(editor.text(), "learning");
+
+        editor.end();
+        editor.insert('x');
+        editor.backspace();
+        assert_eq!(editor.text(), "learning");
+
+        editor.home();
+        editor.right();
+        editor.delete();
+        assert_eq!(editor.text(), "larning");
+        editor.insert('e');
+        assert_eq!(editor.text(), "learning");
+
+        editor.end();
+        editor.left();
+        editor.insert('!');
+        assert_eq!(editor.text(), "learnin!g");
+        editor.backspace();
+        editor.right();
+        editor.insert('x');
+        assert_eq!(editor.text(), "learningx");
+
+        let mut words = TextEditor::new("hello wrld");
+        words.delete_word_back();
+        assert_eq!(words.text(), "hello ");
+        words.insert('w');
+        words.insert('o');
+        words.insert('r');
+        words.insert('l');
+        words.insert('d');
+        assert_eq!(words.text(), "hello world");
+
+        words.clear();
+        assert_eq!(words.text(), "");
+        assert_eq!(words.cursor, 0);
+        words.backspace();
+        words.delete();
+        words.left();
+        words.right();
+        assert_eq!(words.text(), "");
+    }
+
+    #[test]
+    fn training_monitor_renders_progress_and_loss_graph() {
+        let dir = std::env::temp_dir().join(format!("octox_monitor_graph_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut metrics = String::new();
+        for (step, loss) in [5.0, 4.5, 3.8, 3.1, 2.7, 2.2, 1.9, 1.5]
+            .into_iter()
+            .enumerate()
+        {
+            metrics.push_str(&format!(
+                "{{\"step\":{},\"epoch\":0,\"train_loss\":{loss},\"elapsed_seconds\":{}}}\n",
+                step + 1,
+                step + 1
+            ));
+        }
+        std::fs::write(dir.join("metrics.jsonl"), metrics).unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut hits = ScreenHits::default();
+        terminal
+            .draw(|frame| {
+                hits = render_training_monitor(
+                    frame,
+                    std::process::id(),
+                    Some(&dir),
+                    std::time::Instant::now(),
+                    10,
+                    5,
+                    false,
+                    None,
+                    None,
+                    ActiveKind::Pretrain,
+                );
+            })
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("PROGRESS"), "progress panel missing");
+        assert!(text.contains("80.0%"), "progress percentage missing");
+        assert!(text.contains("LOSS GRAPH"), "loss graph panel missing");
+        assert!(text.contains('▇'), "loss graph levels missing");
+        assert!(text.contains('▆'), "loss graph levels missing");
+        assert!(text.contains('▄'), "loss graph levels missing");
+        assert!(text.contains('▃'), "loss graph levels missing");
+        assert!(text.contains('▁'), "loss graph levels missing");
+        assert_eq!(hits.buttons.len(), 1);
+        assert_eq!(hits.buttons[0].action, "detach");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_cycles_like_window_tab_order() {
+        assert_eq!(focus_next(Focus::Content, 3, true), Focus::Button(0));
+        assert_eq!(focus_next(Focus::Button(0), 3, true), Focus::Button(1));
+        assert_eq!(focus_next(Focus::Button(2), 3, true), Focus::Content);
+        assert_eq!(focus_prev(Focus::Content, 3, true), Focus::Button(2));
+        assert_eq!(focus_prev(Focus::Button(0), 3, true), Focus::Content);
+        assert_eq!(focus_prev(Focus::Button(2), 3, true), Focus::Button(1));
+        assert_eq!(focus_next(Focus::Button(0), 2, false), Focus::Button(1));
+        assert_eq!(focus_next(Focus::Button(1), 2, false), Focus::Button(0));
+        assert_eq!(focus_prev(Focus::Button(0), 2, false), Focus::Button(1));
+        assert_eq!(focus_step_button(Focus::Button(0), 3, -1), Focus::Button(2));
+        assert_eq!(focus_step_button(Focus::Button(2), 3, 1), Focus::Button(0));
+        assert_eq!(focus_step_button(Focus::Content, 3, 1), Focus::Content);
+    }
+
+    #[test]
+    fn button_bars_fill_the_full_screen_width() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let settings = Settings::default();
+        let mut state = ListState::default();
+        let mut hits = ScreenHits::default();
+        terminal
+            .draw(|frame| {
+                hits = render(frame, &settings, 0, "ready", &mut state, Focus::Button(2));
+            })
+            .unwrap();
+        assert_eq!(hits.buttons.len(), 6);
+        assert_eq!(hits.buttons[0].area.x, 0);
+        let last = hits.buttons.last().unwrap();
+        assert_eq!(last.area.x + last.area.width, 80);
+        for pair in hits.buttons.windows(2) {
+            assert!(pair[0].area.x + pair[0].area.width < pair[1].area.x);
+            assert!(pair[1].area.width.abs_diff(pair[0].area.width) <= 1);
+        }
+        let focused = hits.buttons[2].area;
+        let unfocused = hits.buttons[0].area;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(
+            buffer
+                .cell((focused.x + 1, focused.y + 1))
+                .map(|cell| cell.bg),
+            Some(BG_SELECTED)
+        );
+        assert_ne!(
+            buffer
+                .cell((unfocused.x + 1, unfocused.y + 1))
+                .map(|cell| cell.bg),
+            Some(BG_SELECTED)
+        );
+
+        let sft = SftSettings::default();
+        let mut sft_state = ListState::default();
+        let mut sft_hits = ScreenHits::default();
+        terminal
+            .draw(|frame| {
+                sft_hits =
+                    render_sft_screen(frame, &sft, 0, "ready", &mut sft_state, Focus::Button(0));
+            })
+            .unwrap();
+        assert_eq!(sft_hits.buttons.len(), 3);
+        assert_eq!(sft_hits.buttons[0].area.x, 0);
+        assert_eq!(
+            sft_hits.buttons[2].area.x + sft_hits.buttons[2].area.width,
+            80
+        );
+        for button in &sft_hits.buttons {
+            assert!(button.area.width >= 24);
+        }
+
+        let mut inference_hits = ScreenHits::default();
+        terminal
+            .draw(|frame| {
+                inference_hits = render_inference_playground(
+                    frame,
+                    "model",
+                    "line",
+                    "prompt",
+                    "ready",
+                    0,
+                    true,
+                    Focus::Button(1),
+                );
+            })
+            .unwrap();
+        assert_eq!(inference_hits.buttons.len(), 2);
+        assert_eq!(inference_hits.buttons[0].area.x, 0);
+        assert_eq!(
+            inference_hits.buttons[1].area.x + inference_hits.buttons[1].area.width,
+            80
+        );
+    }
+
+    #[test]
+    fn rejects_reusing_sft_output_without_resume_adapter() {
+        let path =
+            std::env::temp_dir().join(format!("octox_sft_tui_output_{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("sft_run.json"), "{}").unwrap();
+        let mut settings = SftSettings::default();
+        settings.output = path.display().to_string();
+        let error = sft_output_preflight(&settings).unwrap_err();
+        assert!(error.contains("already has sft_run.json"));
+        assert!(error.contains("saved adapters: none yet"));
+        assert!(error.contains("Resume adapter"));
+
+        settings.resume = "target/octox_run_sft/adapters/adapter-000100".into();
+        assert!(sft_output_preflight(&settings).is_ok());
+        settings.resume.clear();
+        std::fs::remove_file(path.join("sft_run.json")).unwrap();
+        assert!(sft_output_preflight(&settings).is_ok());
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn estimates_sft_resources_from_base_run_config() {
+        let path =
+            std::env::temp_dir().join(format!("octox_sft_tui_estimate_{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("run.json"),
+            r#"{
+                "vocab_size": 8192,
+                "d_model": 2048,
+                "heads": 32,
+                "d_ff": 8192,
+                "sequence_length": 512,
+                "layers": 4,
+                "tie_weights": true,
+                "matrix_kernel": "lowrank",
+                "lowrank_rank": 64
+            }"#,
+        )
+        .unwrap();
+        let mut settings = SftSettings::default();
+        settings.base_checkpoint = path.display().to_string();
+        settings.batch_size = 8;
+        settings.max_seq_len = 0;
+        settings.lora_rank = 8;
+        settings.lora_targets = "all".into();
+        settings.lora_layers = "all".into();
+        let estimate = sft_resource_estimate(&settings).unwrap();
+        assert_eq!(estimate.base_params, 26_230_784);
+        assert_eq!(estimate.base_weight_bytes, 104_923_136);
+        assert_eq!(estimate.lora_params, 1_179_648);
+        assert_eq!(estimate.seq_len, 512);
+        assert_eq!(estimate.micro_batch, 4);
+        assert_eq!(estimate.effective_batch, 8);
+        assert_eq!(estimate.lora_layer_count, 4);
+        assert_eq!(estimate.lora_target_count, 6);
+        let gib = 1024u64 * 1024 * 1024;
+        assert!(
+            estimate.vram_peak_bytes > 3 * gib && estimate.vram_peak_bytes < (4 * gib),
+            "unexpected VRAM estimate {}",
+            estimate.vram_peak_bytes
+        );
+        assert!(estimate.ram_bytes > 400 * 1024 * 1024 && estimate.ram_bytes < 800 * 1024 * 1024);
+
+        settings.micro_batch_size = 1;
+        let single = sft_resource_estimate(&settings).unwrap();
+        assert_eq!(single.micro_batch, 1);
+        assert!(single.vram_peak_bytes < estimate.vram_peak_bytes);
+        settings.micro_batch_size = 0;
+
+        // Restricting layers/targets reduces adapter estimates; invalid model
+        // sequence or missing base metadata returns a readable error.
+        settings.lora_layers = "0,2-3".into();
+        settings.lora_targets = "q,k".into();
+        let smaller = sft_resource_estimate(&settings).unwrap();
+        assert_eq!(smaller.lora_layer_count, 3);
+        assert_eq!(smaller.lora_target_count, 2);
+        assert!(smaller.lora_params < estimate.lora_params);
+
+        settings.max_seq_len = 1024;
+        assert!(
+            sft_resource_estimate(&settings)
+                .unwrap_err()
+                .contains("3..=512")
+        );
+        settings.max_seq_len = 0;
+        settings.base_checkpoint = path.join("missing").display().to_string();
+        assert!(
+            sft_resource_estimate(&settings)
+                .unwrap_err()
+                .contains("run.json")
+        );
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn reports_last_nonempty_log_lines_for_failed_launch() {
+        let path =
+            std::env::temp_dir().join(format!("octox_sft_tui_log_{}.log", std::process::id()));
+        std::fs::write(&path, "first\n\nsecond line  \nthird\n").unwrap();
+        assert_eq!(log_tail(&path, 2).as_deref(), Some("second line | third"));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(log_tail(&path, 2), None);
+    }
+
+    #[test]
+    fn counts_sft_steps_per_epoch_from_jsonl() {
+        let path =
+            std::env::temp_dir().join(format!("octox_sft_tui_steps_{}.jsonl", std::process::id()));
+        std::fs::write(
+            &path,
+            "{\"output\":\"a\"}\n\n{\"output\":\"b\"}\n{\"output\":\"c\"}\n",
+        )
+        .unwrap();
+        let steps = sft_steps_per_epoch(path.to_str().unwrap(), 2).unwrap();
+        assert_eq!(steps, 1);
+        assert!(sft_steps_per_epoch(path.to_str().unwrap(), 4).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn active_training_session_supports_pretrain_sft_and_dpo_kinds() {
+        let legacy: ActiveTraining = serde_json::from_str(
+            r#"{"pid":1,"output":"target/run","total_steps":10,"steps_per_epoch":5}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.kind, ActiveKind::Pretrain);
+
+        let sft: ActiveTraining = serde_json::from_str(
+            r#"{"pid":2,"output":"target/sft","total_steps":20,"steps_per_epoch":4,"kind":"sft"}"#,
+        )
+        .unwrap();
+        assert_eq!(sft.kind, ActiveKind::Sft);
+
+        let dpo: ActiveTraining = serde_json::from_str(
+            r#"{"pid":3,"output":"target/dpo","total_steps":30,"steps_per_epoch":6,"kind":"dpo"}"#,
+        )
+        .unwrap();
+        assert_eq!(dpo.kind, ActiveKind::Dpo);
+    }
+
+    #[test]
+    fn shares_valid_example_jsonl_with_cli() {
+        let value: serde_json::Value = serde_json::from_str(SFT_EXAMPLE_JSONL).unwrap();
+        assert!(value.get("instruction").and_then(|v| v.as_str()).is_some());
+        assert!(value.get("output").and_then(|v| v.as_str()).is_some());
+    }
+
+    #[test]
+    fn builds_sft_cli_args_for_training_and_resume() {
+        let mut settings = SftSettings::default();
+        settings.validation_data = "data/val.jsonl".into();
+        settings.resume = "target/octox_sft/adapters/adapter-000100".into();
+        settings.lora_targets = "q,k,v,o,ffn_expand,ffn_contract".into();
+        settings.lora_layers = "0,2-3".into();
+        let args = sft_cli_args(&settings).unwrap();
+        assert_eq!(args[0], "sft");
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--validation-data", "data/val.jsonl"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--resume", "target/octox_sft/adapters/adapter-000100"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--lora-layers", "0,2-3"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--validation-interval", "1000"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--validation-batches", "0"]));
+        assert!(format_command(&args).starts_with("sft --base-checkpoint "));
+
+        let mut invalid = SftSettings::default();
+        invalid.validation_interval = 0;
+        assert!(
+            sft_cli_args(&invalid)
+                .unwrap_err()
+                .contains("Validation every")
+        );
+    }
+
+    #[test]
+    fn sft_cli_args_rejects_missing_or_invalid_configuration() {
+        let mut settings = SftSettings::default();
+        settings.base_checkpoint.clear();
+        assert!(
+            sft_cli_args(&settings)
+                .unwrap_err()
+                .contains("Base checkpoint")
+        );
+
+        let mut settings = SftSettings::default();
+        settings.lora_targets = "not_a_target".into();
+        assert!(sft_cli_args(&settings).is_err());
+
+        let mut settings = SftSettings::default();
+        settings.lora_dropout = 1.0;
+        assert!(sft_cli_args(&settings).is_err());
+
+        let mut settings = SftSettings::default();
+        settings.learning_rate = 0.0;
+        assert!(sft_cli_args(&settings).is_err());
+    }
+    #[test]
+    fn discovers_only_compatible_sft_adapters_nearest_latest_first() {
+        let root = std::env::temp_dir().join(format!(
+            "octox_tui_adapter_discovery_{}",
+            std::process::id()
+        ));
+        let sft_output = root.join("sft_run");
+        let main_output = root.join("base_run");
+        std::fs::create_dir_all(&main_output).unwrap();
+        for (step, base_sha) in [
+            (10usize, "base-sha"),
+            (20usize, "base-sha"),
+            (30, "other-base"),
+        ] {
+            let adapter_dir = sft_output
+                .join("adapters")
+                .join(format!("adapter-{step:06}"));
+            std::fs::create_dir_all(&adapter_dir).unwrap();
+            std::fs::write(adapter_dir.join("adapter.bin"), b"dummy").unwrap();
+            let metadata = serde_json::json!({
+                "format_version": 1,
+                "base_model_sha256": base_sha,
+                "base_checkpoint_identity": null,
+                "tokenizer_sha256": "token-sha",
+                "model_config": {
+                    "vocab_size": 16, "d_model": 8, "n_heads": 2, "seq_len": 8,
+                    "d_ff": 32, "n_layers": 1, "pad_token_id": 0, "tie_weights": false,
+                    "moe_enabled": false, "moe_experts": 2, "moe_start_layer": 0
+                },
+                "lora": {
+                    "rank": 8, "alpha": 16.0, "dropout": 0.05,
+                    "target_modules": ["q"], "target_layers": null
+                },
+                "created_unix_seconds": step as u64,
+                "tensor_count": 2,
+                "parameter_count": 128,
+                "weights_bytes": 512,
+                "weights_sha256": "weights-sha",
+                "training": {
+                    "completed_steps": step,
+                    "next_epoch": 0,
+                    "next_position": 0,
+                    "parameter_ids": [],
+                    "optimizer_sha256": null
+                }
+            });
+            std::fs::write(
+                adapter_dir.join("adapter.json"),
+                serde_json::to_vec(&metadata).unwrap(),
+            )
+            .unwrap();
+        }
+        let search_dirs = inference_adapter_search_dirs(&main_output, Some(sft_output.as_path()));
+        assert!(search_dirs.contains(&sft_output));
+        let found = discover_compatible_adapters(&search_dirs, "base-sha", Some("token-sha"));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].step, 20);
+        assert_eq!(found[1].step, 10);
+        assert!(found.iter().all(|candidate| {
+            candidate
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("adapter-"))
+        }));
+        assert!(
+            discover_compatible_adapters(&search_dirs, "base-sha", Some("wrong-token")).is_empty()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parses_adapter_steps_and_inference_search_suffixes() {
+        use std::path::Path;
+        assert_eq!(
+            adapter_step_from_path(Path::new("adapters/adapter-000123")),
+            123
+        );
+        assert_eq!(adapter_step_from_path(Path::new("x/adapter-7_resume")), 7);
+        assert_eq!(adapter_step_from_path(Path::new("x/adapter-abc")), 0);
+        assert_eq!(adapter_step_from_path(Path::new("x/adapter-12x")), 0);
+    }
+
+    #[test]
+    fn pretrain_settings_block_invalid_and_conflicting_values() {
+        let base = Settings::default();
+        assert!(validate_settings(&base).is_ok());
+        assert!(is_toggle_setting(27));
+        assert!(!is_toggle_setting(28));
+
+        // d_model edits auto-sync d_ff when the previous ratio was valid.
+        let mut settings = base.clone();
+        apply_setting_value(&mut settings, 17, "1024").unwrap();
+        assert_eq!(settings.d_model, 1024);
+        assert_eq!(settings.d_ff, 4096);
+        assert!(apply_setting_value(&mut settings, 17, "1000").is_err());
+
+        // d_model must divide by heads and d_ff must equal 4 * d_model.
+        let mut settings = base.clone();
+        let error = apply_setting_value(&mut settings, 18, "3").unwrap_err();
+        assert!(error.contains("divisible"), "{error}");
+        assert_eq!(settings.n_heads, base.n_heads);
+        let error = apply_setting_value(&mut settings, 19, "100").unwrap_err();
+        assert!(error.contains("4 * d_model"), "{error}");
+        assert_eq!(settings.d_ff, base.d_ff);
+        let error = apply_setting_value(&mut settings, 21, "999999").unwrap_err();
+        assert!(error.contains("LowRank rank"), "{error}");
+        assert_eq!(settings.lowrank_rank, base.lowrank_rank);
+        let error = apply_setting_value(&mut settings, 13, "1").unwrap_err();
+        assert!(error.contains("MoE experts"), "{error}");
+        assert_eq!(settings.moe_experts, base.moe_experts);
+
+        // MoE first layer has to stay below n_layers when MoE is enabled.
+        let mut settings = base.clone();
+        settings.moe = true;
+        settings.moe_start_layer = 2;
+        settings.n_layers = 4;
+        let error = apply_setting_value(&mut settings, 20, "2").unwrap_err();
+        assert!(error.contains("MoE first layer"), "{error}");
+        assert_eq!(settings.n_layers, 4);
+
+        // Muon conflicts with LowRank CPU offload in both edit orderings.
+        let mut settings = base.clone();
+        settings.lowrank_cpu_offload = true;
+        let error = apply_setting_value(&mut settings, 22, "muon").unwrap_err();
+        assert!(error.contains("Conflict"), "{error}");
+        assert_eq!(settings.optimizer, "adamw");
+        let mut settings = base.clone();
+        settings.optimizer = "muon".into();
+        let error = toggle_setting(&mut settings, 9).unwrap_err();
+        assert!(error.contains("Conflict"), "{error}");
+        assert!(!settings.lowrank_cpu_offload);
+        assert!(validate_settings(&settings).is_ok());
+
+        // Invalid optimizer, ranges and numeric syntax are rejected without mutation.
+        let mut settings = base.clone();
+        assert!(apply_setting_value(&mut settings, 22, "soap").is_err());
+        assert!(apply_setting_value(&mut settings, 23, "1.5").is_err());
+        assert!(apply_setting_value(&mut settings, 24, "0").is_err());
+        assert!(apply_setting_value(&mut settings, 25, "1").is_err());
+        assert!(apply_setting_value(&mut settings, 26, "-0.1").is_err());
+        assert!(apply_setting_value(&mut settings, 2, "0").is_err());
+        assert!(apply_setting_value(&mut settings, 3, "101").is_err());
+        assert_eq!(settings.optimizer, base.optimizer);
+        assert_eq!(settings.min_lr_ratio, base.min_lr_ratio);
+        assert_eq!(settings.batch, base.batch);
+        assert_eq!(settings.epochs, base.epochs);
+    }
+
+    #[test]
+    fn sft_settings_block_invalid_moe_aux_loss_and_conflicts() {
+        let mut settings = SftSettings::default();
+        apply_sft_setting_value(&mut settings, 23, "0.01").unwrap();
+        assert!((settings.moe_aux_loss - 0.01).abs() < 1e-6);
+        let baseline = settings.clone();
+        let error = apply_sft_setting_value(&mut settings, 23, "-0.1").unwrap_err();
+        assert!(error.contains("MoE aux-loss"), "{error}");
+        assert!((settings.moe_aux_loss - 0.01).abs() < 1e-6);
+        assert!(apply_sft_setting_value(&mut settings, 23, "nan").is_err());
+
+        assert!(apply_sft_setting_value(&mut settings, 10, "2").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 13, "1.0").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 20, "1.0").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 21, "bad_target").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 22, "bad_layer").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 2, "").is_err());
+        assert_eq!(settings, baseline);
+
+        let args = sft_cli_args(&settings).unwrap();
+        assert!(args.windows(2).any(|w| w == ["--moe-aux-loss", "0.01"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--micro-batch-size", "0"])
+        );
+        assert!(args.iter().any(|arg| arg == "--no-gradient-checkpointing"));
+
+        apply_sft_setting_value(&mut settings, 24, "2").unwrap();
+        assert_eq!(settings.micro_batch_size, 2);
+        assert!(apply_sft_setting_value(&mut settings, 24, "99").is_err());
+        apply_sft_setting_value(&mut settings, 25, "on").unwrap();
+        assert!(settings.gradient_checkpointing);
+        let args = sft_cli_args(&settings).unwrap();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--micro-batch-size", "2"])
+        );
+        assert!(args.iter().any(|arg| arg == "--gradient-checkpointing"));
+        apply_sft_setting_value(&mut settings, 25, "off").unwrap();
+        assert!(!settings.gradient_checkpointing);
+        assert!(apply_sft_setting_value(&mut settings, 25, "maybe").is_err());
+
+        settings.base_checkpoint.clear();
+        assert!(validate_sft_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn sft_tui_rows_keep_lowrank_lora_fields_and_defaults() {
+        let settings = SftSettings::default();
+        let rows = sft_setting_rows(&settings);
+        assert_eq!(rows.len(), 37);
+        let labels: Vec<&str> = rows.iter().map(|(label, _)| *label).collect();
+        assert_eq!(labels[0], "Base checkpoint");
+        assert_eq!(labels[8], "Max steps");
+        assert_eq!(labels[18], "LoRA rank");
+        assert_eq!(labels[22], "LoRA layers");
+        assert_eq!(labels[23], "MoE aux-loss");
+        assert_eq!(labels[24], "Micro-batch");
+        assert_eq!(labels[25], "Gradient checkpointing");
+        assert_eq!(labels[26], "DPO preferences JSONL");
+        assert_eq!(labels[27], "DPO output directory");
+        assert_eq!(labels[28], "DPO init adapter");
+        assert_eq!(labels[29], "DPO max steps");
+        assert_eq!(labels[30], "DPO resume");
+        assert_eq!(labels[31], "DPO batch size");
+        assert_eq!(labels[32], "DPO max sequence length");
+        assert_eq!(labels[33], "DPO learning rate");
+        assert_eq!(labels[34], "DPO beta");
+        assert_eq!(labels[35], "DPO save every");
+        assert_eq!(labels[36], "DPO log every");
+        assert_eq!(rows[24].1, "Auto");
+        assert_eq!(rows[25].1, "false");
+        assert_eq!(rows[28].1, "Auto (latest SFT adapter)");
+        assert_eq!(rows[32].1, "Model max");
+        assert_eq!(rows[29].1, "100");
+        assert_eq!(rows[31].1, "4");
+        assert_eq!(rows[34].1, "0.1");
+        assert!(rows.iter().all(|(label, _)| !label.contains("kernel")));
+        assert_eq!(settings.lora_rank, 8);
+        assert_eq!(settings.lora_targets, "all");
+        assert_eq!(settings.lora_layers, "all");
+        assert_eq!(settings.micro_batch_size, 0);
+        assert!(!settings.gradient_checkpointing);
+        assert_eq!(sft_setting_groups().len(), 4);
+        assert_eq!(sft_setting_groups()[3].title, "DPO");
+        assert_eq!(
+            sft_setting_groups()[3].indices,
+            &[26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
+        );
+        assert_eq!(settings.dpo_data, "data/dpo_preferences.jsonl");
+        assert_eq!(settings.dpo_output, "target/octox_sft_dpo");
+        assert_eq!(settings.dpo_max_seq_len, 0);
+        assert_eq!(settings.dpo_beta, 0.1);
+    }
+
+    fn write_fake_sft_adapter(dir: &std::path::Path, lora: &LoraConfig) {
+        std::fs::create_dir_all(dir).unwrap();
+        let metadata = AdapterMetadata {
+            format_version: 1,
+            base_model_sha256: "base-sha".into(),
+            base_checkpoint_identity: None,
+            tokenizer_sha256: None,
+            model_config: ModelConfigRecord {
+                vocab_size: 8,
+                d_model: 4,
+                n_heads: 2,
+                seq_len: 8,
+                d_ff: 8,
+                n_layers: 1,
+                pad_token_id: 0,
+                tie_weights: true,
+                moe_enabled: false,
+                moe_experts: 1,
+                moe_start_layer: 0,
+            },
+            lora: lora.clone(),
+            created_unix_seconds: 1,
+            tensor_count: 0,
+            parameter_count: 0,
+            weights_bytes: 0,
+            weights_sha256: String::new(),
+            training: None,
+        };
+        std::fs::write(
+            dir.join("adapter.json"),
+            serde_json::to_vec_pretty(&metadata).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("adapter.bin"), b"fake").unwrap();
+    }
+
+    #[test]
+    fn builds_dpo_cli_args_with_latest_or_explicit_sft_adapter() {
+        let root = std::env::temp_dir().join(format!(
+            "octox_dpo_tui_chain_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let sft_out = root.join("sft_out");
+        let lora = sft_lora_config(&SftSettings::default()).unwrap();
+        let older = sft_out.join("adapters/adapter-000003");
+        let newer = sft_out.join("adapters/adapter-000007");
+        write_fake_sft_adapter(&older, &lora);
+        write_fake_sft_adapter(&newer, &lora);
+
+        let mut settings = SftSettings::default();
+        settings.output = sft_out.display().to_string();
+        settings.dpo_output = root.join("dpo_out").display().to_string();
+        settings.dpo_data = root.join("prefs.jsonl").display().to_string();
+        assert_eq!(latest_sft_adapter(&settings.output).unwrap(), newer);
+        assert_eq!(resolve_dpo_init_adapter(&settings).unwrap(), newer);
+
+        let args = dpo_cli_args(&settings).unwrap();
+        assert_eq!(args[0], "dpo");
+        assert!(args.windows(2).any(|w| w[0] == "--init-adapter"
+            && w[1] == newer.display().to_string()));
+        assert!(args.windows(2).any(|w| w == ["--dpo-beta", "0.1"]));
+        assert!(args.windows(2).any(|w| w == ["--max-steps", "100"]));
+        assert!(args.windows(2).any(|w| w == ["--batch-size", "4"]));
+        assert!(args.windows(2).any(|w| w == ["--lora-rank", "8"]));
+        assert!(args.windows(2).any(|w| w == ["--lora-layers", "all"]));
+        assert!(!args.iter().any(|arg| arg == "--resume"));
+
+        settings.dpo_init_adapter = older.display().to_string();
+        let explicit = dpo_cli_args(&settings).unwrap();
+        assert!(explicit.windows(2).any(|w| w[0] == "--init-adapter"
+            && w[1] == older.display().to_string()));
+
+        // A different shared LoRA config cannot chain into this adapter.
+        settings.dpo_init_adapter.clear();
+        settings.lora_rank = 16;
+        let error = dpo_cli_args(&settings).unwrap_err();
+        assert!(error.contains("different LoRA config"), "{error}");
+        assert!(
+            dpo_init_adapter_preflight(&settings, &newer)
+                .unwrap_err()
+                .contains("different LoRA config")
+        );
+        settings.lora_rank = 8;
+
+        // Missing SFT adapter is reported instead of launching a base-reference DPO.
+        settings.output = root.join("empty_sft").display().to_string();
+        let error = dpo_cli_args(&settings).unwrap_err();
+        assert!(error.contains("no SFT adapter found"), "{error}");
+
+        // Resume lets the trainer reuse the adapter recorded in dpo_run.json,
+        // so no --init-adapter is forced from the (possibly newer) SFT output.
+        settings.dpo_resume = "target/octox_sft_dpo/dpo/dpo-000050".into();
+        let resumed = dpo_cli_args(&settings).unwrap();
+        assert!(resumed
+            .windows(2)
+            .any(|w| w == ["--resume", "target/octox_sft_dpo/dpo/dpo-000050"]));
+        assert!(!resumed.iter().any(|arg| arg == "--init-adapter"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dpo_tui_validation_edits_and_output_preflight() {
+        let mut settings = SftSettings::default();
+        assert!(validate_dpo_settings(&settings).is_ok());
+        assert!(dpo_cli_args(&settings).is_err()); // no SFT adapter yet
+
+        apply_sft_setting_value(&mut settings, 26, "data/prefs.jsonl").unwrap();
+        assert_eq!(settings.dpo_data, "data/prefs.jsonl");
+        assert!(apply_sft_setting_value(&mut settings, 26, "").is_err());
+        apply_sft_setting_value(&mut settings, 27, "target/my_dpo").unwrap();
+        assert_eq!(settings.dpo_output, "target/my_dpo");
+        assert!(apply_sft_setting_value(&mut settings, 27, "").is_err());
+        apply_sft_setting_value(&mut settings, 29, "25").unwrap();
+        assert_eq!(settings.dpo_max_steps, 25);
+        assert!(apply_sft_setting_value(&mut settings, 29, "0").is_err());
+        apply_sft_setting_value(&mut settings, 31, "2").unwrap();
+        assert!(apply_sft_setting_value(&mut settings, 31, "0").is_err());
+        apply_sft_setting_value(&mut settings, 32, "0").unwrap();
+        assert_eq!(settings.dpo_max_seq_len, 0);
+        assert!(apply_sft_setting_value(&mut settings, 32, "2").is_err());
+        apply_sft_setting_value(&mut settings, 33, "0.0002").unwrap();
+        assert!(apply_sft_setting_value(&mut settings, 33, "0").is_err());
+        apply_sft_setting_value(&mut settings, 34, "0.2").unwrap();
+        assert!(apply_sft_setting_value(&mut settings, 34, "0").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 35, "0").is_err());
+        assert!(apply_sft_setting_value(&mut settings, 36, "0").is_err());
+        apply_sft_setting_value(&mut settings, 28, "target/sft/adapters/adapter-000010")
+            .unwrap();
+        assert_eq!(
+            settings.dpo_init_adapter,
+            "target/sft/adapters/adapter-000010"
+        );
+
+        let mut invalid = SftSettings::default();
+        invalid.dpo_beta = 0.0;
+        assert!(validate_dpo_values(&invalid).is_err());
+        assert!(validate_dpo_settings(&invalid).is_err());
+        invalid = SftSettings::default();
+        invalid.dpo_batch_size = 0;
+        assert!(validate_dpo_settings(&invalid).is_err());
+
+        let root = std::env::temp_dir().join(format!(
+            "octox_dpo_tui_preflight_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("dpo_run.json"), "{}").unwrap();
+        let mut preflight = SftSettings::default();
+        preflight.dpo_output = root.display().to_string();
+        let error = dpo_output_preflight(&preflight).unwrap_err();
+        assert!(error.contains("already has dpo_run.json"));
+        assert!(error.contains("saved checkpoints: none yet"));
+        assert!(error.contains("DPO resume"));
+        preflight.dpo_resume = "target/octox_sft_dpo/dpo/dpo-000050".into();
+        assert!(dpo_output_preflight(&preflight).is_ok());
+        preflight.dpo_resume.clear();
+        std::fs::remove_file(root.join("dpo_run.json")).unwrap();
+        assert!(dpo_output_preflight(&preflight).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counts_dpo_steps_per_epoch_and_validates_preferences() {
+        let path =
+            std::env::temp_dir().join(format!("octox_dpo_tui_steps_{}.jsonl", std::process::id()));
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"prompt\":\"p1\",\"chosen\":\"good\",\"rejected\":\"bad\"}\n",
+                "\n",
+                "{\"prompt\":\"p2\",\"chosen\":\"a\",\"rejected\":\"b\"}\n",
+                "{\"prompt\":\"p3\",\"chosen\":\"c\",\"rejected\":\"d\"}\n",
+            ),
+        )
+        .unwrap();
+        let steps = dpo_steps_per_epoch(path.to_str().unwrap(), 2).unwrap();
+        assert_eq!(steps, 1);
+        assert!(dpo_steps_per_epoch(path.to_str().unwrap(), 4).is_err());
+        assert!(dpo_steps_per_epoch(path.to_str().unwrap(), 0).is_err());
+
+        std::fs::write(
+            &path,
+            "{\"prompt\":\"p\",\"chosen\":\"good\",\"rejected\":\"  \"}\n",
+        )
+        .unwrap();
+        let error = dpo_steps_per_epoch(path.to_str().unwrap(), 1).unwrap_err();
+        assert!(error.contains("rejected must be nonempty"), "{error}");
+        std::fs::write(&path, "not json\n").unwrap();
+        assert!(dpo_steps_per_epoch(path.to_str().unwrap(), 1)
+            .unwrap_err()
+            .contains("invalid JSON"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn dpo_monitor_reads_dpo_metrics_and_labels_dpo() {
+        let dir =
+            std::env::temp_dir().join(format!("octox_dpo_monitor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut metrics = String::new();
+        for (step, loss) in [0.6931, 0.62, 0.55, 0.48, 0.4].into_iter().enumerate() {
+            metrics.push_str(&format!(
+                "{{\"step\":{},\"epoch\":0,\"dpo_loss\":{loss},\"reward_margin\":0.1,\"dpo_accuracy\":0.5,\"elapsed_seconds\":{}}}\n",
+                step + 1,
+                step + 1
+            ));
+        }
+        std::fs::write(dir.join("metrics.jsonl"), metrics).unwrap();
+        let (live, losses) = live_metrics(&dir);
+        assert_eq!(live.step, 5);
+        assert_eq!(live.train_loss, Some(0.4));
+        assert_eq!(losses.len(), 5);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut hits = ScreenHits::default();
+        terminal
+            .draw(|frame| {
+                hits = render_training_monitor(
+                    frame,
+                    std::process::id(),
+                    Some(&dir),
+                    std::time::Instant::now(),
+                    10,
+                    5,
+                    false,
+                    None,
+                    None,
+                    ActiveKind::Dpo,
+                );
+            })
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("DPO TRAINING MONITOR"), "missing DPO monitor title");
+        assert!(text.contains("DPO loss"), "missing DPO loss label");
+        assert!(text.contains("Output / dpo"), "missing DPO output label");
+        assert_eq!(hits.buttons.len(), 1);
+        assert_eq!(hits.buttons[0].action, "detach");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sft_resource_estimate_rejects_non_lowrank_base() {
+        let path =
+            std::env::temp_dir().join(format!("octox_sft_tui_nonlowrank_{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("run.json"),
+            r#"{
+                "vocab_size": 8192,
+                "d_model": 2048,
+                "heads": 32,
+                "d_ff": 8192,
+                "sequence_length": 512,
+                "layers": 4,
+                "tie_weights": true,
+                "matrix_kernel": "octonion",
+                "lowrank_rank": 64
+            }"#,
+        )
+        .unwrap();
+        let mut settings = SftSettings::default();
+        settings.base_checkpoint = path.display().to_string();
+        let error = sft_resource_estimate(&settings).unwrap_err();
+        assert!(error.contains("lowrank"), "{error}");
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
 #[cfg(test)]
 mod checkpoint_name_tests {
     use super::checkpoint_step;
@@ -2814,8 +8596,34 @@ fn main() {
     }
     if first.as_deref() == Some("--help") || first.as_deref() == Some("-h") {
         println!(
-            "OctoX Model Studio\nRun octox for the Ratatui interface, or pass trainer flags directly."
+            "OctoX Model Studio
+Run octox for the Ratatui interface, or pass trainer flags directly.
+Commands:
+  octox sft ...        LoRA supervised fine-tuning / `octox sft merge ...`
+  octox sft dpo ...    LoRA DPO post-training (`octox dpo ...` also works)
+  octox generate ...   Greedy generation from --package or --checkpoint [--adapter]"
         );
+        return;
+    }
+    if first.as_deref() == Some("sft") {
+        if let Err(error) = octox::sft::cli::run_sft_args(args.collect()) {
+            eprintln!("octox sft: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if first.as_deref() == Some("dpo") {
+        if let Err(error) = octox::sft::cli::run_dpo_args(args.collect()) {
+            eprintln!("octox dpo: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if first.as_deref() == Some("generate") {
+        if let Err(error) = octox::sft::cli::run_generate_args(args.collect()) {
+            eprintln!("octox generate: {error}");
+            std::process::exit(1);
+        }
         return;
     }
     let mut forwarded = vec![first.unwrap()];

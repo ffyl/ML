@@ -1,6 +1,6 @@
 fn gradient_norm_tensor<M: Module>(
     model: &M,
-    gradients: &Gradients,
+    gradients: &GradientsParams,
     allowed_missing_parameter_ids: &HashSet<u64>,
 ) -> AppResult<Tensor<1>> {
     let mut visitor = GradientNormVisitor {
@@ -23,9 +23,10 @@ fn gradient_norm_tensor<M: Module>(
         .map(|squared_norm| squared_norm.sqrt())
 }
 
+#[cfg(test)]
 fn gradient_norm<M: Module>(
     model: &M,
-    gradients: &Gradients,
+    gradients: &GradientsParams,
     allowed_missing_parameter_ids: &HashSet<u64>,
 ) -> AppResult<f32> {
     Ok(read_float_scalar(gradient_norm_tensor(
@@ -37,7 +38,7 @@ fn gradient_norm<M: Module>(
 
 fn clip_global_gradient_norm<M: Module>(
     model: &M,
-    gradients: &mut Gradients,
+    gradients: &mut GradientsParams,
     max_norm: f32,
     allowed_missing_parameter_ids: &HashSet<u64>,
 ) -> AppResult<(Tensor<1>, Tensor<1>)> {
@@ -102,6 +103,21 @@ fn build_optimizer(options: &Options) -> ModuleOptimizer {
                 "lm_head",
             ]),
             no_decay,
+            None,
+        );
+    }
+    if options.optimizer == "muon" {
+        // Muon orthogonalizes rank-2 updates, so it is applied only to LowRank
+        // matrix factors A and B; embeddings, norms, routers and lm_head stay on AdamW.
+        let muon = MuonConfig::new()
+            .with_weight_decay(Some(burn::optim::decay::WeightDecayConfig::new(
+                options.weight_decay as f32,
+            )))
+            .with_adjust_lr_fn(AdjustLrFn::MatchRmsAdamW)
+            .build();
+        optimizer = optimizer.with_group(
+            ParamGroup::from_any_predicates(vec![".lowrank.a", ".lowrank.b"]),
+            muon,
             None,
         );
     }

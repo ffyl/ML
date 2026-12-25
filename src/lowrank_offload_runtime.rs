@@ -26,12 +26,14 @@ use burn::nn::{
 };
 use burn::prelude::*;
 use burn::tensor::{
-    IndexingUpdateOp, Int, TensorData, activation::softmax, module::embedding as tensor_embedding,
+    DType, IndexingUpdateOp, Int, TensorData, activation::softmax, module::embedding as tensor_embedding,
 };
 
-use crate::models::transformer::{
-    OctonionTransformerConfig,
+use crate::layers::lowrank_module::LowRankLinearModule;
+use crate::layers::tiled_attention::{
+    TILED_ATTENTION_BLOCK_SIZE, tiled_causal_attention_blocks,
 };
+use crate::models::transformer::{LowRankTransformer, LowRankTransformerConfig};
 
 const OFFLOAD_MODEL_MAGIC: &[u8; 8] = b"OXOM\0\0\0\x01";
 const OFFLOAD_MODEL_MAGIC_V2: &[u8; 8] = b"OXOM\0\0\0\x02";
@@ -403,7 +405,7 @@ pub struct OffloadStepOutput {
 /// Only the currently active block's LowRank factors (bounded by `vram_budget_bytes`)
 /// and a single block's autograd graph exist in VRAM at any point in training.
 pub struct OffloadedLowRankModel {
-    pub config: OctonionTransformerConfig,
+    pub config: LowRankTransformerConfig,
     pub lowrank_rank: usize,
     pub token_embedding: CpuTensor,
     pub token_embedding_opt_idx: usize,
@@ -486,13 +488,90 @@ fn rms_norm_forward<const D: usize>(x: Tensor<D>, gamma: Tensor<1>, epsilon: f64
 }
 
 fn lowrank_forward(x: Tensor<2>, a: Tensor<2>, b: Tensor<2>) -> Tensor<2> {
-    x.matmul(a.transpose()).matmul(b.transpose())
+    let input_dtype = x.dtype();
+    let hidden = x
+        .cast(DType::BF16)
+        .matmul(a.cast(DType::BF16).transpose())
+        .cast(DType::F32);
+    let output = hidden
+        .cast(DType::BF16)
+        .matmul(b.cast(DType::BF16).transpose())
+        .cast(DType::F32);
+    output.cast(input_dtype)
+}
+
+/// Matches `LowRankLinearModule::forward_three_parts_blocks`: shared first
+/// GEMM and three row-block projections of B emitted in BF16 per sequence block.
+fn lowrank_forward_three_parts_blocks(
+    x: Tensor<2>,
+    a: Tensor<2>,
+    b: Tensor<2>,
+    batch: usize,
+    seq_len: usize,
+    block_size: usize,
+) -> [Vec<Tensor<2>>; 3] {
+    let rank = a.dims()[0];
+    let [out_features, _] = b.dims();
+    let input_bf16 = x.cast(DType::BF16);
+    let a_bf16 = a.cast(DType::BF16);
+    let b_bf16 = b.cast(DType::BF16);
+    let hidden = input_bf16
+        .matmul(a_bf16.transpose())
+        .cast(DType::F32)
+        .cast(DType::BF16)
+        .reshape([batch, seq_len, rank]);
+    let part_features = out_features / 3;
+    let b_parts = [0usize, 1, 2].map(|part| {
+        let start = part * part_features;
+        b_bf16
+            .clone()
+            .slice([start..start + part_features, 0..rank])
+            .transpose()
+    });
+    let mut parts: [Vec<Tensor<2>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut block_start = 0usize;
+    while block_start < seq_len {
+        let block_end = (block_start + block_size).min(seq_len);
+        let block_len = block_end - block_start;
+        let hidden_block = hidden
+            .clone()
+            .slice([0..batch, block_start..block_end, 0..rank])
+            .reshape([batch * block_len, rank]);
+        for (part, b_part) in b_parts.iter().enumerate() {
+            let output = hidden_block.clone().matmul(b_part.clone());
+            parts[part].push(output);
+        }
+        block_start = block_end;
+    }
+    parts
+}
+
+/// Vocabulary projection matching `LowRankTransformer::output_logits`:
+/// BF16 operands with FP32 output. Burn stores an untied LM head weight as
+/// `[d_model, vocab]` while the tied token embedding is `[vocab, d_model]`.
+fn vocab_projection_logits(
+    norm_out: Tensor<3>,
+    weight: Tensor<2>,
+    transpose_weight: bool,
+    vocab_size: usize,
+) -> Tensor<3> {
+    let [batch, seq_len, d_model] = norm_out.dims();
+    let hidden = norm_out
+        .reshape([batch * seq_len, d_model])
+        .cast(DType::BF16);
+    let projected = if transpose_weight {
+        hidden.matmul(weight.cast(DType::BF16).transpose())
+    } else {
+        hidden.matmul(weight.cast(DType::BF16))
+    }
+    .cast(DType::F32);
+    projected.reshape([batch, seq_len, vocab_size])
 }
 
 /// Computes the minimum VRAM budget (in bytes) required to run one Transformer block's
 /// LowRank projections simultaneously (needed during single-block recomputation/backward).
 pub fn min_block_vram_budget_bytes(
-    config: &OctonionTransformerConfig,
+    config: &LowRankTransformerConfig,
     lowrank_rank: usize,
 ) -> usize {
     let f32_bytes = std::mem::size_of::<f32>();
@@ -507,7 +586,7 @@ pub fn min_block_vram_budget_bytes(
 
 /// Computes total byte size of all LowRank factors in the model.
 pub fn total_lowrank_factor_bytes(
-    config: &OctonionTransformerConfig,
+    config: &LowRankTransformerConfig,
     lowrank_rank: usize,
 ) -> usize {
     let f32_bytes = std::mem::size_of::<f32>();
@@ -527,14 +606,14 @@ pub fn total_lowrank_factor_bytes(
 }
 
 impl OffloadedLowRankModel {
-    /// Converts a freshly-initialized LowRank `OctonionTransformer` into a CPU-resident
+    /// Converts a freshly-initialized LowRank `LowRankTransformer` into a CPU-resident
     /// `OffloadedLowRankModel` and initializes a matching `CpuAdamW` optimizer.
     ///
     /// Takes ownership of `model` and drops it before returning, so no GPU master copy
     /// remains alive.
     pub fn from_transformer(
-        model: crate::models::transformer::OctonionTransformer,
-        config: OctonionTransformerConfig,
+        model: crate::models::transformer::LowRankTransformer,
+        config: LowRankTransformerConfig,
         lowrank_rank: usize,
         vram_budget_bytes: usize,
         beta_2: f32,
@@ -614,9 +693,7 @@ impl OffloadedLowRankModel {
             let attention_norm_opt_idx =
                 optimizer.register_param(&an_name, attention_norm.shape.clone(), wd_for(&an_name));
 
-            let qkv_lr = block.qkv_projection.lowrank.as_ref().ok_or_else(|| {
-                OffloadError::InvalidConfig("model block qkv_projection is not LowRank".to_owned())
-            })?;
+            let qkv_lr = &block.qkv_projection.lowrank;
             let qkv_projection = insert_lr(
                 &format!("blocks.{layer}.qkv_projection"),
                 qkv_lr,
@@ -624,9 +701,7 @@ impl OffloadedLowRankModel {
                 &mut factors,
             )?;
 
-            let attn_lr = block.attention_output.lowrank.as_ref().ok_or_else(|| {
-                OffloadError::InvalidConfig("model block attention_output is not LowRank".to_owned())
-            })?;
+            let attn_lr = &block.attention_output.lowrank;
             let attention_output = insert_lr(
                 &format!("blocks.{layer}.attention_output"),
                 attn_lr,
@@ -639,9 +714,7 @@ impl OffloadedLowRankModel {
             let ffn_norm_opt_idx =
                 optimizer.register_param(&fn_name, ffn_norm.shape.clone(), wd_for(&fn_name));
 
-            let expand_lr = block.ffn_expand.lowrank.as_ref().ok_or_else(|| {
-                OffloadError::InvalidConfig("model block ffn_expand is not LowRank".to_owned())
-            })?;
+            let expand_lr = &block.ffn_expand.lowrank;
             let ffn_expand = insert_lr(
                 &format!("blocks.{layer}.ffn_expand"),
                 expand_lr,
@@ -649,9 +722,7 @@ impl OffloadedLowRankModel {
                 &mut factors,
             )?;
 
-            let contract_lr = block.ffn_contract.lowrank.as_ref().ok_or_else(|| {
-                OffloadError::InvalidConfig("model block ffn_contract is not LowRank".to_owned())
-            })?;
+            let contract_lr = &block.ffn_contract.lowrank;
             let ffn_contract = insert_lr(
                 &format!("blocks.{layer}.ffn_contract"),
                 contract_lr,
@@ -678,17 +749,8 @@ impl OffloadedLowRankModel {
 
             let mut moe_extra_experts = Vec::with_capacity(block.moe_extra_experts.len());
             for (extra_idx, expert) in block.moe_extra_experts.iter().enumerate() {
-                let expert_num = extra_idx + 1;
-                let exp_lr = expert.expand.lowrank.as_ref().ok_or_else(|| {
-                    OffloadError::InvalidConfig(format!(
-                        "model block {layer} expert {expert_num} expand is not LowRank"
-                    ))
-                })?;
-                let con_lr = expert.contract.lowrank.as_ref().ok_or_else(|| {
-                    OffloadError::InvalidConfig(format!(
-                        "model block {layer} expert {expert_num} contract is not LowRank"
-                    ))
-                })?;
+                let exp_lr = &expert.expand.lowrank;
+                let con_lr = &expert.contract.lowrank;
                 let exp_ids = insert_lr(
                     &format!("blocks.{layer}.moe_extra_experts.{extra_idx}.expand"),
                     exp_lr,
@@ -760,9 +822,9 @@ impl OffloadedLowRankModel {
 
     /// Initializes a LowRank Transformer **directly in CPU RAM** (never allocating
     /// the whole model on the GPU at once). Uses the CUDA device RNG only one tensor
-    /// at a time for deterministic parity with `OctonionTransformer::new_with_matrix_kernel`.
+    /// at a time for deterministic parity with `LowRankTransformer::new_with_lowrank_rank`.
     pub fn new_initialized(
-        config: OctonionTransformerConfig,
+        config: LowRankTransformerConfig,
         lowrank_rank: usize,
         device: &Device,
         vram_budget_bytes: usize,
@@ -1065,34 +1127,64 @@ impl OffloadedLowRankModel {
         let head_dim = d_model / n_heads;
 
         let normalized = rms_norm_forward(hidden.clone(), attn_gamma, 1e-6);
-        let qkv = lowrank_forward(normalized.reshape([batch * seq_len, d_model]), qkv_a, qkv_b)
-            .reshape([batch, seq_len, 3 * d_model]);
+        let [query_blocks, key_blocks, value_blocks] = lowrank_forward_three_parts_blocks(
+            normalized.reshape([batch * seq_len, d_model]),
+            qkv_a,
+            qkv_b,
+            batch,
+            seq_len,
+            TILED_ATTENTION_BLOCK_SIZE,
+        );
+        let to_heads = |blocks: Vec<Tensor<2>>| -> Vec<Tensor<4>> {
+            blocks
+                .into_iter()
+                .map(|block| {
+                    let [rows, _] = block.dims();
+                    let block_len = rows / batch;
+                    block
+                        .reshape([batch, block_len, n_heads, head_dim])
+                        .swap_dims(1, 2)
+                })
+                .collect()
+        };
 
-        let query = qkv
-            .clone()
-            .slice([0..batch, 0..seq_len, 0..d_model])
-            .reshape([batch, seq_len, n_heads, head_dim])
-            .swap_dims(1, 2);
-        let key = qkv
-            .clone()
-            .slice([0..batch, 0..seq_len, d_model..2 * d_model])
-            .reshape([batch, seq_len, n_heads, head_dim])
-            .swap_dims(1, 2);
-        let value = qkv
-            .slice([0..batch, 0..seq_len, 2 * d_model..3 * d_model])
-            .reshape([batch, seq_len, n_heads, head_dim])
-            .swap_dims(1, 2);
-
-        let scores = query
-            .matmul(key.transpose())
-            .div_scalar((head_dim as f32).sqrt());
-        let mask = causal_mask.clone().reshape([batch, 1, seq_len, seq_len]);
-        let attention = softmax(scores.mask_fill(mask, -1.0e4), 3).matmul(value);
+        let _ = causal_mask;
+        let attention = tiled_causal_attention_blocks(
+            to_heads(query_blocks),
+            to_heads(key_blocks),
+            to_heads(value_blocks),
+        );
         let attention = attention
             .swap_dims(1, 2)
             .reshape([batch * seq_len, d_model]);
         let attention = lowrank_forward(attention, out_a, out_b).reshape([batch, seq_len, d_model]);
         hidden + attention
+    }
+
+    /// Rounds an active expert token count up to a fixed bucket multiple
+    /// (controlled by `OCTOX_OFFLOAD_MOE_BUCKET`, default `512`; `0`/`1` disables)
+    /// so CubeCL reuses a small fixed set of tensor shapes and buffers.
+    fn moe_expert_bucket_size(count: usize, max_tokens: usize) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        let step = std::env::var("OCTOX_OFFLOAD_MOE_BUCKET")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(512);
+        if step <= 1 {
+            return count;
+        }
+        count.div_ceil(step).saturating_mul(step).min(max_tokens.max(count))
+    }
+
+    fn pad_rows_zero(t: Tensor<2>, target_rows: usize, device: &Device) -> Tensor<2> {
+        let [rows, cols] = t.dims();
+        if rows >= target_rows {
+            return t;
+        }
+        let z = Tensor::<2>::zeros([target_rows, cols], device);
+        z.slice_assign([0..rows, 0..cols], t)
     }
 
     fn run_expert_forward(
@@ -1420,16 +1512,10 @@ impl OffloadedLowRankModel {
         let norm_out = rms_norm_forward(hidden, final_g, 1e-6);
         let logits = if let Some((head, _)) = &self.lm_head {
             let w = head.to_tensor_2d(device)?;
-            norm_out
-                .reshape([batch * seq_len, self.config.d_model])
-                .matmul(w)
-                .reshape([batch, seq_len, self.config.vocab_size])
+            vocab_projection_logits(norm_out, w, false, self.config.vocab_size)
         } else {
             let tok_w = self.token_embedding.to_tensor_2d(device)?;
-            norm_out
-                .reshape([batch * seq_len, self.config.d_model])
-                .matmul(tok_w.transpose())
-                .reshape([batch, seq_len, self.config.vocab_size])
+            vocab_projection_logits(norm_out, tok_w, true, self.config.vocab_size)
         };
         Ok(logits.detach())
     }
@@ -1451,7 +1537,7 @@ impl OffloadedLowRankModel {
         h_mid: Tensor<3>,
         ffn_g: Tensor<1>,
         device: &Device,
-    ) -> Result<(Tensor<3>, SavedMoeRouting, f32), OffloadError> {
+    ) -> Result<(Tensor<3>, SavedMoeRouting, Tensor<1>), OffloadError> {
         let [batch, seq_len, d_model] = h_mid.dims();
         let tokens = batch * seq_len;
         let (rw_cpu, rb_cpu) = match &self.blocks[layer].moe_router {
@@ -1501,7 +1587,8 @@ impl OffloadedLowRankModel {
                 .record_expert_tokens(layer, e, idxs.len());
         }
 
-        // Compute scalar balance loss on GPU from detached probs and exact token counts.
+        // Keep balance loss on GPU and sum across MoE layers to avoid a blocking
+        // `try_into_data()` sync on every MoE layer forward.
         let mut balance_loss = Tensor::<1>::zeros([1], device);
         for (e, idxs) in expert_token_indices.iter().enumerate() {
             let mean_p = probs
@@ -1511,16 +1598,7 @@ impl OffloadedLowRankModel {
             let fraction = idxs.len() as f32 / tokens as f32;
             balance_loss = balance_loss + mean_p.mul_scalar(fraction * n_experts as f32);
         }
-        let aux_loss_val = {
-            let data = balance_loss
-                .detach()
-                .try_into_data()
-                .map_err(|_| OffloadError::Tensor("could not read MoE balance loss".to_owned()))?;
-            let vec = data
-                .try_to_vec::<f32>()
-                .map_err(|_| OffloadError::Tensor("could not decode MoE balance loss".to_owned()))?;
-            vec.first().copied().unwrap_or(0.0)
-        };
+        let aux_loss_tensor = balance_loss.detach();
 
         // Partition active experts into cache hits and misses.
         let mut hits: Vec<usize> = Vec::new();
@@ -1572,14 +1650,21 @@ impl OffloadedLowRankModel {
         let run_one_expert = |out_acc: Tensor<2>, e: usize, ts: [Tensor<2>; 4]| -> Tensor<2> {
             let token_ids = expert_token_indices[e].clone();
             let count = token_ids.len();
+            let bucket = Self::moe_expert_bucket_size(count, tokens);
             let indices = Tensor::<1, Int>::from_data(TensorData::new(token_ids, [count]), device);
             let x_e = flat.clone().select(0, indices.clone());
+            let x_run = Self::pad_rows_zero(x_e, bucket, device);
             let [exp_a, exp_b, con_a, con_b] = ts;
-            let y_e = Self::run_expert_forward(x_e, exp_a, exp_b, con_a, con_b).detach();
+            let y_run = Self::run_expert_forward(x_run, exp_a, exp_b, con_a, con_b).detach();
+            let y_e = if bucket > count {
+                y_run.slice([0..count, 0..d_model])
+            } else {
+                y_run
+            };
             let gate = probs
                 .clone()
-                .select(0, indices.clone())
-                .slice([0..count, e..e + 1]);
+                .slice([0..tokens, e..e + 1])
+                .select(0, indices.clone());
             out_acc.select_assign(0, indices, y_e * gate, IndexingUpdateOp::Add)
         };
 
@@ -1620,7 +1705,7 @@ impl OffloadedLowRankModel {
             expert_token_indices,
             active_experts,
         };
-        Ok((h_out, routing, aux_loss_val))
+        Ok((h_out, routing, aux_loss_tensor))
     }
 
     pub fn next_token_loss(
@@ -1709,7 +1794,7 @@ impl OffloadedLowRankModel {
             pending_checkpoints.reserve(n_layers);
         }
         let mut saved_moe_routings: Vec<Option<SavedMoeRouting>> = vec![None; n_layers];
-        let mut total_aux_loss: f32 = 0.0;
+        let mut total_aux_loss_tensor: Option<Tensor<1>> = None;
         let aux_coeff = self.moe_aux_loss_coefficient;
         for layer in 0..n_layers {
             if gpu_ckpt {
@@ -1749,7 +1834,10 @@ impl OffloadedLowRankModel {
                 let (h_out, routing, aux_loss) =
                     self.run_moe_ffn_forward_hit_first(layer, h_mid, ffn_g, device)?;
                 hidden = h_out.detach();
-                total_aux_loss += aux_loss;
+                total_aux_loss_tensor = Some(match total_aux_loss_tensor {
+                    Some(acc) => acc + aux_loss,
+                    None => aux_loss,
+                });
                 saved_moe_routings[layer] = Some(routing);
             } else {
                 let [qkv_a, qkv_b, out_a, out_b, exp_a, exp_b, con_a, con_b] =
@@ -1799,18 +1887,22 @@ impl OffloadedLowRankModel {
                 cuda.upload_f32_async(&head.values, [head.shape[0], head.shape[1]], device)?
                     .require_grad()
             };
-            let l = norm_out
-                .reshape([batch * seq_len, d_model])
-                .matmul(w_var.clone())
-                .reshape([batch, seq_len, self.config.vocab_size]);
+            let l = vocab_projection_logits(
+                norm_out,
+                w_var.clone(),
+                false,
+                self.config.vocab_size,
+            );
             (l, Some(w_var), None)
         } else {
             // Reuse step-scoped `tok_w_detached` — saves 64 MiB clone + H2D upload!
             let tok_var = tok_w_detached.clone().require_grad();
-            let l = norm_out
-                .reshape([batch * seq_len, d_model])
-                .matmul(tok_var.clone().transpose())
-                .reshape([batch, seq_len, self.config.vocab_size]);
+            let l = vocab_projection_logits(
+                norm_out,
+                tok_var.clone(),
+                true,
+                self.config.vocab_size,
+            );
             (l, None, Some(tok_var))
         };
 
@@ -2004,26 +2096,38 @@ impl OffloadedLowRankModel {
                     }
                 }
 
-                // Compute detached `h_mid`, `flat`, and `probs` once (no router readback!).
-                let h_mid_det = self
-                    .run_block_attention_forward(
-                        h_in_var.clone().detach(),
-                        &causal_mask,
-                        attn_g_var.clone().detach(),
-                        qkv_a_base.clone(),
-                        qkv_b_base.clone(),
-                        out_a_base.clone(),
-                        out_b_base.clone(),
-                    )
-                    .detach();
-                let flat_det = rms_norm_forward(h_mid_det, ffn_g_var.clone().detach(), 1e-6)
-                    .reshape([tokens, d_model])
-                    .detach();
-                let probs_det = softmax(
-                    flat_det.clone().matmul(rw_base.clone()) + rb_base.clone().reshape([1, n_experts]),
+                // Build trunk autograd graph ONCE (attention + norms + router) and take
+                // detached views for the expert loop, eliminating a redundant attention+norm+router pass.
+                let t_recomp = if prof_on { Some(Instant::now()) } else { None };
+                let qkv_a = qkv_a_base.require_grad();
+                let qkv_b = qkv_b_base.require_grad();
+                let out_a = out_a_base.require_grad();
+                let out_b = out_b_base.require_grad();
+                let rw_var = rw_base.require_grad();
+                let rb_var = rb_base.require_grad();
+
+                let h_mid_v = self.run_block_attention_forward(
+                    h_in_var.clone(),
+                    &causal_mask,
+                    attn_g_var.clone(),
+                    qkv_a.clone(),
+                    qkv_b.clone(),
+                    out_a.clone(),
+                    out_b.clone(),
+                );
+                let flat_v = rms_norm_forward(h_mid_v.clone(), ffn_g_var.clone(), 1e-6)
+                    .reshape([tokens, d_model]);
+                let probs_v = softmax(
+                    flat_v.clone().matmul(rw_var.clone()) + rb_var.clone().reshape([1, n_experts]),
                     1,
-                )
-                .detach();
+                );
+                if let Some(t0) = t_recomp {
+                    if let Some(cuda) = self.cuda.as_mut() {
+                        cuda.profile.blk_recomp_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
+                let flat_det = flat_v.clone().detach();
+                let probs_det = probs_v.clone().detach();
 
                 // Exact per-expert chain-rule backward in hit-first async prefetch order.
                 // Inactive experts are completely skipped (no H2D, no compute, no D2H, no AdamW step).
@@ -2077,31 +2181,37 @@ impl OffloadedLowRankModel {
                 }
 
                 // Helper closure for exact backward of one active expert `e`.
+                // Uses Burn's fused `gelu_backward` kernel and pipelines D2H DMA + CPU
+                // `accumulate_grad` with the next expert's GPU compute.
+                let mut prev_pending: Vec<(usize, PendingD2H)> = Vec::with_capacity(4);
                 let mut run_one_expert_bwd =
                     |this: &mut Self,
                      e: usize,
                      ts: [Tensor<2>; 4],
                      missing_grads: &mut usize,
                      grad_flat_acc: &mut Tensor<2>,
-                     grad_probs_cols: &mut [Tensor<2>]|
+                     grad_probs_cols: &mut [Tensor<2>],
+                     prev_pending: &mut Vec<(usize, PendingD2H)>|
                      -> Result<(), OffloadError> {
                         let (exp_lr, con_lr) = this.expert_lr_ids(layer, e);
                         let token_ids = routing.expert_token_indices[e].clone();
                         let count = token_ids.len();
+                        let bucket = Self::moe_expert_bucket_size(count, tokens);
                         let indices =
                             Tensor::<1, Int>::from_data(TensorData::new(token_ids, [count]), device);
-                        let x_e = flat_det
+                        let x_raw = flat_det.clone().select(0, indices.clone()).detach();
+                        let gate_raw = probs_det
                             .clone()
+                            .slice([0..tokens, e..e + 1])
                             .select(0, indices.clone())
-                            .detach()
-                            .require_grad();
-                        let gate_e = probs_det
-                            .clone()
-                            .select(0, indices.clone())
-                            .slice([0..count, e..e + 1])
-                            .detach()
-                            .require_grad();
-                        let gh_e = grad_h_flat.clone().select(0, indices.clone()).detach();
+                            .detach();
+                        let gh_raw = grad_h_flat.clone().select(0, indices.clone()).detach();
+
+                        // Zero-pad inputs to fixed bucket multiple so CubeCL reuses shapes/buffers.
+                        // Zero-padded `gate_e` and `gh_e` contribute exact 0.0 to all gradients.
+                        let x_e = Self::pad_rows_zero(x_raw, bucket, device).require_grad();
+                        let gate_e = Self::pad_rows_zero(gate_raw, bucket, device).require_grad();
+                        let gh_e = Self::pad_rows_zero(gh_raw, bucket, device);
 
                         let [exp_a_b, exp_b_b, con_a_b, con_b_b] = ts;
                         let exp_a = exp_a_b.require_grad();
@@ -2125,24 +2235,53 @@ impl OffloadedLowRankModel {
                             }
                         }
 
-                        if let Some(gx) = x_e.grad(&g_e) {
+                        if let Some(gx_full) = x_e.grad(&g_e) {
+                            let gx = if bucket > count {
+                                gx_full.detach().slice([0..count, 0..d_model])
+                            } else {
+                                gx_full.detach()
+                            };
                             *grad_flat_acc = grad_flat_acc.clone().select_assign(
                                 0,
                                 indices.clone(),
-                                gx.detach(),
+                                gx,
                                 IndexingUpdateOp::Add,
                             );
                         }
-                        if let Some(gg) = gate_e.grad(&g_e) {
+                        if let Some(gg_full) = gate_e.grad(&g_e) {
+                            let gg = if bucket > count {
+                                gg_full.detach().slice([0..count, 0..1])
+                            } else {
+                                gg_full.detach()
+                            };
                             grad_probs_cols[e] = grad_probs_cols[e].clone().select_assign(
                                 0,
                                 indices,
-                                gg.detach(),
+                                gg,
                                 IndexingUpdateOp::Add,
                             );
                         }
 
-                        let mut pending_exp: Vec<(usize, PendingD2H)> = Vec::with_capacity(4);
+                        // Non-blocking drain: harvest any ALREADY-completed D2H transfers
+                        // from earlier experts without stalling the GPU between experts.
+                        // Only force-drain if we accumulate >= 24 pending gradients.
+                        if !prev_pending.is_empty() {
+                            let cuda = this.cuda.as_mut().expect("cuda initialized");
+                            let force_drain = prev_pending.len() >= 24;
+                            let mut still_pending = Vec::with_capacity(prev_pending.len());
+                            for (opt_idx, pending) in prev_pending.drain(..) {
+                                let ready = force_drain || cuda.is_d2h_complete(&pending)?;
+                                if ready {
+                                    cuda.finish_d2h_with(pending, |slice| {
+                                        optimizer.accumulate_grad(opt_idx, slice)
+                                    })??;
+                                } else {
+                                    still_pending.push((opt_idx, pending));
+                                }
+                            }
+                            *prev_pending = still_pending;
+                        }
+
                         {
                             let cuda = this.cuda.as_mut().expect("cuda initialized");
                             for (var, opt_idx) in [
@@ -2152,22 +2291,10 @@ impl OffloadedLowRankModel {
                                 (&con_b, con_lr.b_opt_idx),
                             ] {
                                 if let Some(g) = var.grad(&g_e) {
-                                    pending_exp.push((opt_idx, enqueue_d2h_t2(cuda, g)?));
+                                    prev_pending.push((opt_idx, enqueue_d2h_t2(cuda, g)?));
                                 } else {
                                     *missing_grads += 1;
                                 }
-                            }
-                        }
-                        {
-                            let cuda = this.cuda.as_mut().expect("cuda initialized");
-                            let t_wait = if prof_on { Some(Instant::now()) } else { None };
-                            for (opt_idx, pending) in pending_exp {
-                                cuda.finish_d2h_with(pending, |slice| {
-                                    optimizer.accumulate_grad(opt_idx, slice)
-                                })??;
-                            }
-                            if let Some(t0) = t_wait {
-                                cuda.profile.blk_d2h_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
                             }
                         }
 
@@ -2191,6 +2318,7 @@ impl OffloadedLowRankModel {
                         &mut missing_grads,
                         &mut grad_flat_acc,
                         &mut grad_probs_cols,
+                        &mut prev_pending,
                     )?;
                 }
 
@@ -2216,6 +2344,7 @@ impl OffloadedLowRankModel {
                             &mut missing_grads,
                             &mut grad_flat_acc,
                             &mut grad_probs_cols,
+                            &mut prev_pending,
                         )?;
                     }
                 }
@@ -2231,45 +2360,32 @@ impl OffloadedLowRankModel {
                         &mut missing_grads,
                         &mut grad_flat_acc,
                         &mut grad_probs_cols,
+                        &mut prev_pending,
                     )?;
                 }
 
-                // 6. Single trunk backward: attention + norms + router + balance_loss * aux_coeff.
-                let t_recomp = if prof_on { Some(Instant::now()) } else { None };
-                let grad_probs_mat = Tensor::cat(grad_probs_cols, 1).detach();
-                let qkv_a = qkv_a_base.require_grad();
-                let qkv_b = qkv_b_base.require_grad();
-                let out_a = out_a_base.require_grad();
-                let out_b = out_b_base.require_grad();
-                let rw_var = rw_base.require_grad();
-                let rb_var = rb_base.require_grad();
+                // Drain final expert's pending D2H before trunk backward uses the D2H pool.
+                if !prev_pending.is_empty() {
+                    let cuda = self.cuda.as_mut().expect("cuda initialized");
+                    let t_wait = if prof_on { Some(Instant::now()) } else { None };
+                    for (opt_idx, pending) in prev_pending.drain(..) {
+                        cuda.finish_d2h_with(pending, |slice| {
+                            optimizer.accumulate_grad(opt_idx, slice)
+                        })??;
+                    }
+                    if let Some(t0) = t_wait {
+                        cuda.profile.blk_d2h_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
 
-                let h_mid_v = self.run_block_attention_forward(
-                    h_in_var.clone(),
-                    &causal_mask,
-                    attn_g_var.clone(),
-                    qkv_a.clone(),
-                    qkv_b.clone(),
-                    out_a.clone(),
-                    out_b.clone(),
-                );
-                let flat_v = rms_norm_forward(h_mid_v.clone(), ffn_g_var.clone(), 1e-6)
-                    .reshape([tokens, d_model]);
-                let probs_v = softmax(
-                    flat_v.clone().matmul(rw_var.clone()) + rb_var.clone().reshape([1, n_experts]),
-                    1,
-                );
+                // 6. Single trunk backward reusing `h_mid_v`, `flat_v`, `probs_v` built above.
+                let grad_probs_mat = Tensor::cat(grad_probs_cols, 1).detach();
                 let mut balance_loss_v = Tensor::<1>::zeros([1], device);
                 for (e, idxs) in routing.expert_token_indices.iter().enumerate() {
                     let mean_p = probs_v.clone().slice([0..tokens, e..e + 1]).mean();
                     let fraction = idxs.len() as f32 / tokens as f32;
                     balance_loss_v =
                         balance_loss_v + mean_p.mul_scalar(fraction * n_experts as f32);
-                }
-                if let Some(t0) = t_recomp {
-                    if let Some(cuda) = self.cuda.as_mut() {
-                        cuda.profile.blk_recomp_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                    }
                 }
                 let t_bwd = if prof_on { Some(Instant::now()) } else { None };
                 let trunk_surr = (h_mid_v * grad_h_tensor).sum()
@@ -2528,6 +2644,18 @@ impl OffloadedLowRankModel {
             cuda.profile.steps += 1;
         }
 
+        let total_aux_loss = if let Some(acc) = total_aux_loss_tensor {
+            let data = acc
+                .try_into_data()
+                .map_err(|_| OffloadError::Tensor("could not read MoE balance loss".to_owned()))?;
+            let vec = data
+                .try_to_vec::<f32>()
+                .map_err(|_| OffloadError::Tensor("could not decode MoE balance loss".to_owned()))?;
+            vec.first().copied().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+
         let backward_seconds = backward_started.elapsed().as_secs_f64();
 
         Ok(OffloadStepOutput {
@@ -2680,7 +2808,7 @@ impl OffloadedLowRankModel {
     /// Supports both V1 (dense) and V2 (demand-paged MoE) checkpoints.
     pub fn load_checkpoint(
         path: impl AsRef<Path>,
-        config: OctonionTransformerConfig,
+        config: LowRankTransformerConfig,
         lowrank_rank: usize,
         vram_budget_bytes: usize,
         optimizer: &CpuAdamW,
@@ -2882,6 +3010,216 @@ impl OffloadedLowRankModel {
             cuda: None,
         })
     }
+}
+
+/// Loads an offloaded LowRank checkpoint (`model.bin`, V1 dense or V2 MoE) directly
+/// into a standard `LowRankTransformer` for inference.
+pub fn load_offload_checkpoint_into_transformer(
+    path: impl AsRef<Path>,
+    config: LowRankTransformerConfig,
+    lowrank_rank: usize,
+    device: &Device,
+) -> Result<LowRankTransformer, OffloadError> {
+    config
+        .validate()
+        .map_err(|e| OffloadError::InvalidConfig(e.to_string()))?;
+    let file = std::fs::File::open(path)?;
+    let mut r = std::io::BufReader::new(file);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    let is_v2 = if &magic == OFFLOAD_MODEL_MAGIC_V2 {
+        true
+    } else if &magic == OFFLOAD_MODEL_MAGIC {
+        false
+    } else {
+        return Err(OffloadError::Checkpoint(
+            "invalid offloaded LowRank model checkpoint magic header".to_owned(),
+        ));
+    };
+    let saved_rank = read_u64(&mut r)? as usize;
+    if saved_rank != lowrank_rank {
+        return Err(OffloadError::Checkpoint(format!(
+            "checkpoint LowRank rank {saved_rank} does not match configured rank {lowrank_rank}"
+        )));
+    }
+    let n_layers = read_u64(&mut r)? as usize;
+    if n_layers != config.n_layers {
+        return Err(OffloadError::Checkpoint(format!(
+            "checkpoint layer count {n_layers} does not match configured layers {}",
+            config.n_layers
+        )));
+    }
+    let mut has_head_buf = [0u8; 1];
+    r.read_exact(&mut has_head_buf)?;
+    let has_head = has_head_buf[0] != 0;
+    if has_head == config.tie_weights {
+        return Err(OffloadError::Checkpoint(
+            "checkpoint tie_weights setting does not match current configuration".to_owned(),
+        ));
+    }
+    if is_v2 {
+        let saved_experts = read_u64(&mut r)? as usize;
+        let saved_start = read_u64(&mut r)? as usize;
+        if !config.moe_enabled
+            || saved_experts != config.moe_experts
+            || saved_start != config.moe_start_layer
+        {
+            return Err(OffloadError::Checkpoint(format!(
+                "checkpoint MoE config (experts={saved_experts}, start_layer={saved_start}) does not match current config (enabled={}, experts={}, start_layer={})",
+                config.moe_enabled, config.moe_experts, config.moe_start_layer
+            )));
+        }
+    } else if config.moe_enabled {
+        return Err(OffloadError::Checkpoint(
+            "checkpoint is dense V1 but current configuration enables MoE".to_owned(),
+        ));
+    }
+
+    let to_t1 = |t: CpuTensor, name: &str| -> Result<Tensor<1>, OffloadError> {
+        if t.shape.len() != 1 {
+            return Err(OffloadError::Checkpoint(format!(
+                "expected 1D tensor for '{name}', got {:?}",
+                t.shape
+            )));
+        }
+        Ok(Tensor::<1>::from_data(
+            TensorData::new(t.values, [t.shape[0]]),
+            device,
+        ))
+    };
+    let to_t2 = |t: CpuTensor, name: &str| -> Result<Tensor<2>, OffloadError> {
+        if t.shape.len() != 2 {
+            return Err(OffloadError::Checkpoint(format!(
+                "expected 2D tensor for '{name}', got {:?}",
+                t.shape
+            )));
+        }
+        Ok(Tensor::<2>::from_data(
+            TensorData::new(t.values, [t.shape[0], t.shape[1]]),
+            device,
+        ))
+    };
+    let read_lr_module = |r: &mut std::io::BufReader<std::fs::File>,
+                          name: &str,
+                          in_f: usize,
+                          out_f: usize|
+     -> Result<LowRankLinearModule, OffloadError> {
+        let a = read_host_factor(r)?;
+        let b = read_host_factor(r)?;
+        if a.shape() != [lowrank_rank, in_f] || b.shape() != [out_f, lowrank_rank] {
+            return Err(OffloadError::Checkpoint(format!(
+                "shape mismatch for {name}"
+            )));
+        }
+        let a_t = Tensor::<2>::from_data(
+            TensorData::new(a.values().to_vec(), a.shape()),
+            device,
+        );
+        let b_t = Tensor::<2>::from_data(
+            TensorData::new(b.values().to_vec(), b.shape()),
+            device,
+        );
+        Ok(LowRankLinearModule {
+            a: Param::from_tensor(a_t),
+            b: Param::from_tensor(b_t),
+            in_features: in_f,
+            out_features: out_f,
+            rank: lowrank_rank,
+        })
+    };
+
+    let mut model = LowRankTransformer::new_with_lowrank_rank(config.clone(), device, lowrank_rank)
+        .map_err(|e| OffloadError::InvalidConfig(e.to_string()))?;
+
+    let tok = read_cpu_tensor(&mut r)?;
+    model.token_embedding.weight = Param::from_tensor(to_t2(tok, "token_embedding.weight")?);
+    let pos = read_cpu_tensor(&mut r)?;
+    model.position_embedding.weight = Param::from_tensor(to_t2(pos, "position_embedding.weight")?);
+    let fnorm = read_cpu_tensor(&mut r)?;
+    model.final_norm.gamma = Param::from_tensor(to_t1(fnorm, "final_norm.gamma")?);
+    if has_head {
+        let head = read_cpu_tensor(&mut r)?;
+        if let Some(lm_head) = model.lm_head.as_mut() {
+            lm_head.weight = Param::from_tensor(to_t2(head, "lm_head.weight")?);
+        }
+    }
+
+    for (layer, block) in model.blocks.iter_mut().enumerate() {
+        let anorm = read_cpu_tensor(&mut r)?;
+        block.attention_norm.gamma =
+            Param::from_tensor(to_t1(anorm, &format!("blocks.{layer}.attention_norm.gamma"))?);
+        let ffn_norm = read_cpu_tensor(&mut r)?;
+        block.ffn_norm.gamma =
+            Param::from_tensor(to_t1(ffn_norm, &format!("blocks.{layer}.ffn_norm.gamma"))?);
+
+        block.qkv_projection.lowrank = read_lr_module(
+            &mut r,
+            &format!("blocks.{layer}.qkv_projection"),
+            config.d_model,
+            config.d_model * 3,
+        )?;
+        block.attention_output.lowrank = read_lr_module(
+            &mut r,
+            &format!("blocks.{layer}.attention_output"),
+            config.d_model,
+            config.d_model,
+        )?;
+        block.ffn_expand.lowrank = read_lr_module(
+            &mut r,
+            &format!("blocks.{layer}.ffn_expand"),
+            config.d_model,
+            config.d_ff,
+        )?;
+        block.ffn_contract.lowrank = read_lr_module(
+            &mut r,
+            &format!("blocks.{layer}.ffn_contract"),
+            config.d_ff,
+            config.d_model,
+        )?;
+
+        if is_v2 {
+            let mut has_moe_buf = [0u8; 1];
+            r.read_exact(&mut has_moe_buf)?;
+            if has_moe_buf[0] != 0 {
+                let rw = read_cpu_tensor(&mut r)?;
+                let rb = read_cpu_tensor(&mut r)?;
+                let router = block.moe_router.as_mut().ok_or_else(|| {
+                    OffloadError::Checkpoint(format!(
+                        "checkpoint has MoE router on layer {layer}, but config does not"
+                    ))
+                })?;
+                router.weight =
+                    Param::from_tensor(to_t2(rw, &format!("blocks.{layer}.moe_router.weight"))?);
+                router.bias = Some(Param::from_tensor(to_t1(
+                    rb,
+                    &format!("blocks.{layer}.moe_router.bias"),
+                )?));
+                let extra_count = read_u64(&mut r)? as usize;
+                if extra_count != block.moe_extra_experts.len() {
+                    return Err(OffloadError::Checkpoint(format!(
+                        "checkpoint extra expert count {extra_count} on layer {layer} does not match config {}",
+                        block.moe_extra_experts.len()
+                    )));
+                }
+                for (extra_idx, expert) in block.moe_extra_experts.iter_mut().enumerate() {
+                    expert.expand.lowrank = read_lr_module(
+                        &mut r,
+                        &format!("blocks.{layer}.moe_extra_experts.{extra_idx}.expand"),
+                        config.d_model,
+                        config.d_ff,
+                    )?;
+                    expert.contract.lowrank = read_lr_module(
+                        &mut r,
+                        &format!("blocks.{layer}.moe_extra_experts.{extra_idx}.contract"),
+                        config.d_ff,
+                        config.d_model,
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(model)
 }
 
 fn write_cpu_tensor(w: &mut impl Write, t: &CpuTensor) -> std::io::Result<()> {

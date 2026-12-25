@@ -7,15 +7,18 @@ use std::{
 use burn::prelude::*;
 use burn::{
     module::{ModuleVisitor, Param},
-    tensor::{Bool, Int},
+    tensor::{Bool, Int, TensorData},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokenizers::{Tokenizer, pre_tokenizers::byte_level::ByteLevel};
 
 use crate::data::wiki::DatasetManifest;
+use crate::models::inference::{KvCache, MtpHead, speculative_generate_with_adapter};
+use crate::sft::adapter::{AdapterMetadata, load_lora_adapter};
+use crate::sft::lora::LoraAdapter;
 
-use super::transformer::{OctonionTransformer, OctonionTransformerConfig};
+use super::transformer::{LowRankTransformer, LowRankTransformerConfig};
 
 type GenerationResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -64,7 +67,7 @@ pub struct InferenceRunConfig {
 }
 
 pub struct InferenceCheckpoint {
-    pub model: OctonionTransformer,
+    pub model: LowRankTransformer,
     pub run: InferenceRunConfig,
     pub checkpoint_dir: PathBuf,
     pub checkpoint_step: usize,
@@ -90,7 +93,7 @@ impl ModuleVisitor for ParameterFiniteVisitor {
     }
 }
 
-fn validate_finite_parameters(model: &OctonionTransformer) -> GenerationResult<usize> {
+fn validate_finite_parameters(model: &LowRankTransformer) -> GenerationResult<usize> {
     let mut visitor = ParameterFiniteVisitor::default();
     model.visit(&mut visitor);
     if visitor.parameters == 0 {
@@ -162,15 +165,32 @@ pub fn load_inference_checkpoint(
     device: &Device,
 ) -> GenerationResult<InferenceCheckpoint> {
     let checkpoint_dir = checkpoint_dir.as_ref().canonicalize()?;
-    let model_path = checkpoint_dir.join("model.bpk");
-    if !model_path.is_file() {
-        return Err(format!("model checkpoint is missing: {}", model_path.display()).into());
-    }
+    let bpk_path = checkpoint_dir.join("model.bpk");
+    let bin_path = checkpoint_dir.join("model.bin");
+    let (model_path, is_offload_bin) = if bpk_path.is_file() {
+        (bpk_path, false)
+    } else if bin_path.is_file() {
+        (bin_path, true)
+    } else {
+        return Err(format!(
+            "model checkpoint is missing: expected {} or {}",
+            bpk_path.display(),
+            bin_path.display()
+        )
+        .into());
+    };
     let run_path = checkpoint_dir
         .parent()
         .ok_or("checkpoint directory has no run directory")?
         .join("run.json");
     let run: InferenceRunConfig = serde_json::from_slice(&fs::read(&run_path)?)?;
+    if run.matrix_kernel != "lowrank" {
+        return Err(format!(
+            "unsupported matrix kernel '{}': only LowRank checkpoints are supported",
+            run.matrix_kernel
+        )
+        .into());
+    }
     let checkpoint_name = checkpoint_dir
         .file_name()
         .and_then(|name| name.to_str())
@@ -182,7 +202,7 @@ pub fn load_inference_checkpoint(
     if checkpoint_step > run.max_updates {
         return Err("checkpoint step exceeds the configured training update target".into());
     }
-    let model_config = OctonionTransformerConfig {
+    let model_config = LowRankTransformerConfig {
         vocab_size: run.vocab_size,
         d_model: run.d_model,
         n_heads: run.heads,
@@ -196,19 +216,22 @@ pub fn load_inference_checkpoint(
         moe_start_layer: run.moe_start_layer,
     };
     model_config.validate()?;
-    let matrix_kernel = if run.matrix_kernel == "lowrank" {
-        super::transformer::MatrixKernel::LowRank
+    let model = if is_offload_bin {
+        crate::lowrank_offload::load_offload_checkpoint_into_transformer(
+            &model_path,
+            model_config,
+            run.lowrank_rank,
+            device,
+        )?
     } else {
-        super::transformer::MatrixKernel::Octonion
+        super::transformer::load_transformer_checkpoint(
+            &model_path,
+            model_config,
+            device,
+            run.model_record_version,
+            run.lowrank_rank,
+        )?
     };
-    let model = super::transformer::load_transformer_checkpoint_with_matrix_kernel(
-        &model_path,
-        model_config,
-        device,
-        run.model_record_version,
-        matrix_kernel,
-        run.lowrank_rank,
-    )?;
     let model_parameter_tensor_count = validate_finite_parameters(&model)?;
     let model_digest = Sha256::digest(fs::read(&model_path)?);
     let model_sha256 = model_digest
@@ -240,8 +263,106 @@ pub fn decode_human_readable(tokenizer: &Tokenizer, token_ids: &[u32]) -> Genera
     Ok(decoding_tokenizer.decode(token_ids, true)?)
 }
 
+pub fn model_config_from_run(run: &InferenceRunConfig) -> LowRankTransformerConfig {
+    LowRankTransformerConfig {
+        vocab_size: run.vocab_size,
+        d_model: run.d_model,
+        n_heads: run.heads,
+        seq_len: run.sequence_length,
+        d_ff: run.d_ff,
+        n_layers: run.layers,
+        pad_token_id: run.pad_token_id as usize,
+        tie_weights: run.tie_weights,
+        moe_enabled: run.moe_enabled,
+        moe_experts: run.moe_experts,
+        moe_start_layer: run.moe_start_layer,
+    }
+}
+
+/// Loads a LoRA adapter and verifies that it was created for this exact base
+/// checkpoint and tokenizer identity.
+pub fn load_adapter_for_checkpoint(
+    checkpoint: &InferenceCheckpoint,
+    adapter_dir: impl AsRef<Path>,
+    device: &Device,
+) -> GenerationResult<(LoraAdapter, AdapterMetadata)> {
+    let config = model_config_from_run(&checkpoint.run);
+    let (adapter, metadata) = load_lora_adapter(adapter_dir.as_ref(), Some(&config), device)?;
+    metadata.validate_base_identity(
+        &checkpoint.model_sha256,
+        checkpoint.run.tokenizer_sha256.as_deref(),
+    )?;
+    Ok((adapter, metadata))
+}
+
 pub fn greedy_generate(
-    model: &OctonionTransformer,
+    model: &LowRankTransformer,
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    max_new_tokens: usize,
+    max_sequence_len: usize,
+    pad_token_id: u32,
+    bos_token_id: u32,
+    eos_token_id: u32,
+    device: &Device,
+) -> GenerationResult<GreedyGeneration> {
+    greedy_generate_with_adapter(
+        model,
+        None,
+        tokenizer,
+        prompt,
+        max_new_tokens,
+        max_sequence_len,
+        pad_token_id,
+        bos_token_id,
+        eos_token_id,
+        device,
+    )
+}
+
+/// Default number of speculative draft tokens used by SpeCache.
+pub const DEFAULT_SPECULATIVE_DRAFT_TOKENS: usize = 4;
+
+/// Greedy decoding with an optional LoRA adapter. By default this uses the
+/// KV-cached MTP/SpeCache speculative decoder (built from the model's own
+/// output projection), which produces the exact same token stream as cached
+/// non-speculative greedy decoding because every draft is verified.
+pub fn greedy_generate_with_adapter(
+    model: &LowRankTransformer,
+    adapter: Option<&LoraAdapter>,
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    max_new_tokens: usize,
+    max_sequence_len: usize,
+    pad_token_id: u32,
+    bos_token_id: u32,
+    eos_token_id: u32,
+    device: &Device,
+) -> GenerationResult<GreedyGeneration> {
+    let mtp = MtpHead::from_transformer(model, device);
+    speculative_generate_with_adapter(
+        model,
+        adapter,
+        &mtp,
+        DEFAULT_SPECULATIVE_DRAFT_TOKENS,
+        tokenizer,
+        prompt,
+        max_new_tokens,
+        max_sequence_len,
+        pad_token_id,
+        bos_token_id,
+        eos_token_id,
+        device,
+    )
+}
+
+/// Reference greedy decoding with an optional LoRA adapter, using an
+/// incremental KV cache without speculative drafting: the prompt is prefilled
+/// once and each new token feeds only one position. Callers should pass a
+/// `.valid()` adapter so LoRA dropout is disabled during inference.
+pub fn greedy_generate_with_adapter_cached(
+    model: &LowRankTransformer,
+    adapter: Option<&LoraAdapter>,
     tokenizer: &Tokenizer,
     prompt: &str,
     max_new_tokens: usize,
@@ -284,41 +405,61 @@ pub fn greedy_generate(
     let mut token_ids = Vec::with_capacity(max_new_tokens);
     let mut stopped_on_eos = false;
 
-    for _ in 0..max_new_tokens {
-        let context_length = context.len();
+    if max_new_tokens > 0 {
+        let prompt_len = context.len();
         let context_tensor = Tensor::<2, Int>::from_data(
             TensorData::new(
                 context.iter().map(|token| *token as i32).collect(),
-                [1, context_length],
+                [1, prompt_len],
             ),
             device,
         );
-        let logits = inference_model.forward(context_tensor)?;
-        let [batch, sequence_length, output_vocabulary] = logits.dims();
-        if batch != 1 || sequence_length != context_length || output_vocabulary != vocabulary_size {
+        let mut cache = KvCache::empty(inference_model.blocks.len());
+        let (prefill_logits, _, _, _) =
+            inference_model.forward_with_hidden_cached(context_tensor, adapter, &mut cache)?;
+        let [batch, sequence_length, output_vocabulary] = prefill_logits.dims();
+        if batch != 1 || sequence_length != prompt_len || output_vocabulary != vocabulary_size {
             return Err("model logits do not match the inference input/tokenizer".into());
         }
-        let last_logits = logits
-            .slice([0..1, context_length - 1..context_length, 0..vocabulary_size])
-            .mask_fill(pad_mask.clone(), f32::MIN)
-            .argmax(2)
-            .reshape([1]);
-        let next_token = last_logits
-            .try_into_data()?
-            .try_to_vec::<i32>()?
-            .first()
-            .copied()
-            .ok_or("greedy decoder produced no token")?;
-        let next_token = u32::try_from(next_token)?;
-        if next_token == pad_token_id {
-            return Err("PAD token was selected despite being masked from generation".into());
+        let mut last_logits =
+            prefill_logits.slice([0..1, prompt_len - 1..prompt_len, 0..vocabulary_size]);
+
+        loop {
+            let next_token = last_logits
+                .clone()
+                .mask_fill(pad_mask.clone(), f32::MIN)
+                .argmax(2)
+                .reshape([1])
+                .try_into_data()?
+                .try_to_vec::<i32>()?
+                .first()
+                .copied()
+                .ok_or("greedy decoder produced no token")?;
+            let next_token = u32::try_from(next_token)?;
+            if next_token == pad_token_id {
+                return Err("PAD token was selected despite being masked from generation".into());
+            }
+            if next_token == eos_token_id {
+                stopped_on_eos = true;
+                break;
+            }
+            context.push(next_token);
+            token_ids.push(next_token);
+            if token_ids.len() >= max_new_tokens {
+                break;
+            }
+            let step_tensor = Tensor::<2, Int>::from_data(
+                TensorData::new(vec![next_token as i32], [1, 1]),
+                device,
+            );
+            let (step_logits, _, _, _) =
+                inference_model.forward_with_hidden_cached(step_tensor, adapter, &mut cache)?;
+            let [batch, sequence_length, output_vocabulary] = step_logits.dims();
+            if batch != 1 || sequence_length != 1 || output_vocabulary != vocabulary_size {
+                return Err("cached step logits do not match the inference input".into());
+            }
+            last_logits = step_logits;
         }
-        if next_token == eos_token_id {
-            stopped_on_eos = true;
-            break;
-        }
-        context.push(next_token);
-        token_ids.push(next_token);
     }
 
     let text = decode_human_readable(tokenizer, &token_ids)?;
@@ -330,7 +471,7 @@ pub fn greedy_generate(
 }
 
 pub fn compare_fixed_prompts(
-    checkpoints: &[(&str, &OctonionTransformer, usize, &str)],
+    checkpoints: &[(&str, &LowRankTransformer, usize, &str)],
     tokenizer: &Tokenizer,
     prompts: &[String],
     max_new_tokens: usize,
@@ -382,11 +523,11 @@ fn default_moe_experts() -> usize {
 }
 
 fn default_model_record_version() -> u32 {
-    1
+    3
 }
 
 fn default_inference_matrix_kernel() -> String {
-    "octonion".to_owned()
+    "lowrank".to_owned()
 }
 fn default_inference_lowrank_rank() -> usize {
     64

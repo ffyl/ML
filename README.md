@@ -1,114 +1,173 @@
 # OctoX
 
-**OctoX** is an experimental decoder-only language model implemented in Rust with Burn and CubeCL. Its defining experiment is an Octonion linear layer: selected dense projections are represented by structured eight-component weights. The project studies the trade-off between parameterization, GPU execution, memory use, and language-model quality.
+**OctoX** is an experimental decoder-only language model written in Rust with Burn,
+CubeCL, and CUDA. Every transformer projection is a **LowRank** factorized linear layer;
+the dense weight matrix is never materialized. The project covers pretraining with
+AdamW or Muon, LoRA supervised fine-tuning, LoRA DPO post-training, and inference with
+KV cache, an MTP head, and SpeCache speculative decoding.
 
-OctoX is not yet a production coding assistant. The current model performs causal next-token generation; it has not completed instruction tuning or a comprehensive coding/reasoning evaluation.
+OctoX is not a production coding assistant. Generation quality is still experimental,
+and no equal-budget comparison against a dense Transformer establishes a speed or
+quality advantage.
 
-## Project status
+## Stack
 
-- Unified **Ratatui Model Studio** in the `octox` binary.
-- CUDA training with custom Octonion forward and backward operations.
-- CUDA CubeCL kernels with an optional cuBLAS GEMM fast path.
-- Deterministic training, validation, checkpoint save/resume, best-checkpoint tracking, and retention.
-- Live training monitor, checkpoint manager, and inference playground.
-- Hugging Face mixed-corpus preparation and checksummed tokenizer/dataset artifacts.
-- Inference-only package export and verification.
+| Component | Implementation |
+|---|---|
+| Model | Decoder-only Transformer, 4 layers, `d_model=2048`, 32 heads, `d_ff=8192`, vocab 8192 |
+| Projections | LowRank `W = B A`, `A:[rank, in]`, `B:[out, rank]`; default rank `min(d_model, 64)` |
+| Precision | BF16 matrix-kernel operands, FP32 accumulation, result cast back to input dtype |
+| Attention | Tiled causal online-softmax (FlashAttention-style), default tile size 64 |
+| Optimizers | AdamW (default) or Muon on LowRank A/B factors with AdamW for embeddings/norms/head |
+| CPU offload | FP32 CPU-RAM master weights + `CpuAdamW`, bounded LRU GPU factor cache, pinned double-buffered transfers |
+| MoE | Optional sparse Top-1 MoE in later layers with auxiliary load-balancing loss |
+| SFT | Frozen base + trainable LoRA on Q/K/V/O and FFN projections, adapter merge |
+| DPO | Frozen base reference vs LoRA policy, exact DPO loss on masked response tokens |
+| Inference | KV cache, MTP head, SpeCache speculative decoding, adapter-aware greedy generation |
+| Checkpoints | Deterministic save/resume, best-checkpoint tracking; latest two SFT/DPO checkpoints retained |
 
-The repository is actively experimental. Training and inference are usable, but output quality is still limited and repetitive. No speed or quality advantage over an equivalent dense Transformer has been established.
+Embeddings, RMSNorm parameters, MoE routers, and the LM head remain dense or scalar
+parameters; all attention and FFN matrix projections are LowRank. The model uses learned
+token and positional embeddings, pre-RMSNorm blocks, GELU feed-forward layers, residual
+connections, a final RMSNorm, and a bias-free language-model head.
 
-## Architecture
-
-The current trainer configuration is:
-
-| Component | Configuration |
-|---|---:|
-| Architecture | Decoder-only Transformer |
-| Layers | 4 |
-| Model width | 2,048 |
-| Feed-forward width | 8,192 |
-| Attention heads | 32 |
-| Context / sequence length | 128 |
-| Vocabulary | 8,192 |
-| Embeddings | Tied by default |
-| Trainable parameters | 42,223,616 with tied embeddings |
-
-The model uses learned token and position embeddings, pre-RMSNorm blocks, causal scaled dot-product attention, GELU feed-forward layers, residual connections, a final RMSNorm, and a language-model head. QKV, attention-output, and FFN projections use Octonion linear layers. The output head remains dense.\n\nAn optional sparse **Top-1 MoE** mode replaces the FFN computation in selected later layers with a router and multiple Octonion FFN experts. The existing FFN is expert 0; additional experts are independent trainable modules. Each token is dispatched to only its highest-scoring expert, and a load-balancing auxiliary loss is added to the training objective. The default experiment uses four experts in the last two layers (`--moe --moe-experts 4 --moe-start-layer 2`). The model studio reports both total parameters and active parameters per token. Dense mode remains the default and is used when MoE is disabled. RAM offload is not enabled by this initial MoE implementation; expert parameters currently reside on the selected compute device.
-
-An Octonion layer stores its trainable weights as:
+LowRank stores two trainable factors instead of a dense matrix:
 
 ```text
-w ∈ R[8, out_groups, in_groups]
+A ∈ R[rank, in_features]
+B ∈ R[out_features, rank]
+y = (x A^T) B^T          # dense W = B A is never constructed
+parameters = rank × (in_features + out_features)
 ```
 
-For input features divisible by eight, the structured layer uses one eight-component weight per input/output group pair:
+The forward path casts operands to BF16, accumulates in FP32, and casts the result back
+to the input dtype so norms, residuals, and losses stay in FP32. The tiled attention
+kernel processes bounded query/key tiles with online softmax and supports a
+`query_start` offset for cached incremental decoding; the full
+`[batch, heads, seq, seq]` score matrix is not materialized.
 
-```text
-Octonion parameters = 8 × (D_in / 8) × (D_out / 8)
-                   = D_in × D_out / 8
-```
-
-The equivalent dense operator may be denoted by `W = [w_ij]`; this is not the physical trainable tensor. The parameter reduction is structural and does not imply an 8× speedup. See [ARCHITECTURE.md](ARCHITECTURE.md) and [MATHEMATICAL_DERIVATION.md](MATHEMATICAL_DERIVATION.md).
+See [ARCHITECTURE.md](ARCHITECTURE.md) for module-level details.
 
 ## Requirements
 
 - Linux.
 - Rust toolchain with Edition 2024 support.
-- NVIDIA GPU, CUDA Toolkit, and a compatible NVIDIA driver.
+- NVIDIA GPU (developed on Ada / RTX 4060 with 8 GB VRAM), CUDA Toolkit and driver.
 - Python 3 for building the optional Hugging Face corpus.
-- Enough GPU memory for the selected model, batch size, sequence length, optimizer, and activations. Actual requirements depend on the configuration and kernel.
+- Enough GPU memory for the selected model, batch size, sequence length, optimizer, and
+  activations.
 
-The project pins Burn 0.22.1, CubeCL 0.11.4, cudarc 0.19.10, and related dependencies in `Cargo.lock`. Local CubeCL patches under `vendor/` are intentional and required by this repository.
+Dependencies are pinned in `Cargo.lock` (Burn 0.22.1, CubeCL 0.11.4, cudarc 0.19.10,
+and local patches under `vendor/`).
 
 ### CUDA 13.5 compatibility note
 
-The verified development environment uses CUDA Toolkit 13.5.79. With cudarc 0.19.10, build commands in that environment use `CUDARC_CUDA_VERSION=13040` to select CUDA 13.4 bindings. This is a build compatibility override, not a claim that cudarc 0.19.10 natively supports CUDA 13.5.
+The development environment uses CUDA Toolkit 13.5. With cudarc 0.19.10, build commands
+use `CUDARC_CUDA_VERSION=13040` to select CUDA 13.4 bindings. This is a build
+compatibility override, not native CUDA 13.5 support in cudarc.
 
 ## Build and launch
 
-Build the main application:
-
 ```bash
 CUDARC_CUDA_VERSION=13040 cargo build --release --locked --bin octox
-```
-
-Launch Model Studio:
-
-```bash
 target/release/octox
 ```
 
-The main menu is a Ratatui terminal interface. It stores its UI settings in `target/octox_tui.json`.
+`octox` opens the Ratatui **Model Studio**. Settings are stored in
+`target/octox_tui.json`. The main menu exposes pretraining, SFT, checkpoint management,
+and inference. Subcommands are also available:
+
+```bash
+target/release/octox --help
+target/release/octox sft --help
+target/release/octox sft dpo --help
+target/release/octox generate --help
+```
 
 ### Model Studio controls
 
+Model Studio keeps the terminal background transparent and supports both keyboard
+shortcuts and mouse control: click rows to select them, click the on-screen buttons to
+run actions, and use the mouse wheel to scroll lists. Button bars stretch across the
+full window width. The current selection is shown as a full-row highlight, and the
+focused button has a bright red fill and border. The Inference Playground uses a plain
+CLI-style transcript and prompt; mouse capture is paused there so you can drag-select
+and copy output with your terminal, and scroll with ↑/↓, PgUp/PgDn, Home/End.
+
 | Key | Action |
 |---|---|
-| ↑ / ↓ | Select a setting |
-| Enter | Edit the selected value |
-| Space | Toggle the selected option |
+| Tab / Shift+Tab | Move focus between the list or input and each button (window-style) |
+| ← / → | Move focus between buttons (or toggle the selected option on the list) |
+| ↑ / ↓, PgUp / PgDn, Home / End | Select a group, setting, or list row when the list has focus |
+| Enter | Open the selected settings group; edit/toggle a setting; activate the focused button |
+| Esc | Return from a settings group to the group list; close a dialog or screen |
+| Space | Toggle the selected option inside a settings group or activate the focused button |
 | S | Start training |
 | A | Attach to an active background training monitor |
 | C | Open Checkpoint Manager |
 | I | Open Inference Playground |
-| Q | Quit Model Studio |
+| L | Open SFT LoRA Training |
+| Q | Quit Model Studio / detach from the training monitor |
 
-The Training Settings screen displays dataset information, total and active model parameter counts, estimated weight size, MoE controls, and an ETA when a matching previous run is available for calibration. MoE is off by default; enable **Sparse MoE** to configure expert count and the first MoE layer (zero-based).
+Pretraining and SFT settings are split into groups. Select a group on the main screen
+and press Enter to open it; edit its parameters, then use the **Prev group**, **All groups
+(Esc)**, and **Next group** buttons (or Esc) to move to another group. The selected
+parameter's help panel shows its description, current value, and expected input; the same
+expected-input hint appears inside the edit dialog.
 
-The Checkpoint Manager shows checkpoint sizes, protects the best-validation checkpoint from manual deletion, and supports refresh and confirmed deletion. The Inference Playground lets you select a run and checkpoint and generate text with greedy decoding. It is raw causal generation, not an instruction-tuned chat interface.
+Text fields in edit dialogs and the Inference prompt accept characters only while their
+input has focus. The edit dialog supports cursor-based editing to fix typos: ←/→ move the
+cursor, Home/End jump to the start/end, Backspace/Delete remove a character, Ctrl+U clears
+the field, and Ctrl+W deletes the previous word; Tab reaches Apply/Cancel and Enter/Space
+activates the focused button. In Inference, Generate/Back also remain available via
+Enter/Esc and the highlighted buttons.
+
+The pretraining groups cover dataset/output paths and the stage label; batch size, epochs,
+learning rate, warmup, validation, and seed; optimizer and schedule (AdamW/Muon, minimum LR
+ratio, gradient clipping, beta2, weight decay and weight-decay exclusions); model dimensions,
+heads, FFN size, layers, tied embeddings, and LowRank rank; CPU offload, GPU checkpointing,
+activation checkpointing, and VRAM cache; and sparse MoE controls. The SFT groups cover base
+checkpoint, tokenizer, JSONL files, output/resume paths; steps, batch size, sequence length,
+optimizer, validation/saving, and MoE auxiliary loss options; and LoRA rank, alpha, dropout,
+targets, and layers. Edit dialogs, checkpoint confirmations, checkpoint management,
+inference generation, and the training monitor all provide clickable buttons alongside their
+keyboard shortcuts.
+
+Settings that would break training are blocked in the TUI before they are saved: Muon with
+LowRank CPU offload, non-divisible `d_model`/attention heads, `d_ff != 4 * d_model`,
+out-of-range LowRank rank or MoE experts, a MoE start layer outside the model when MoE is
+enabled, and invalid numeric ranges are rejected with an explanatory message while the
+previous value is kept. Changing `d_model` auto-syncs `d_ff` to `4 * d_model` when the
+previous ratio was valid. Training automatically splits the configured batch into
+memory-bounded micro-batches and accumulates gradients, so large configurations such as
+8 layers with batch 8 at sequence length 512 fit on 8 GiB GPUs without changing the
+effective batch size.
+
+The Checkpoint Manager shows checkpoint sizes, protects the best-validation checkpoint
+from manual deletion, and supports refresh and confirmed deletion. The Inference
+Playground selects a base checkpoint or fine-tuned adapter checkpoint; fine-tuned search
+scans the latest checkpoints first, and adapter step names with suffixes are supported.
+Generation uses greedy decoding and applies the selected LoRA adapter without modifying
+the base checkpoint.
 
 ## Dataset
 
-The current Rust pretraining corpus builder is `scripts/prepare_dataset.py`. It streams selected Hugging Face datasets, filters and deduplicates records, writes a raw corpus and provenance metadata, then invokes `octox_data prepare-custom` to train a ByteLevel BPE tokenizer and create checksummed binary artifacts.
+`scripts/prepare_dataset.py` streams selected Hugging Face datasets, filters and
+deduplicates records, writes a raw corpus and provenance metadata, then invokes
+`octox_data prepare-custom` to train a ByteLevel BPE tokenizer and create checksummed
+binary artifacts. Dataset preparation can download substantial external corpora;
+verification does not download or rebuild anything.
 
-The target mixture covers:
+Example pilot layout already used by the workspace:
 
-- Rust source code and Rust tasks/explanations.
-- Other programming languages.
-- Linux, shell, and administration material.
-- English educational text and conversations.
-- Russian conversations and other languages.
+```text
+data/octox_rust_pilot_v3/
+  processed/          # sequence length 128
+  processed_256/      # sequence length 256
+  processed_512/      # sequence length 512, includes sft_train.jsonl / sft_validation.jsonl
+```
 
-The verified 20,000-document pilot was built with the following command:
+Prepare a new corpus:
 
 ```bash
 python -m venv .venv
@@ -121,82 +180,182 @@ CUDARC_CUDA_VERSION=13040 cargo build --release --locked --bin octox_data
 python scripts/prepare_dataset.py \
   --max-docs 20000 \
   --min-docs 10000 \
-  --output data/octox_rust_pilot_v2
+  --output data/octox_rust_pilot_v3
 ```
 
-The processed dataset is written to:
-
-```text
-data/octox_rust_pilot_v2/processed
-```
-
-Verified pilot contents:
-
-| Split | Documents | Tokens (including boundaries) |
-|---|---:|---:|
-| Train | 19,000 | 11,148,124 |
-| Validation | 1,000 | 573,445 |
-| Vocabulary | — | 8,192 |
-
-The training split contains 11,110,124 content tokens; validation contains 571,445 content tokens. The dataset uses sequence length 128. The pilot's observed category proportions are approximately 27.8% Rust code, 5.6% Rust instruction, 16.7% other code, 16.7% Linux, 16.7% English education, 7.8% English conversation, 6.7% Russian conversation, and 2.2% other languages.
-
-Verify an existing dataset without rebuilding it:
+Verify an existing dataset:
 
 ```bash
-target/release/octox_data verify \
-  --input data/octox_rust_pilot_v2/processed
+target/release/octox_data verify --input data/octox_rust_pilot_v3/processed
 ```
 
-Select that exact `processed` directory in Model Studio's **Dataset directory** setting. Dataset preparation can download and stream substantial external corpora; verification does not download or rebuild anything.
+A prepared dataset directory contains `tokenizer.json`, `train.u32`, `validation.u32`,
+`manifest.json`, and `manifest.sha256`. Records remain separated by document boundaries
+with BOS/EOS; training windows are shuffled deterministically per epoch, while
+validation order is fixed.
 
-For source details, filtering, provenance, and license notes, see [scripts/DATASET_PREPARATION.md](scripts/DATASET_PREPARATION.md).
+## Pretraining
 
-## Training
-
-The recommended interactive workflow is Model Studio. Set the dataset and output directories, review the training configuration, then press `S`.
-
-The current TUI defaults include batch size 16, one epoch, learning rate 0.001, warmup 500 steps, validation interval 1,000 steps, 32 validation batches, tied embeddings, balanced activation checkpointing, and the `dense_fp16_cublas` forward kernel. These are starting settings, not universal recommendations. The selected dataset, model, batch, and kernel determine memory use and training duration.
-
-The training engine is also available as a command-line interface through `octox` or the standalone `octox_train` binary. Example:
+The interactive workflow is Model Studio. For automation use `octox_train` or pass
+trainer flags to `octox`:
 
 ```bash
 CUDARC_CUDA_VERSION=13040 cargo build --release --locked --bin octox_train
 
-CUDARC_CUDA_VERSION=13040 target/release/octox_train \
-  --data-dir data/octox_rust_pilot_v2/processed \
+target/release/octox_train \
+  --data-dir data/octox_rust_pilot_v3/processed \
   --output-dir target/octox_rust_pilot_run \
   --epochs 1 \
-  --batch-size 16 \
-  --lr 0.001 \
-  --warmup-steps 500 \
-  --validation-interval 1000 \
+  --batch-size 8 \
+  --lr 0.003 \
+  --warmup-steps 100 \
+  --validation-interval 250 \
   --validation-batches 32 \
   --seed 12345 \
   --tie-weights \
-  --gradient-checkpointing balanced
+  --matrix-kernel lowrank \
+  --optimizer adamw
 ```
 
-Use either `--updates N` for a fixed number of optimizer updates or `--epochs N` for complete passes through the training windows; do not combine them. Use a new output directory for a new run. Resume from a checkpoint with `--resume-from CHECKPOINT_DIR` and a new output directory.
+Use either `--updates N` or `--epochs N`, not both. Use a new output directory for a new
+run; resume with `--resume-from CHECKPOINT_DIR` into a new output directory. Relevant
+options:
 
-The TUI's live monitor reports step and epoch progress, throughput, loss, validation loss, RAM, process RSS, VRAM samples, and ETA. Press `Q` in the monitor to detach; the training process continues in the background and can be reattached with `A`.
+- `--matrix-kernel lowrank` — the only supported matrix kernel.
+- `--optimizer adamw|muon` — AdamW is the default. Muon updates LowRank `A`/`B` factors
+  (via Burn's `MuonConfig`); embeddings, norms, routers, and `lm_head` stay on AdamW.
+- `--lowrank-rank N` — LowRank factorization rank (default 64).
+- `--lowrank-cpu-offload` — keeps FP32 master weights and AdamW state in CPU RAM with a
+  bounded LRU GPU factor cache and pinned host transfers; requires `--optimizer adamw`
+  (`CpuAdamW`) and is experimental. `OCTOX_OFFLOAD_VRAM_BUDGET_MIB` overrides the GPU
+  factor budget.
+- `--moe --moe-experts N --moe-start-layer L` — sparse Top-1 MoE from layer `L`.
+- `--tie-weights` / `--untie-weights`, `--gradient-checkpointing balanced`.
+- `--micro-batch-size N` — accumulate gradients over micro-batches of `N` rows before each
+  optimizer step; `0` (default) chooses a size automatically from model dimensions and
+  sequence length so the effective `--batch-size` stays unchanged while peak VRAM stays
+  bounded. Training logs and `run.json` record the resolved micro-batch size; changing it
+  on resume is allowed.
 
-## Inference and model packages
+The live monitor reports step/epoch progress, throughput, loss, validation loss, RAM,
+process RSS, VRAM samples, and ETA. Press `Q` in the monitor to detach; training keeps
+running in the background and can be reattached with `A`.
 
-The Inference Playground loads a checkpoint and its matching dataset tokenizer, validates vocabulary and special-token IDs, and performs greedy decoding without initializing Autodiff or optimizer state.
+## SFT + LoRA
 
-For a portable inference-only package, build the package and generation utilities:
+SFT keeps the base checkpoint frozen and trains LoRA adapters. JSONL records contain
+`instruction` and `output`; `input` and `context` are optional. Prompt/response
+formatting is Alpaca-style (`### Context/Instruction/Input/Response`), and loss is
+computed only on response tokens after the causal shift.
+
+```bash
+target/release/octox sft \
+  --base-checkpoint target/octox_run \
+  --tokenizer data/octox_rust_pilot_v3/processed_512/tokenizer.json \
+  --data data/octox_rust_pilot_v3/processed_512/sft_train.jsonl \
+  --validation-data data/octox_rust_pilot_v3/processed_512/sft_validation.jsonl \
+  --output target/octox_run_sft \
+  --max-steps 20000 \
+  --batch-size 8 \
+  --lora-rank 8 \
+  --lora-alpha 16 \
+  --lora-dropout 0.05 \
+  --lora-targets all \
+  --lora-layers all
+```
+
+Key defaults: learning rate `0.0002`, weight decay `0.0`, beta2 `0.999`, grad clip `1.0`,
+save every 100 steps, log every 10 steps, validation every 1000 steps. Supported LoRA
+target names are `q,k,v,o,ffn_expand,ffn_contract` with aliases `qkv`, `attention`,
+`ffn`, and `all`; layers accept indices/ranges such as `0,2-3`. Adapters are saved under
+`OUTPUT/adapters/adapter-NNNNNN`, and `--resume ADAPTER_DIR` resumes training. The two
+latest `adapter-NNNNNN` checkpoints are retained; older numbered checkpoints are removed.
+
+Merge an adapter into a LowRank base checkpoint:
+
+```bash
+target/release/octox sft merge \
+  --base-checkpoint target/octox_run \
+  --adapter target/octox_run_sft/adapters/adapter-000100 \
+  --output target/octox_run_merged
+```
+
+CPU-offload paged SFT is not implemented; `--lowrank-cpu-offload` is rejected by SFT.
+LoRA merge supports LowRank base checkpoints only.
+
+## DPO post-training
+
+DPO starts from a base checkpoint and LoRA configuration. The base model is the frozen
+reference (no adapter); the LoRA adapter is the policy. Preference JSONL records contain
+`prompt`, `chosen`, and `rejected`. The loss is exact DPO:
+
+```text
+-log sigmoid(beta * ((policy_chosen - policy_rejected)
+                   - (ref_chosen - ref_rejected)))
+```
+
+where each term is the sum of masked response-token log-probabilities. At initialization
+the LoRA B factor is zero, so policy logits equal reference logits and the first-step
+loss is `ln(2)`.
+
+```bash
+target/release/octox dpo \
+  --base-checkpoint target/octox_run \
+  --tokenizer data/octox_rust_pilot_v3/processed_512/tokenizer.json \
+  --data preferences.jsonl \
+  --output target/octox_run_dpo \
+  --dpo-beta 0.1 \
+  --lora-rank 8 \
+  --max-steps 100
+```
+
+DPO checkpoints are stored under `OUTPUT/dpo/dpo-NNNNNN`; `--resume` continues from a
+numbered DPO checkpoint, and only the two latest `dpo-NNNNNN` checkpoints are kept.
+
+## Inference, KV cache, MTP, and SpeCache
+
+`octox generate` supports base checkpoints, base + LoRA adapter, and verified release
+packages:
+
+```bash
+target/release/octox generate \
+  --checkpoint target/octox_run_sft/adapters/adapter-000100 \
+  --tokenizer data/octox_rust_pilot_v3/processed_512/tokenizer.json \
+  --adapter target/octox_run_sft/adapters/adapter-000100 \
+  --prompt "Explain LowRank in one sentence." \
+  --max-new-tokens 48
+```
+
+For adapter-only checkpoint paths, the base checkpoint is resolved from adapter metadata;
+`--tokenizer` can be supplied explicitly or discovered next to the run.
+
+The inference stack provides:
+
+- **KV cache** — per-layer keys/values with absolute position tracking; incremental
+  cached forward matches full-sequence forward.
+- **MTP head** — multi-token prediction head reusing the model's output projection (or
+  the transposed token embedding when weights are tied) and Final RMSNorm/hidden state.
+- **SpeCache** — drafts up to `max_draft_tokens` with the MTP head and verifies the whole
+  draft in one cached target forward; mismatches fall back to the target token, so the
+  greedy token stream is identical to non-speculative decoding. It is the default path for
+  `greedy_generate_with_adapter` (used by the TUI and `octox generate`) with a draft length
+  of 4; library entry points are `KvCache`, `MtpHead`, `SpeCache`, and
+  `speculative_generate_with_adapter` in `src/models/inference.rs`.
+
+Inference validates the checkpoint configuration, rejects non-LowRank checkpoints for
+LowRank-only paths, verifies finite parameters, and validates tokenizer/vocabulary
+identity. The Playground performs greedy decoding; the CLI and library generation paths
+also support adapters.
+
+### Inference-only packages
 
 ```bash
 CUDARC_CUDA_VERSION=13040 cargo build --release --locked \
   --bin octox_package --bin octox_generate
-```
 
-Export a package from a checkpoint:
-
-```bash
 target/release/octox_package export \
   --checkpoint target/octox_rust_pilot_run/checkpoint-001000 \
-  --tokenizer data/octox_rust_pilot_v2/processed/tokenizer.json \
+  --tokenizer data/octox_rust_pilot_v3/processed/tokenizer.json \
   --output target/octox_release
 
 target/release/octox_package verify --package target/octox_release
@@ -207,80 +366,106 @@ target/release/octox_generate \
   --max-new-tokens 48
 ```
 
-Use the actual checkpoint directory created by your run. The package contains model weights, tokenizer, and a checksummed release manifest; it does not contain the training corpus or optimizer state.
+The package contains model weights, tokenizer, and a checksummed release manifest; it
+does not contain the training corpus or optimizer state.
 
-## Supporting tools
-
-The main interface is `octox`. Additional binaries provide focused workflows:
+## Binaries
 
 | Binary | Purpose |
 |---|---|
+| `octox` | Ratatui Model Studio plus `sft`, `dpo`, `generate`, and trainer CLI |
+| `octox_train` | Standalone pretraining engine |
+| `octox_sft` | Standalone SFT / DPO / merge CLI |
 | `octox_data` | Prepare and verify dataset artifacts |
-| `octox_train` | Standalone training engine / automation |
-| `octox_compare` | Compare generation from multiple checkpoints |
 | `octox_package` | Export and verify inference packages |
-| `octox_generate` | Generate text from a verified package |
-| `octox_parity` | CUDA versus CPU-reference parity check |
+| `octox_generate` | Generate text from a checkpoint or verified package |
 
-Octonion benchmark binaries are also retained for kernel and scaling experiments:
+Build all binaries with:
 
-- `octonion_cublas_bench`
-- `octonion_forward_bench`
-- `octonion_scaling_bench`
-- `octonion_stability_bench`
-- `octonion_training_bench`
-
-Build every binary with `CUDARC_CUDA_VERSION=13040 cargo build --release --locked --bins`.
+```bash
+CUDARC_CUDA_VERSION=13040 cargo build --release --locked --bins
+```
 
 ## Tests and formatting
 
-Run formatting and the main application tests:
-
 ```bash
 cargo fmt --all -- --check
+CUDARC_CUDA_VERSION=13040 cargo check --locked --tests
+CUDARC_CUDA_VERSION=13040 cargo test --locked --lib
 CUDARC_CUDA_VERSION=13040 cargo test --locked --bin octox
+CUDARC_CUDA_VERSION=13040 cargo test --locked --bin octox_train
+CUDARC_CUDA_VERSION=13040 cargo test --locked --test lowrank_module
+CUDARC_CUDA_VERSION=13040 cargo test --locked --test sft_lora
+CUDARC_CUDA_VERSION=13040 cargo test --locked --test wiki_data
+CUDARC_CUDA_VERSION=13040 cargo test --locked --test octox_stage7
+CUDARC_CUDA_VERSION=13040 cargo test --locked --test octox_stage8a
 ```
 
-CUDA-specific integration tests and benchmark binaries require a working CUDA environment. A successful build alone does not establish model quality or benchmark performance.
+CUDA tests require a working GPU environment. Look for the focused tests
+`layers::tiled_attention::tests` (tiled vs dense causal parity across tile sizes and
+`query_start`), `models::inference::tests` (KV-cache and SpeCache greedy parity with and
+without LoRA), `sft::cli::dpo_cli_tests`, SFT/DPO retention tests in `tests/sft_lora.rs`,
+and the Muon optimizer test in `octox_train`.
 
 ## Repository layout
 
 ```text
 src/
   bin/
-    octox.rs                 Ratatui Model Studio
-    octox_train.rs           Training engine and its modules
-    octox_data.rs            Dataset preparation and verification
-    octox_generate.rs        Package-based generation
-    octox_package.rs         Inference package export/verification
-    octox_compare.rs         Checkpoint generation comparison
-    octox_parity.rs          CUDA parity utility
-    octonion_*_bench.rs      Kernel and scaling benchmarks
-  cuda/                      cuBLAS integration
-  data/                      Dataset loading and preprocessing
-  layers/                    Octonion layer implementations
-  models/                    Transformer, generation, release package
-  octonion.rs                Cayley–Dickson reference algebra
-  training.rs                Training utilities
-tests/                       Algebra, CUDA, training, and data tests
-scripts/                     Mixed-corpus preparation and LR preflight
-reference/python/             Mathematical reference implementation
-vendor/                       Pinned local CubeCL patches
+    octox.rs               Ratatui Model Studio + CLI dispatch
+    octox_train.rs         Pretraining engine (modules under octox_train/)
+    octox_sft.rs           SFT / DPO / merge CLI
+    octox_data.rs          Dataset preparation and verification
+    octox_generate.rs      Checkpoint/package generation
+    octox_package.rs       Inference package export/verification
+  layers/
+    lowrank_module.rs      BF16-operand / FP32-accumulate LowRank projection
+    tiled_attention.rs     Tiled causal online-softmax attention
+  models/
+    transformer.rs         LowRank transformer, checkpoints, cached forward
+    inference.rs           KV cache, MTP head, SpeCache speculative decoding
+    generation.rs          Adapter-aware greedy generation, inference config
+    release.rs             Inference package export/verification
+  sft/
+    lora.rs                LoRA configuration and adapter modules
+    trainer.rs             SFT loop, validation, checkpointing
+    dpo.rs                 Preference dataset and DPO training
+    adapter.rs             Adapter save/load, checkpoint discovery/retention
+    masked_loss.rs         Masked response-token cross-entropy
+    merge.rs               Adapter merge into LowRank checkpoint
+    dataset.rs             Instruction JSONL encoding/collation
+    cli.rs                 SFT/DPO/generate/merge argument parsing
+  data/                    Dataset preparation, manifest, tokenizer loading
+  lowrank_offload.rs       CPU master store, LRU residency, CpuAdamW
+  lowrank_offload_runtime.rs  Offloaded LowRank + MoE training runtime
+tests/                     LowRank, SFT/LoRA/DPO, data, and checkpoint tests
+scripts/                   Mixed-corpus preparation and dataset notes
+vendor/                    Pinned local CubeCL patches
 ```
+
+Historical design notes from earlier experiments may remain in the repository for
+context, but the current implementation is LowRank-only; Octonion kernels and binaries
+have been removed.
 
 ## Limitations
 
-- Generation quality is currently limited and may be repetitive.
-- The current corpus is a pretraining corpus, not a supervised instruction-tuning dataset.
-- Reliable instruction following, reasoning, mathematics, and coding-task performance have not been established.
-- No equal-budget dense Transformer comparison demonstrates an Octonion speed or quality advantage.
-- RAM offload for MoE experts is not yet implemented; all experts are currently resident on the compute device.\n- Quantized inference, a production serving stack, and a dedicated SFT pipeline are not yet provided.
-- Dataset source licenses and provenance must be reviewed before redistributing derived datasets or model weights.
+- Generation quality may be limited and repetitive; instruction following and
+  reasoning have not been comprehensively evaluated.
+- The provided pilot corpus is primarily pretraining data; SFT requires a suitable
+  instruction JSONL, and DPO requires preference pairs.
+- CPU-offload training is experimental and supports AdamW (`CpuAdamW`) only; Muon with
+  offload and CPU-offload SFT are rejected.
+- SpeCache/MTP speculative greedy decoding is enabled by default for the TUI, `octox
+  generate`, and `greedy_generate_with_adapter`; parity tests compare it against cached
+  non-speculative decoding for base and LoRA models, tied and untied embeddings, and
+  multiple draft lengths.
+- Quantized inference and a production serving stack are not implemented.
+- Dataset source licenses and provenance must be reviewed before redistributing derived
+  datasets or model weights.
 
 ## Technical notes
 
 - [Architecture](ARCHITECTURE.md)
-- [Mathematical derivation](MATHEMATICAL_DERIVATION.md)
 - [Dataset preparation](scripts/DATASET_PREPARATION.md)
 - [Production baseline](PRODUCTION_BASELINE.md)
 - [Production roadmap](PRODUCTION_ROADMAP.md)

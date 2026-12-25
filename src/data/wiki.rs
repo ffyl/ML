@@ -674,6 +674,13 @@ impl EpochBatchIterator<'_> {
     /// Returns the next token batch and its number of non-padding next-token targets.
     /// The count is computed from window metadata so training need not reduce a GPU tensor.
     pub fn next_with_target_count(&mut self) -> Option<(Tensor<2, Int>, u64)> {
+        self.next_with_target_counts()
+            .map(|(tokens, target_count, _)| (tokens, target_count))
+    }
+
+    /// Returns the next token batch, its total target count, and the per-row target counts.
+    /// Row counts let gradient accumulation weight micro-batches exactly like a full batch.
+    pub fn next_with_target_counts(&mut self) -> Option<(Tensor<2, Int>, u64, Vec<u64>)> {
         if self.cursor >= self.order.len() {
             return None;
         }
@@ -681,10 +688,13 @@ impl EpochBatchIterator<'_> {
         let rows = end - self.cursor;
         let mut ids = vec![PAD_ID as i32; rows * self.sequence_length];
         let mut target_count = 0u64;
+        let mut row_target_counts = Vec::with_capacity(rows);
         for (row, &order_index) in self.order[self.cursor..end].iter().enumerate() {
             let window = self.windows[order_index];
             let source = &self.dataset.tokens[window.start..window.start + window.token_count];
-            target_count += window.token_count.saturating_sub(1) as u64;
+            let row_targets = window.token_count.saturating_sub(1) as u64;
+            target_count += row_targets;
+            row_target_counts.push(row_targets);
             let destination_start = row * self.sequence_length;
             for (column, token_id) in source.iter().enumerate() {
                 ids[destination_start + column] = *token_id as i32;
@@ -697,6 +707,7 @@ impl EpochBatchIterator<'_> {
                 &self.device,
             ),
             target_count,
+            row_target_counts,
         ))
     }
 

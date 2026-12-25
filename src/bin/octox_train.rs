@@ -10,16 +10,17 @@ use std::{
 
 use burn::{
     module::{Module, ModuleMapper, ModuleVisitor, Param, ParamGroup, ParamId},
-    optim::{AdamWConfig, GradientsParams, ModuleOptimizer},
+    optim::{
+        AdamWConfig, AdjustLrFn, GradientsAccumulator, GradientsParams, ModuleOptimizer, MuonConfig,
+    },
     prelude::*,
-    tensor::{Gradients, Int},
+    tensor::Int,
 };
 use octox::{
-    data::wiki::{DatasetSplit, PAD_ID, SPLIT_SEED, VOCAB_SIZE, load_dataset, load_manifest},
+    data::wiki::{DatasetSplit, PAD_ID, SPLIT_SEED, load_dataset, load_manifest},
     lowrank_offload::{CpuAdamW, OffloadedLowRankModel, min_block_vram_budget_bytes},
     models::transformer::{
-        MatrixKernel, OctonionTransformer, OctonionTransformerConfig,
-        load_transformer_checkpoint_with_matrix_kernel,
+        LowRankTransformer, LowRankTransformerConfig, load_transformer_checkpoint,
     },
     training::TokenWeightedLoss,
 };
@@ -35,7 +36,6 @@ pub(crate) const LAYERS: usize = 4;
 const DEFAULT_UPDATES: usize = 500;
 const MAX_UPDATES: usize = 5_000;
 const MAX_EPOCHS: usize = 100;
-pub(crate) const SEQUENCE_LENGTH: usize = 128;
 const VALIDATION_BATCH_SIZE: usize = 8;
 const VALIDATION_SAMPLE_SEED: u64 = SPLIT_SEED ^ 0x6f63_746f_785f_7661;
 const DEFAULT_VALIDATION_INTERVAL: usize = 250;
@@ -74,3 +74,6 @@ fn main() {
 
 #[cfg(test)]
 include!("octox_train/tests.rs");
+
+#[cfg(test)]
+use octox::data::wiki::VOCAB_SIZE;

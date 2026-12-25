@@ -140,6 +140,34 @@ def extract_linux(row: dict[str, Any]) -> str:
     return ""
 
 
+def doc_digest(text: str) -> str:
+    """Normalized SHA-256 digest so whitespace/case duplicates are deduplicated."""
+    normalized = " ".join(text.split()).lower()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def stream_with_retry(dataset: str, config: str | None, split: str, seed: int, retries: int = 3):
+    last_exc: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            return stream(dataset, config, split, seed)
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries:
+                wait_s = min(2.0 ** attempt, 10.0)
+                print(
+                    f"Warning: {dataset} stream attempt {attempt}/{retries} failed ({exc}); retrying in {wait_s:.0f}s...",
+                    file=sys.stderr,
+                )
+                time.sleep(wait_s)
+    raise last_exc if last_exc is not None else RuntimeError(f"failed to stream {dataset}")
+
+
+def log_progress(label: str, scanned: int, accepted: int, quota: int) -> None:
+    if scanned > 0 and scanned % 2000 == 0:
+        print(f"  [{label}] scanned={scanned} accepted={accepted}/{quota}", flush=True)
+
+
 def collect_linux(quota: int, seen: set[str], stats: Counter, seed: int, scan_multiplier: int) -> list[str]:
     collected: list[str] = []
     sources = [
@@ -152,7 +180,7 @@ def collect_linux(quota: int, seen: set[str], stats: Counter, seed: int, scan_mu
             break
         remaining = quota - len(collected)
         try:
-            rows = stream(dataset_id, None, split_name, seed + len(collected))
+            rows = stream_with_retry(dataset_id, None, split_name, seed + len(collected))
             accepted = 0
             scanned = 0
             for row in rows:
@@ -164,7 +192,7 @@ def collect_linux(quota: int, seen: set[str], stats: Counter, seed: int, scan_mu
                 if not text:
                     stats["linux.rejected"] += 1
                     continue
-                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                digest = doc_digest(text)
                 if digest in seen:
                     stats["linux.duplicates"] += 1
                     continue
@@ -172,63 +200,72 @@ def collect_linux(quota: int, seen: set[str], stats: Counter, seed: int, scan_mu
                 collected.append(text)
                 accepted += 1
                 stats["linux.accepted"] += 1
+                log_progress("linux", scanned, len(collected), quota)
         except Exception as exc:
             print(f"Warning: {dataset_id} unavailable: {exc}", file=sys.stderr)
     return collected
 
 
 def collect_rust_code(quota: int, seen: set[str], stats: Counter, seed: int, scan_multiplier: int) -> list[str]:
-    rows = stream("NickIBrody/rust-code-suite", None, "train", seed)
     result: list[str] = []
-    scanned = 0
-    for row in rows:
-        scanned += 1
-        stats["rust_code.scanned"] += 1
-        if scanned > quota * scan_multiplier or len(result) >= quota:
-            break
-        license_name = str(row.get("license") or "").lower().strip()
-        if license_name not in PERMISSIVE_LICENSES:
-            stats["rust_code.license_rejected"] += 1
-            continue
-        text = clean_code(row.get("text"), min_chars=80)
-        if not text:
-            stats["rust_code.rejected"] += 1
-            continue
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if digest in seen:
-            stats["rust_code.duplicates"] += 1
-            continue
-        seen.add(digest)
-        result.append(text)
-        stats["rust_code.accepted"] += 1
+    try:
+        rows = stream_with_retry("NickIBrody/rust-code-suite", None, "train", seed)
+        scanned = 0
+        for row in rows:
+            scanned += 1
+            stats["rust_code.scanned"] += 1
+            if scanned > quota * scan_multiplier or len(result) >= quota:
+                break
+            license_name = str(row.get("license") or "").lower().strip()
+            if license_name not in PERMISSIVE_LICENSES:
+                stats["rust_code.license_rejected"] += 1
+                continue
+            text = clean_code(row.get("text"), min_chars=80)
+            if not text:
+                stats["rust_code.rejected"] += 1
+                continue
+            digest = doc_digest(text)
+            if digest in seen:
+                stats["rust_code.duplicates"] += 1
+                continue
+            seen.add(digest)
+            result.append(text)
+            stats["rust_code.accepted"] += 1
+            log_progress("rust_code", scanned, len(result), quota)
+    except Exception as exc:
+        print(f"Warning: NickIBrody/rust-code-suite unavailable: {exc}", file=sys.stderr)
     return result
 
 
 def collect_rust_instruction(quota: int, seen: set[str], stats: Counter, seed: int, scan_multiplier: int) -> list[str]:
-    rows = stream("Convence/Rust-Coder", None, "train", seed)
     result: list[str] = []
-    scanned = 0
-    for row in rows:
-        scanned += 1
-        stats["rust_instruction.scanned"] += 1
-        if scanned > quota * scan_multiplier or len(result) >= quota:
-            break
-        instruction = clean_text(row.get("instruction"), min_chars=8, min_words=2)
-        code = clean_code(row.get("code"), min_chars=12)
-        explanation = clean_text(row.get("explanation"), min_chars=20, min_words=4)
-        if not instruction or not code:
-            stats["rust_instruction.rejected"] += 1
-            continue
-        text = f"Rust task: {instruction} Rust code: {code}"
-        if explanation:
-            text += f" Explanation: {explanation}"
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if digest in seen:
-            stats["rust_instruction.duplicates"] += 1
-            continue
-        seen.add(digest)
-        result.append(text)
-        stats["rust_instruction.accepted"] += 1
+    try:
+        rows = stream_with_retry("Convence/Rust-Coder", None, "train", seed)
+        scanned = 0
+        for row in rows:
+            scanned += 1
+            stats["rust_instruction.scanned"] += 1
+            if scanned > quota * scan_multiplier or len(result) >= quota:
+                break
+            instruction = clean_text(row.get("instruction"), min_chars=8, min_words=2)
+            code = clean_code(row.get("code"), min_chars=12)
+            explanation = clean_text(row.get("explanation"), min_chars=20, min_words=4)
+            if not instruction or not code:
+                stats["rust_instruction.rejected"] += 1
+                continue
+            text = f"Rust task: {instruction} Rust code: {code}"
+            if explanation:
+                text += f" Explanation: {explanation}"
+            digest = doc_digest(text)
+            if digest in seen:
+                stats["rust_instruction.duplicates"] += 1
+                continue
+            seen.add(digest)
+            result.append(text)
+            stats["rust_instruction.accepted"] += 1
+            log_progress("rust_instruction", scanned, len(result), quota)
+    except Exception as exc:
+        print(f"Warning: Convence/Rust-Coder unavailable: {exc}", file=sys.stderr)
     return result
 
 
@@ -236,7 +273,7 @@ def detect_code_language(path: Any) -> str | None:
     """Infer a supported language from the source file path."""
     if not isinstance(path, str):
         return None
-    name = path.replace("\\\\", "/").rsplit("/", 1)[-1].lower()
+    name = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
     suffix = Path(name).suffix.lower()
     by_suffix = {
         ".py": "Python", ".pyw": "Python",
@@ -256,36 +293,40 @@ def detect_code_language(path: Any) -> str | None:
 def collect_other_code(quota: int, seen: set[str], stats: Counter, seed: int, scan_multiplier: int) -> list[str]:
     # This mirror is auto-converted to Parquet, so datasets>=4.x can stream it
     # without executing the legacy codeparrot/github-code.py loading script.
-    rows = stream("macrocosm-os/code-parrot-github-code", None, "train", seed)
     result: list[str] = []
-    scanned = 0
-    for row in rows:
-        scanned += 1
-        stats["other_code.scanned"] += 1
-        if scanned > quota * scan_multiplier or len(result) >= quota:
-            break
-        license_name = str(row.get("license") or "").lower().strip()
-        if license_name not in PERMISSIVE_LICENSES:
-            stats["other_code.license_rejected"] += 1
-            continue
-        path = row.get("path") or ""
-        language = detect_code_language(path)
-        if language is None:
-            stats["other_code.language_rejected"] += 1
-            continue
-        code = clean_code(row.get("content"), min_chars=80)
-        if not code:
-            stats["other_code.rejected"] += 1
-            continue
-        text = f"Language: {language} File: {path}\\n{code}"
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if digest in seen:
-            stats["other_code.duplicates"] += 1
-            continue
-        seen.add(digest)
-        result.append(text)
-        stats["other_code.accepted"] += 1
-        stats[f"other_code.language.{language}"] += 1
+    try:
+        rows = stream_with_retry("macrocosm-os/code-parrot-github-code", None, "train", seed)
+        scanned = 0
+        for row in rows:
+            scanned += 1
+            stats["other_code.scanned"] += 1
+            if scanned > quota * scan_multiplier or len(result) >= quota:
+                break
+            license_name = str(row.get("license") or "").lower().strip()
+            if license_name not in PERMISSIVE_LICENSES:
+                stats["other_code.license_rejected"] += 1
+                continue
+            path = row.get("path") or ""
+            language = detect_code_language(path)
+            if language is None:
+                stats["other_code.language_rejected"] += 1
+                continue
+            code = clean_code(row.get("content"), min_chars=80)
+            if not code:
+                stats["other_code.rejected"] += 1
+                continue
+            text = f"Language: {language} File: {path}\n{code}"
+            digest = doc_digest(text)
+            if digest in seen:
+                stats["other_code.duplicates"] += 1
+                continue
+            seen.add(digest)
+            result.append(text)
+            stats["other_code.accepted"] += 1
+            stats[f"other_code.language.{language}"] += 1
+            log_progress("other_code", scanned, len(result), quota)
+    except Exception as exc:
+        print(f"Warning: macrocosm-os/code-parrot-github-code unavailable: {exc}", file=sys.stderr)
     return result
 
 def extract_oasst(row: dict[str, Any]) -> tuple[str, str]:

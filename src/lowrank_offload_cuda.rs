@@ -307,10 +307,36 @@ impl PinnedHostBuffer {
         self.cap_elems * std::mem::size_of::<f32>()
     }
 
+    /// Marks an in-flight buffer ready when `done_event.is_complete()` has already
+    /// returned `Ok(true)`, avoiding a redundant `cuEventSynchronize` call.
+    pub fn mark_ready_already_complete(
+        &mut self,
+        profile: &mut OffloadProfile,
+    ) -> Result<Option<f64>, OffloadError> {
+        if !self.in_flight {
+            return Ok(None);
+        }
+        let gpu_ms = if profile.enabled {
+            if let Some(start) = &self.start_event {
+                Some(start.elapsed_ms(&self.done_event)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.in_flight = false;
+        Ok(gpu_ms)
+    }
+
     /// Waits for any in-flight transfer referencing this buffer to finish.
     pub fn wait_ready(&mut self, profile: &mut OffloadProfile) -> Result<Option<f64>, OffloadError> {
         if !self.in_flight {
             return Ok(None);
+        }
+        // Fast path: skip cuEventSynchronize if the event is already signaled.
+        if self.done_event.is_complete()? {
+            return self.mark_ready_already_complete(profile);
         }
         let wait_start = if profile.enabled {
             Some(Instant::now())
@@ -462,7 +488,7 @@ impl DoubleBufferedTransferPool {
             } else {
                 match self.slots[idx].done_event.is_complete() {
                     Ok(true) => {
-                        let gpu_ms = self.slots[idx].wait_ready(profile)?;
+                        let gpu_ms = self.slots[idx].mark_ready_already_complete(profile)?;
                         if let Some(ms) = gpu_ms {
                             if self.is_h2d {
                                 profile.h2d_gpu_ms += ms;
@@ -586,10 +612,11 @@ impl OffloadCudaContext {
     pub fn new(profile: OffloadProfile) -> Result<Self, OffloadError> {
         let timed = profile.enabled;
         let transfer_stream = CudaTransferStream::new_non_blocking()?;
-        // 2 slots for double-buffered H2D; 12 slots for D2H so all 11 block backward
-        // gradients overlap on the transfer stream without stalling.
-        let h2d_pool = DoubleBufferedTransferPool::new(2, 64 * 1024, timed, true)?;
-        let d2h_pool = DoubleBufferedTransferPool::new(12, 64 * 1024, timed, false)?;
+        // Pre-allocate generous pinned pools so H2D prefetching of multiple 4-factor
+        // experts and D2H streaming of backward gradients never stall on slot reuse
+        // or incur `cuMemAllocHost_v2`/`cuMemFreeHost` growth churn mid-step.
+        let h2d_pool = DoubleBufferedTransferPool::new(16, 256 * 1024, timed, true)?;
+        let d2h_pool = DoubleBufferedTransferPool::new(32, 256 * 1024, timed, false)?;
         let compute_done_event = CudaEventHandle::new_sync_only()?;
         let (phase_start_event, phase_end_event) = if timed {
             (
@@ -656,6 +683,24 @@ impl OffloadCudaContext {
         if events.is_empty() {
             return Ok(());
         }
+        // Fast path: skip locking/flushing CubeCL's server thread for H2D events
+        // that have already completed on the transfer stream.
+        let mut pending: Vec<usize> = Vec::with_capacity(events.len());
+        for &ev in events {
+            let status = unsafe { cuEventQuery(ev as CUevent) };
+            match status {
+                CUresult::CUDA_SUCCESS => {}
+                CUresult::CUDA_ERROR_NOT_READY => pending.push(ev),
+                other => {
+                    return Err(OffloadError::Tensor(format!(
+                        "cuEventQuery failed during prefetch wait: {other:?}"
+                    )));
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
         let cube = match materialize_cuda_tensor(anchor.clone()) {
             Ok(c) => c,
             Err(_) => {
@@ -665,7 +710,7 @@ impl OffloadCudaContext {
         };
         let handle = cube.handle.clone();
         let client = cube.client.clone();
-        let evs: Vec<usize> = events.to_vec();
+        let evs = pending;
         let res = client.execute_on_server::<CudaServer, _, _>(move |server, stream_id| {
             server.with_cublas_buffers(
                 stream_id,
@@ -945,6 +990,19 @@ impl OffloadCudaContext {
             fallback_data: Some(data),
             _gpu_guard: GpuTensorGuard::None,
         })
+    }
+
+    /// Non-blocking poll: returns `Ok(true)` if `pending`'s D2H transfer has completed
+    /// (or is a synchronous fallback) without calling `cuEventSynchronize`.
+    pub fn is_d2h_complete(&self, pending: &PendingD2H) -> Result<bool, OffloadError> {
+        if pending.fallback_data.is_some() {
+            return Ok(true);
+        }
+        let slot = self.d2h_pool.slot(pending.slot_idx);
+        if !slot.in_flight {
+            return Ok(true);
+        }
+        slot.done_event.is_complete()
     }
 
     /// Waits for `pending` D2H completion event and runs `f` on the pinned FP32 slice
